@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from agent import untrusted
 from llm.client import LLMClient, Message, ToolResult
 from agent.surface import AllTools
+from agent.results import ActionResult, Task
 from agent.tools import ActionRefused, NeedsConfirmation, ToolRegistry
 from features.iot.fast import match_ac_off_timer, describe_ac_result
 from memory.short_term import ShortTermMemory
@@ -53,6 +54,13 @@ _CJK_RE = re.compile(r"[　-〿぀-ヿ㐀-䶿一-鿿"
 class AgentReply:
     text: str
     emotion: str = None      # do LLM gắn; None nếu không có -> UI tự đoán
+    task: Task = None        # kết quả có cấu trúc của lượt (spec R1 §3.3); None = không có
+
+
+def _refused(name, ly_do):
+    """Action bị cổng chính sách chặn trước khi chạy (spec §3.1 `refused`)."""
+    return ActionResult(f"Không thực hiện: {ly_do}.", name=name, status="refused",
+                        reason="policy_refused", layer="local")
 
 
 def _split_emotion(text):
@@ -119,6 +127,8 @@ class Agent:
         # Agent chỉ đưa dict; nó không biết file hay JSONL là gì.
         self.outcomes = outcomes
         self._luot = None            # sổ theo dõi của lượt đang chạy (None = chưa mở)
+        # Task của lượt đang chạy; sống cùng `_luot`, kể cả qua lượt xác nhận (spec §6 E2).
+        self._task = None
         # VET NHIỄM: còn bao nhiêu lượt nữa thì ngữ cảnh vẫn coi là đã chạm nội dung ngoài.
         #
         # KHÔNG phải một lượt: kết quả tool thô chỉ sống trong lượt hiện tại, nhưng CÂU
@@ -281,6 +291,7 @@ class Agent:
                         {"name": tu_choi["name"], "reason": tu_choi["ly_do"]},
                         level="WARNING")
                 self._ghi_nhan_tool(tu_choi["name"], f"{tu_choi['name']}: bị từ chối")
+                self._them_ket_qua(_refused(tu_choi["name"], tu_choi["ly_do"]))
                 final_text = f"Xin lỗi, {tu_choi['ly_do']}."
                 break
 
@@ -295,6 +306,7 @@ class Agent:
             except ActionRefused as exc:
                 self._ghi_nhan_tool(exc.name)
                 self._ghi_nhan_loi(f"{exc.name}: {exc.ly_do}")
+                self._them_ket_qua(_refused(exc.name, exc.ly_do))
                 final_text = f"Tôi chưa thực hiện: {exc.ly_do}"
                 break
             if deferred is not None:
@@ -380,6 +392,7 @@ class Agent:
         # Chốt sổ Ở ĐÂY chứ không phải lúc thoát vòng lặp: câu trả lời chỉ sạch sau
         # `_clean_text`, mà bộ dò lỗ hổng năng lực cần đọc đúng câu người dùng đã nghe.
         # `self.pending` còn đó = đang hoãn để hỏi -> sổ mang sang lượt sau, chưa chốt.
+        task = self._task                 # còn chờ xác nhận thì task chưa đóng, vẫn trả về
         if self.pending is None:
             self._chot_luot(dap=text)
 
@@ -399,7 +412,7 @@ class Agent:
             self.persona.record_interaction()      # thân thiết tăng dần theo tương tác
 
         self._remember(user_text, text)
-        return AgentReply(text=text, emotion=emotion)
+        return AgentReply(text=text, emotion=emotion, task=task)
 
     def _debug_llm_turn(self, turn, iteration, duration_ms):
         """Expose the provider-neutral raw turn before emotion/text cleanup."""
@@ -591,6 +604,12 @@ class Agent:
         """Mở sổ theo dõi cho một lượt. Xem `memory/outcomes.py` cho ý nghĩa các trường."""
         self._luot = {"cau": user_text, "dap": "", "tool": [], "nhom": [], "so_vong": 0,
                       "nguon_ngoai": False, "loi": "", "ket": None}
+        self._task = Task("agent")
+
+    def _them_ket_qua(self, result):
+        """Nối kết quả một action vào task đang mở. Không có task (đã đóng) -> bỏ qua."""
+        if self._task is not None:
+            self._task.add(result)
 
     def _danh_dau_ket(self, ket_qua):
         """Ghi trước loại kết quả, để lát nữa chốt sổ cùng lúc với câu trả lời."""
@@ -608,6 +627,7 @@ class Agent:
         """
         so = self._luot
         self._luot = None
+        self._task = None
         if so is None:
             return
         if ket_qua is None:
@@ -695,8 +715,15 @@ class Agent:
         self.pending = None
         self._show_pending(None)              # xong việc -> dẹp panel
         if decision != "yes":
-            return "Được, tôi bỏ qua nhé."
+            return self._decline(act["name"], "Được, tôi bỏ qua nhé.")
         return self._run_tool_direct(act["name"], act["arguments"])
+
+    def _decline(self, name, text):
+        """Người dùng nói "không" ở cổng xác nhận: action `declined`, cùng task (D1)."""
+        self._them_ket_qua(ActionResult(text, name=name, status="declined",
+                                        reason="user_declined", layer="local"))
+        self._chot_luot("tu_choi", "nguoi_dung_noi_khong", dap=text)
+        return text
 
     def _resolve_pending(self, user_text):
         """Xử lý câu trả lời cho hành động đang chờ xác nhận.
@@ -708,22 +735,24 @@ class Agent:
         if decision is None:
             self.pending = None
             self._show_pending(None)          # bỏ chờ -> panel không được để lại lơ lửng
+            if self._task is not None:
+                self._task.cancel("superseded_by_new_request")
             self._chot_luot("bo_giua_chung", "nguoi_dung_noi_sang_chuyen_khac")
             return None
 
         act = self.pending
         self.pending = None
         self._show_pending(None)
+        task = self._task                     # lượt xác nhận tiếp tục task của lượt hỏi
         if decision == "no":
-            text = "Được, tôi không làm nữa."
-            self._chot_luot("tu_choi", "nguoi_dung_noi_khong", dap=text)
+            text = self._decline(act["name"], "Được, tôi không làm nữa.")
             self._remember(user_text, text)
-            return AgentReply(text=text, emotion="neutral")
+            return AgentReply(text=text, emotion="neutral", task=task)
 
         # decision == "yes" -> thực thi hành động đã hoãn (bỏ qua LLM cho chắc chắn).
         result = self._run_tool_direct(act["name"], act["arguments"])
         self._remember(user_text, result)
-        return AgentReply(text=result, emotion="happy")
+        return AgentReply(text=result, emotion="happy", task=task)
 
     def _run_tool_direct(self, name, arguments):
         """Chạy thẳng một tool theo tên, trả chuỗi kết quả (dùng khi đã được xác nhận).
@@ -734,6 +763,7 @@ class Agent:
         result = self.registry.run_result(name, arguments, confirmed=True)
         logger.info("🔧 (đã xác nhận) tool %s(%s) → %s/%s", name, arguments,
                     result.status, result.reason)
+        self._them_ket_qua(result)
         output = result.render
         if name == "control_room_ac":
             output = describe_ac_result(output, arguments)
@@ -797,6 +827,7 @@ class Agent:
         # hay chỉ bịa câu trả lời (phân biệt lỗi tool vs lỗi model yếu).
         logger.info("🔧 tool %s(%s) → %s/%s", call.name, call.arguments,
                     result.status, result.reason)
+        self._them_ket_qua(result)
         if result.status == "refused":
             # `_find_refused` đã soi cả lô ngay trước đó, tới được đây nghĩa là có đường
             # chạy tool bỏ qua bước soi.

@@ -91,7 +91,7 @@ def test_dispatch_routes_explicit_hud_command_before_generic_avatar_rule():
     bus = AssistantBus()
     agent = MagicMock()
     agent.registry.has.return_value = False
-    response, _emotion = app._dispatch(
+    response, _emotion, _task = app._dispatch(
         agent, "phóng to HUD", bus, fast_match=lambda _text: None)
     ui_events = [event.ui for event in bus.drain() if event.ui is not None]
     assert ui_events == [{"target": "hud", "scale_delta": 0.10}]
@@ -106,7 +106,7 @@ def test_dispatch_uses_recent_panel_context_for_ambiguous_follow_up():
     bus.emit_activity({"days": 7})
     agent = MagicMock()
     agent.registry.has.return_value = False
-    response, _emotion = app._dispatch(
+    response, _emotion, _task = app._dispatch(
         agent, "phóng to nói lên", bus, fast_match=lambda _text: None)
     ui_events = [event.ui for event in bus.drain() if event.ui is not None]
     assert ui_events == [{"target": "hud", "scale_delta": 0.10}]
@@ -121,7 +121,7 @@ def test_explicit_avatar_target_overrides_recent_panel_context():
     bus.emit_activity({"days": 7})
     agent = MagicMock()
     agent.registry.has.return_value = False
-    response, _emotion = app._dispatch(
+    response, _emotion, _task = app._dispatch(
         agent, "phóng to nhân vật", bus, fast_match=lambda _text: None)
     ui_events = [event.ui for event in bus.drain() if event.ui is not None]
     assert ui_events == [{"scale_delta": 0.15}]

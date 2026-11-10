@@ -8,6 +8,8 @@ Từ vựng, danh mục mã lý do và quy tắc ở đây theo `docs/alice_resu
 thuộc tính, không nằm trong câu.
 """
 
+import uuid
+
 STATUSES = frozenset({"verified", "dispatched", "unknown", "failed", "refused",
                       "declined", "not_attempted"})
 
@@ -51,6 +53,12 @@ class ActionResult(str):
     def render(self):
         return str.__str__(self)
 
+    def with_render(self, render):
+        """Cùng kết quả, câu diễn đạt khác (vd câu nói gọn cho fast path)."""
+        return ActionResult(render, name=self.name, status=self.status, reason=self.reason,
+                            layer=self.layer, side_effect_possible=self.side_effect_possible,
+                            request_id=self.request_id, legacy=self.legacy)
+
     @property
     def is_error(self):
         # Tool cũ chưa migration giữ đúng hành vi trước đây (D5): không bị đánh lỗi.
@@ -66,6 +74,81 @@ class ActionResult(str):
         if self.legacy:
             return content
         return f"{content}\n[kết quả: {self.status}/{self.reason}]"
+
+
+TASK_STATUSES = frozenset({"answered", "cancelled", "declined", "partial", "unknown",
+                           "failed", "dispatched", "verified"})
+
+_DONE = frozenset({"verified", "dispatched"})
+_NOT_DONE = frozenset({"failed", "unknown", "not_attempted", "declined", "refused"})
+
+
+def aggregate(actions, cancelled_reason=None):
+    """Trạng thái task từ các action của nó -> (status, reason). Hàm thuần, spec §3.2.
+
+    Action `legacy=True` không tham gia: "unknown" của nó nghĩa là chưa migration, không
+    phải hệ thống không chắc. Task chỉ có action legacy thì giữ `unknown` như spec §9.2.
+    """
+    if cancelled_reason is not None:
+        return "cancelled", cancelled_reason
+    if not actions:
+        return "answered", "ok"
+    counted = [a for a in actions if not a.legacy]
+    if not counted:
+        return "unknown", "legacy_unclassified"
+    statuses = [a.status for a in counted]
+    if all(s == "declined" for s in statuses):
+        return "declined", "user_declined"
+    misses = [a for a in counted if a.status in _NOT_DONE]
+    # `user_declined` chỉ khi người dùng là lý do DUY NHẤT; có lỗi thì nêu lỗi, để chỉ số
+    # lỗi hệ thống không bị che bởi một lần từ chối.
+    fault = next((a for a in misses if a.status != "declined"), None)
+    if misses and any(s in _DONE for s in statuses):
+        return "partial", fault.reason if fault else "user_declined"
+    unknown = next((a for a in counted if a.status == "unknown"), None)
+    if unknown is not None:
+        return "unknown", unknown.reason
+    if fault is not None:
+        return "failed", fault.reason
+    if "dispatched" in statuses:
+        return "dispatched", "accepted_unverified"
+    return "verified", "ok"
+
+
+class Task:
+    """Một yêu cầu từ một entry point và các action nó sinh ra (spec §3.3, §6).
+
+    Trạng thái luôn tính lại từ `actions` qua `aggregate`, không lưu riêng, để không có
+    hai nguồn sự thật lệch nhau khi action được nối thêm sau (lượt xác nhận).
+    """
+
+    def __init__(self, entry_point, actions=(), parent_task_id=None):
+        self.task_id = str(uuid.uuid4())
+        self.entry_point = entry_point
+        self.actions = list(actions)
+        self.parent_task_id = parent_task_id
+        self.cancelled_reason = None
+
+    def add(self, result):
+        self.actions.append(result)
+
+    def cancel(self, reason):
+        if reason not in REASONS:
+            raise ValueError(f"Mã hủy ngoài danh mục: {reason}")
+        self.cancelled_reason = reason
+
+    @property
+    def legacy(self):
+        # Task có action legacy không vào chỉ số completion hay dữ liệu học (§9.2).
+        return any(a.legacy for a in self.actions)
+
+    @property
+    def status(self):
+        return aggregate(self.actions, self.cancelled_reason)[0]
+
+    @property
+    def reason(self):
+        return aggregate(self.actions, self.cancelled_reason)[1]
 
 
 class RemoteError(Exception):

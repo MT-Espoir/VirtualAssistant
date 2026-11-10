@@ -14,7 +14,8 @@ import time
 
 from agent.agent import Agent
 from agent.actions_facade import AssistantActions
-from agent.tools import NeedsConfirmation, ActionRefused
+from agent.results import ActionResult, Task
+from agent.tools import NeedsConfirmation
 from features.contract import FeatureContext
 from features.activity_insights import ActivityInsightsService
 from features.camera.service import CameraService
@@ -364,17 +365,19 @@ _AGENT_LOCK = threading.Lock()
 
 @measured("unknown", "response_ready")
 def _dispatch(agent, text, bus, fast_match=None, proactive=False):
-    """Xử lý MỘT câu lệnh -> (response, emotion). KHÔNG tự nói (người gọi lo phần NÓI).
+    """Xử lý MỘT câu lệnh -> (response, emotion, task). KHÔNG tự nói (người gọi lo phần NÓI).
 
     Cùng đường với lượt thường: fast-path giao diện/cuộn/chụp, hoặc agent. Tách ra để
-    routine + lịch 'do' tái dùng ĐÚNG pipeline này.
+    routine + lịch 'do' tái dùng ĐÚNG pipeline này. `task` là kết quả có cấu trúc
+    (spec R1 §6); None với lệnh chỉ đổi giao diện (E4), vốn không có action nào.
     """
     bus.emit_debug("agent", f"Xử lý yêu cầu: {text}", {"proactive": proactive})
     control_action = match_control_panel_command(text)
     if control_action is not None and not proactive:
         annotate(channel="fast_local")
         bus.emit_control(control_action)
-        return ("Đã mở bảng điều khiển." if control_action == "show" else "Đã đóng bảng điều khiển."), "neutral"
+        return ("Đã mở bảng điều khiển." if control_action == "show"
+                else "Đã đóng bảng điều khiển."), "neutral", None
     # Scheduled action vẫn được thực thi trong DND, nhưng không được lộ trạng thái UI
     # trước gate. Phần thông báo kết quả sẽ đi qua ProactiveDispatcher sau đó.
     if not proactive:
@@ -408,7 +411,8 @@ def _dispatch(agent, text, bus, fast_match=None, proactive=False):
                           "iot" if fast[0] in {"control_room_ac", "configure_climate_automation"} else "fast_local"))
         noi = _run_fast(agent, fast)
         if noi is not None:                     # None = tool cần duyệt -> để agent đi hỏi
-            return noi, "happy"
+            # Lỗi thì đừng tỏ ra vui: cảm xúc cũng là một cách báo kết quả.
+            return noi.render, ("sad" if noi.is_error else "happy"), Task("fast", [noi])
     if ui_cmd is not None:
         annotate(channel="fast_local")
         bus.emit_ui(**ui_cmd)
@@ -416,42 +420,74 @@ def _dispatch(agent, text, bus, fast_match=None, proactive=False):
                        dict(ui_cmd, resolved_by=ui_resolution),
                        level="SUCCESS")
         print(f"⚡ (giao diện, không qua LLM) {ui_cmd}")
-        return _ui_ack(ui_cmd), "happy"
+        return _ui_ack(ui_cmd), "happy", None
     try:
         annotate(channel="agent")
         with _AGENT_LOCK:                       # chống 2 agent.run song song
             reply = agent.run(text)
-        return reply.text, reply.emotion
+        return reply.text, reply.emotion, reply.task
     except Exception as e:
         annotate(outcome="failed", error_type=type(e).__name__)
         logger.error("Lỗi khi chạy agent: %s", e)
-        return "Xin lỗi, có lỗi khi xử lý yêu cầu.", "sad"
+        text = "Xin lỗi, có lỗi khi xử lý yêu cầu."
+        failed = ActionResult(text, name="agent.run", status="failed",
+                              reason="handler_exception", layer="local")
+        return text, "sad", Task("agent", [failed])
+
+
+def _routine_tail(name, root, steps):
+    """Câu kết routine theo `aggregate` của task gốc (spec R1 §6 E7), không theo số
+    exception: bước trả lỗi bình thường cũng là bước chưa thành công (K3)."""
+    status, reason = root.status, root.reason
+    if status in ("verified", "answered") or reason == "legacy_unclassified":
+        return f"Đã chạy xong routine {name}.", "happy"
+    if status == "dispatched":
+        return (f"Đã chạy routine {name}; có bước mới gửi lệnh, chưa kiểm tra được "
+                f"kết quả."), "neutral"
+    if status == "failed" and not root.legacy:
+        # Có bước legacy thì không biết nó thành công hay không -> không nói "không bước nào".
+        return f"Routine {name} không có bước nào thành công.", "sad"
+    chua_dat = sum(1 for t in steps if t.status not in ("verified", "dispatched", "answered")
+                   and t.reason != "legacy_unclassified")
+    return (f"Đã chạy routine {name}, nhưng có {chua_dat} bước chưa thành công hoặc "
+            f"chưa rõ kết quả."), "sad"
 
 
 def _run_routine(agent, routines, name, bus, synth, voice_io, fast_match=None):
     """Chạy một routine: lặp từng bước qua _dispatch, ĐỌC kết quả mỗi bước. Bước lỗi -> tiếp
-    tục (đếm lỗi). Bỏ qua bước 'chạy routine ...' để chống đệ quy (v1)."""
+    tục. Bước cần xác nhận -> DỪNG routine, vì bước sau sẽ bị hiểu là câu trả lời và làm
+    lời hỏi bị hủy ngầm. Bỏ qua bước 'chạy routine ...' để chống đệ quy (v1)."""
     r = routines.get(name)
     if r is None:
         _say(synth, bus, f"Chưa có routine tên {name}.", "sad")
         return
-    errors = 0
-    for step in r["steps"]:
-        if match_routine_command(step):        # chống đệ quy: không cho routine gọi routine
-            continue
+    root = Task("routine")
+    steps = []
+    todo = [s for s in r["steps"] if not match_routine_command(s)]  # chống đệ quy
+    for i, step in enumerate(todo):
         try:
-            response, emotion = _dispatch(agent, step, bus, fast_match)
+            response, emotion, task = _dispatch(agent, step, bus, fast_match)
         except Exception as e:                 # phòng fast-path ném lỗi -> không vỡ cả routine
             logger.error("Bước routine lỗi (%s): %s", step, e)
-            errors += 1
-            continue
-        _say(synth, bus, response, emotion or guess_emotion(response))
-        if voice_io:
-            _flush_mic_after_speaking(voice_io[0])
-    tail = f"Đã chạy xong routine {r['name']}."
-    if errors:
-        tail += f" Có {errors} bước gặp lỗi."
-    _say(synth, bus, tail, "happy")
+            task = Task("routine", [ActionResult(
+                "", name="routine.step", status="failed", reason="handler_exception",
+                layer="local")])
+            response = None
+        if task is not None:
+            task.parent_task_id = root.task_id
+            root.actions.extend(task.actions)
+            steps.append(task)
+        if response:
+            _say(synth, bus, response, emotion or guess_emotion(response))
+            if voice_io:
+                _flush_mic_after_speaking(voice_io[0])
+        if agent.pending is not None:
+            con_lai = len(todo) - i - 1
+            if con_lai:
+                _say(synth, bus, f"Routine {r['name']} tạm dừng ở đây để chờ bạn trả lời; "
+                                 f"{con_lai} bước sau chưa chạy.", "neutral")
+            return
+    _say(synth, bus, *_routine_tail(r["name"], root, steps))
 
 
 def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
@@ -669,7 +705,7 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                     continue
 
             # 2) NGHĨ — qua _dispatch (fast-path giao diện/cuộn/chụp, hoặc agent)
-            response, emotion = _dispatch(agent, text, bus, fast_match)
+            response, emotion, _task = _dispatch(agent, text, bus, fast_match)
 
             # 3) NÓI — có barge-in (vừa nói vừa nghe wake word) hoặc chặn như cũ
             print(f"Trợ lý: {response}\n")
@@ -733,9 +769,14 @@ def _ui_ack(ui):
     return "Đã cập nhật giao diện."
 
 
+# Trạng thái action có trong từ vựng outcome của telemetry (`utils/telemetry.OUTCOMES`).
+_TELEMETRY_STATUSES = frozenset({"verified", "dispatched", "unknown", "failed", "refused"})
+
+
 @measured("tool", "fast_handler")
 def _run_fast(agent, fast):
-    """Chạy thẳng một tool (fast-path), không qua LLM. Trả câu kết quả để nói.
+    """Chạy thẳng một tool (fast-path), không qua LLM. Trả `ActionResult` mà câu của nó
+    là lời để nói (spec R1 §6 E3).
 
     Trả None nếu tool cần người dùng duyệt: fast-path không có chỗ để hỏi, nên nhường lượt
     cho đường LLM — ở đó agent hoãn hành động và hỏi đúng luồng xác nhận. Không luật nào
@@ -744,23 +785,24 @@ def _run_fast(agent, fast):
     """
     tool_name, tool_args = fast
     try:
-        out = str(agent.registry.run(tool_name, tool_args))
+        out = agent.registry.run_result(tool_name, tool_args)
     except NeedsConfirmation:
         annotate(outcome="awaiting_confirmation")
         logger.info("Fast-path %s cần xác nhận -> nhường cho đường LLM.", tool_name)
         return None
-    except ActionRefused as exc:
-        annotate(outcome="refused")
-        return exc.ly_do
-    except Exception as e:
-        annotate(outcome="failed", error_type=type(e).__name__)
-        logger.error("Lỗi chạy nhanh %s: %s", tool_name, e)
-        return "Xin lỗi, có lỗi khi thực hiện."
-    print(f"⚡ (chạy nhanh, không qua LLM) {tool_name} → {out}")
+    if not out.legacy and out.status in _TELEMETRY_STATUSES:
+        annotate(outcome=out.status)
+    print(f"⚡ (chạy nhanh, không qua LLM) {tool_name} → {out.status}/{out.reason}")
+    if out.reason == "handler_exception":
+        # Chuỗi exception là chi tiết nội bộ, không đọc thành tiếng cho người dùng.
+        logger.error("Lỗi chạy nhanh %s: %s", tool_name, out.render)
+        return out.with_render("Xin lỗi, có lỗi khi thực hiện.")
+    if out.status == "refused":
+        return out
     if tool_name == "control_room_ac":
-        return describe_ac_result(out, tool_args)
+        return out.with_render(describe_ac_result(out, tool_args))
     if tool_name == "configure_climate_automation":
-        return describe_automation_result(out)
+        return out.with_render(describe_automation_result(out))
     return out
 
 
@@ -908,7 +950,7 @@ def _run_scheduled(bus, synth, agent, dispatcher, message, kind, fast_match=None
     trong _dispatch chống chạy song song vòng lặp chính); 'remind' -> chỉ đọc lời nhắc."""
     if kind == "do":
         print(f"\n⏰ Thực thi theo lịch: {message}")
-        response, emotion = _dispatch(agent, message, bus, fast_match, proactive=True)
+        response, emotion, _task = _dispatch(agent, message, bus, fast_match, proactive=True)
         _submit_proactive_speech(dispatcher, synth, bus, response,
                                  emotion or guess_emotion(response), "scheduled_result")
     else:
