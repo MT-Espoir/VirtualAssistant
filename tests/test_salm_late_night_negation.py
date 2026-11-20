@@ -61,7 +61,7 @@ RETAIN = [
 ]
 
 
-@pytest.mark.parametrize('backend', ['json', 'sqlite', 'fallback'])
+@pytest.mark.parametrize('backend', ['json', 'sqlite'])
 @pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('text', RETAIN)
 def test_no_change_is_consumed_without_writes_or_explicit_user_events(
@@ -87,7 +87,7 @@ def test_no_change_is_consumed_without_writes_or_explicit_user_events(
     assert (salm.late_night._muted_day, salm.late_night._snooze_until) == transient
 
 
-@pytest.mark.parametrize('backend', ['json', 'sqlite', 'fallback'])
+@pytest.mark.parametrize('backend', ['json', 'sqlite'])
 def test_clear_commands_persist_and_reset_in_the_real_store(backend, tmp_path):
     policy, path, db, db_path = store(tmp_path, backend)
     storage = Storage()

@@ -115,9 +115,10 @@ def test_unbound_or_legacy_reply_never_completes_task(response):
     bridge, registry, _, _ = setup_agent()
     gate = registry.gate('browser_close_tab', {'keyword': 'r0'})
     bridge.send_command = lambda **_: response
-    with pytest.raises(RuntimeError) as error:
-        registry.run('browser_close_tab', gate['arguments'], confirmed=True)
-    assert 'Đã đóng 1 tab' not in str(error.value)
+    result = registry.run_result('browser_close_tab', gate['arguments'], confirmed=True)
+    # Bằng chứng không khớp tập đã duyệt: chưa rõ kết quả, có thể đã có side effect.
+    assert (result.status, result.side_effect_possible) == ('unknown', True)
+    assert result.is_error and 'Đã đóng 1 tab' not in result
 
 
 def test_extension_preview_uses_minimal_target_metadata():
@@ -284,3 +285,18 @@ def test_bound_bridge_response_ignores_other_socket():
         reply = await bridge._send_and_wait(dict(COMMIT), .1, expected_connection='session-a')
         assert reply['sender'] == 'right' and not bridge._pending and not bridge._pending_sources
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('channel', ['voice', 'panel'])
+@pytest.mark.parametrize('change', ['user_closed_tab', 'navigation'])
+def test_target_change_asks_for_review_instead_of_generic_error(channel, change):
+    """Smoke R0.3 ca 3: người dùng tự đóng/đổi tab đã duyệt trong lúc chờ xác nhận."""
+    bridge, _, _, agent = setup_agent()
+    asked = agent.run('đóng tab r0')
+    if change == 'user_closed_tab': bridge.tabs.pop(0)
+    if change == 'navigation': bridge.tabs[0]['url'] = 'https://other.example.invalid/'
+    reply = agent.run('có').text if channel == 'voice' else agent.confirm_pending('yes')
+    assert not bridge.removed
+    assert 'chưa đóng tab nào' in reply and 'yêu cầu lại' in reply and 'Lỗi' not in reply
+    [action] = asked.task.actions
+    assert (action.status, action.reason) == ('not_attempted', 'target_changed')

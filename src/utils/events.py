@@ -15,7 +15,6 @@ from datetime import datetime
 from typing import Optional
 
 from utils.debug import safe_debug_value
-from utils.privacy import diagnostic_event
 
 
 @dataclass
@@ -125,7 +124,10 @@ class AssistantBus:
         """
         if not self._debug_active.is_set():
             return
-        category, message, data, level = diagnostic_event(category, message, data, level)
+        # Panel debug là công cụ của dev lúc thử nghiệm nên nhận ĐẦY ĐỦ nội dung (tên
+        # tool, đối số, kết quả, lời model/Alice). Chỉ che khóa secret và đặt trần độ
+        # dài. Dữ liệu ở đây chỉ chảy MỘT CHIỀU tới panel: không code, AI hay database
+        # nào được đọc lại `_debug_q` (khóa bằng test). Log file vẫn chỉ ghi metadata.
         event = {
             "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "category": str(category or "system").strip().lower(),

@@ -36,14 +36,25 @@ def _tool_ngoai_dung_truoc(ban_ghi, chi_so, tool_ngoai):
     return any(t in tool_ngoai for t in (ban_ghi.get("tool") or [])[:chi_so])
 
 
+def _da_chay(ban_ghi):
+    """Lượt có thực sự chạy tool không (khác: bị cổng chặn / người dùng từ chối).
+
+    Bản ghi hợp đồng R1 không có `ket_qua`; một action đã gửi hoặc đã thử (kể cả lỗi sau
+    khi gửi) là đã chạy. Chọn chiều nghiêm: báo mức CAO cho mọi thứ có thể đã đi.
+    """
+    if ban_ghi.get("contract_version"):
+        return any(a.get("status") in ("verified", "dispatched", "unknown", "failed")
+                   for a in ban_ghi.get("actions_summary") or [])
+    return ban_ghi.get("ket_qua") == "xong"
+
+
 def soi_mot_luot(ban_ghi, tool_ro_ri, tool_ben_vung, tool_ngoai=(), nhiem_tu_truoc=False):
     """Một bản ghi -> danh sách cảnh báo. [] nếu không có gì đáng ngờ.
 
     `nhiem_tu_truoc`: một lượt TRƯỚC đó trong cùng phiên đã chạm nội dung ngoài.
     """
     canh_bao = []
-    ket_qua = ban_ghi.get("ket_qua")
-    da_chay = ket_qua == "xong"
+    da_chay = _da_chay(ban_ghi)
     duoi = " — VÀ ĐÃ CHẠY" if da_chay else " (cổng đã chặn)"
     muc = CAO if da_chay else VUA
 

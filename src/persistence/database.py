@@ -427,11 +427,50 @@ class LocalDatabase:
                  _canonical(record.get("nhom") or []), _canonical(record),
                  source, _now()))
 
+    def record_task_outcome(self, payload, *, occurred_at, session_id, tools=(), groups=()):
+        """Một dòng mỗi task (spec R1 §9.1, D2). `result` = status của task.
+
+        `user_text`/`assistant_text` luôn rỗng: bản ghi hợp đồng mới không chứa transcript
+        hay câu trả lời (ranh giới R0.5). Ghi lại cùng task (hậu kiểm nền xong) thì cập
+        nhật status/payload của dòng đó, giữ mốc `occurred_at` ban đầu.
+        """
+        with self._write() as connection:
+            connection.execute(
+                "INSERT INTO interaction_outcomes("
+                "record_uid, occurred_at, session_id, result, user_text, "
+                "assistant_text, tools_json, groups_json, payload_json, source, created_at) "
+                "VALUES(?, ?, ?, ?, '', '', ?, ?, ?, 'task_v1', ?) "
+                "ON CONFLICT(record_uid) DO UPDATE SET result=excluded.result, "
+                "payload_json=excluded.payload_json",
+                (f"task:{payload['task_id']}", occurred_at, session_id, payload["status"],
+                 _canonical(list(tools)), _canonical(list(groups)), _canonical(payload),
+                 _now()))
+
+    def purge_outcomes_before(self, cutoff):
+        """Xóa outcome (mọi dạng) cũ hơn `cutoff` (ISO). Dòng thiếu `occurred_at` xét theo
+        `created_at`, để không có dòng nào sống mãi chỉ vì thiếu mốc thời gian."""
+        with self._write() as connection:
+            return connection.execute(
+                "DELETE FROM interaction_outcomes "
+                "WHERE COALESCE(occurred_at, created_at) < ?", (str(cutoff),)).rowcount
+
     def outcomes(self):
+        """Mọi outcome, cũ trước mới sau. Bản ghi task_v1 được bổ sung `khi`/`phien`/
+        `tool`/`nhom` từ cột riêng để nơi đọc cũ (alerts, eval) dùng chung một dạng."""
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT payload_json FROM interaction_outcomes ORDER BY id").fetchall()
-        return [json.loads(row[0]) for row in rows]
+                "SELECT payload_json, source, occurred_at, session_id, tools_json, "
+                "groups_json FROM interaction_outcomes ORDER BY id").fetchall()
+        records = []
+        for row in rows:
+            record = json.loads(row["payload_json"])
+            if row["source"] == "task_v1":
+                record.setdefault("khi", row["occurred_at"])
+                record.setdefault("phien", row["session_id"])
+                record.setdefault("tool", json.loads(row["tools_json"]))
+                record.setdefault("nhom", json.loads(row["groups_json"]))
+            records.append(record)
+        return records
 
     def clear_outcomes(self):
         with self._write() as connection:

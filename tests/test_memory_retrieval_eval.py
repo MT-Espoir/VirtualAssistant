@@ -43,9 +43,11 @@ def test_production_retrieval_khong_thut_lui_so_voi_baseline():
 
 
 def test_outcome_analysis_khong_bien_tuong_quan_thanh_nhan_qua():
+    # R1.4: "xong" cũ không phải bằng chứng thành công; chỉ task hợp đồng mới verified đếm.
     records = [
-        {"ket_qua": "xong", "memory_retrieval": {"selected_count": 2}},
-        {"ket_qua": "loi_tool", "memory_retrieval": {"selected_count": 0}},
+        {"contract_version": 1, "status": "verified", "legacy": False,
+         "memory_retrieval": {"selected_count": 2}},
+        {"ket_qua": "xong", "memory_retrieval": {"selected_count": 0}},
         {"ket_qua": "xong"},
     ]
     report = analyze_traced_outcomes(records)

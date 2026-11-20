@@ -98,7 +98,7 @@ def test_tool_co_preview_nhung_tham_so_khong_phai_email_thi_khong_chan():
 
 def test_gate_tra_ve_du_thu_de_di_hoi():
     g = registry_with(actions=_actions()).gate("close_app", {"app_name": "chrome"})
-    assert set(g) == {"name", "arguments", "phrase", "preview"}
+    assert set(g) == {"name", "arguments", "phrase", "preview", "voice"}
     assert g["name"] == "close_app" and g["arguments"] == {"app_name": "chrome"}
 
 

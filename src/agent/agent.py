@@ -14,8 +14,10 @@ Agent tách thẻ, trả AgentReply(text sạch, emotion).
 Phụ thuộc tiêm vào (llm, registry) nên test được với LLM giả.
 """
 
+import contextvars
 import re
 import json
+import threading
 import time
 from dataclasses import dataclass
 
@@ -31,6 +33,7 @@ from memory.consolidation import (EXTRACT_SYSTEM, parse_extracted_facts,
 from agent.persona import (score_fluster, score_user_valence, parse_trait_nudges,
                            PERSONA_TUNE_SYSTEM)
 from voice.fast_commands import match_confirmation
+from voice.recovery import VoiceUtterance
 from utils.config import config
 from utils.logger import get_logger
 from utils.telemetry import measured
@@ -57,9 +60,18 @@ class AgentReply:
     task: Task = None        # kết quả có cấu trúc của lượt (spec R1 §3.3); None = không có
 
 
+# Lời hỏi xác nhận hết hiệu lực sau chừng này (R3.3, chốt 2026-11-12): "có" muộn hơn không
+# còn duyệt hành động cũ, người dùng phải yêu cầu lại.
+CONFIRMATION_TTL_S = 60.0
+_EXPIRED_TEXT = "Lời hỏi lúc nãy đã quá 60 giây nên tôi chưa làm gì. Bạn yêu cầu lại giúp tôi nhé."
+_SLOW_TEXT = "Tôi xử lý hơi lâu nên chưa làm gì cả. Bạn nói lại giúp tôi nhé."
+# Model chậm bị bỏ chờ vẫn có thể còn chạy; quá chừng này lượt bỏ dở thì không mở thêm.
+_MAX_ABANDONED_LLM = 2
+
+
 def _refused(name, ly_do):
     """Action bị cổng chính sách chặn trước khi chạy (spec §3.1 `refused`)."""
-    return ActionResult(f"Không thực hiện: {ly_do}.", name=name, status="refused",
+    return ActionResult(f"Không thực hiện: {str(ly_do).rstrip('.')}.", name=name, status="refused",
                         reason="policy_refused", layer="local")
 
 
@@ -108,7 +120,7 @@ class Agent:
                  extractor=None, persona=None, mood=None, habits=None,
                  auto_tune: bool = False, persona_tuner=None,
                  skip_respond_for_speakable: bool = False, on_pending=None,
-                 outcomes=None):
+                 outcomes=None, task_sink=None):
         self.llm = llm
         self.registry = registry
         self.system = system
@@ -126,9 +138,13 @@ class Agent:
         # OutcomeLog: nhật ký KẾT QUẢ mỗi lượt (memory/outcomes.py). None = không ghi.
         # Agent chỉ đưa dict; nó không biết file hay JSONL là gì.
         self.outcomes = outcomes
+        # TaskOutcomeSink: một dòng mỗi task, không transcript (R1.4). None = không ghi.
+        # Entry point khác trong app.py ghi task của chúng qua chính thuộc tính này.
+        self.task_sink = task_sink
         self._luot = None            # sổ theo dõi của lượt đang chạy (None = chưa mở)
         # Task của lượt đang chạy; sống cùng `_luot`, kể cả qua lượt xác nhận (spec §6 E2).
         self._task = None
+        self._abandoned_llm = []     # thread model bị bỏ chờ (R3.5), dọn khi đã xong
         # VET NHIỄM: còn bao nhiêu lượt nữa thì ngữ cảnh vẫn coi là đã chạm nội dung ngoài.
         #
         # KHÔNG phải một lượt: kết quả tool thô chỉ sống trong lượt hiện tại, nhưng CÂU
@@ -216,17 +232,20 @@ class Agent:
         return "\n\n".join(p for p in parts if p)
 
     @measured("agent", "agent_run")
-    def run(self, user_text: str) -> AgentReply:
-        """Chạy một lượt qua vòng lặp tool-calling, có nhớ ngữ cảnh trước đó."""
+    def run(self, user_text: str, parent_task_id=None) -> AgentReply:
+        """Chạy một lượt qua vòng lặp tool-calling, có nhớ ngữ cảnh trước đó.
+
+        `parent_task_id`: lượt này là một bước của routine/lịch (spec R1 §3.3).
+        """
         try:
-            return self._run(user_text)
+            return self._run(user_text, parent_task_id)
         except Exception as e:
             # Lượt ném ra ngoài (app.py bắt và nói "có lỗi khi xử lý"). Ghi lại RỒI ném
             # tiếp — nhật ký không được nuốt lỗi, nó chỉ quan sát.
             self._chot_luot("hong", f"{type(e).__name__}: {e}")
             raise
 
-    def _run(self, user_text: str) -> AgentReply:
+    def _run(self, user_text: str, parent_task_id=None) -> AgentReply:
         # Nếu lượt trước đã hỏi xác nhận một hành động khó hoàn tác: giải quyết trước.
         if self.pending is not None:
             reply = self._resolve_pending(user_text)
@@ -236,7 +255,7 @@ class Agent:
 
         # Mở sổ theo dõi kết quả cho lượt này (xem memory/outcomes.py). Đặt SAU khối
         # trên vì lượt xác nhận thuộc về bản ghi của lượt trước, không mở bản ghi mới.
-        self._bat_dau_luot(user_text)
+        self._bat_dau_luot(user_text, parent_task_id)
         if self._nhiem > 0:                      # ngữ cảnh nhiễm phai dần theo cửa sổ STM
             self._nhiem -= 1
 
@@ -255,9 +274,16 @@ class Agent:
         from features.iot.fast import match_ac_automation, describe_automation_result
         ac_rule_requested = match_ac_automation(user_text) is not None
         ac_rule_result = None
+        turn_started = time.monotonic()
+        is_voice = isinstance(user_text, VoiceUtterance)
         for iteration in range(self.max_iterations):
             llm_started = time.perf_counter()
-            turn = self.llm.generate(system=system, messages=messages, tools=tools)
+            turn = self._generate(system=system, messages=messages, tools=tools)
+            if turn is None:
+                # Model quá trần thời gian: không chờ thêm, kết quả đến sau bị bỏ (R3.5).
+                final_text = _SLOW_TEXT
+                break
+            voice_late = is_voice and time.monotonic() - turn_started > config.VOICE_DEADLINE_SECONDS
             self._debug_llm_turn(
                 turn, iteration + 1,
                 duration_ms=(time.perf_counter() - llm_started) * 1000)
@@ -302,7 +328,7 @@ class Agent:
                     if call.name == "control_room_ac":
                         call.arguments.update(ac_request[1])
             try:
-                deferred = self._find_destructive(turn.tool_calls, user_text)
+                deferred = self._find_destructive(turn.tool_calls, user_text, voice_late)
             except ActionRefused as exc:
                 self._ghi_nhan_tool(exc.name)
                 self._ghi_nhan_loi(f"{exc.name}: {exc.ly_do}")
@@ -327,12 +353,16 @@ class Agent:
                 # nhau và không học được gì. Tool bị từ chối vẫn là tool model đã CHỌN.
                 self._ghi_nhan_tool(deferred["name"])
                 deferred["_camera_gesture_ready_at"] = time.monotonic()
+                deferred["_asked_at"] = time.monotonic()
                 self.pending = deferred
                 shown = self._show_pending(deferred.get("preview"))
                 # Có gì để NHÌN thì đừng bắt người dùng nghe lại — mắt đọc một lá thư
                 # nhanh hơn tai nghe TTS đọc nó rất nhiều, và soát lỗi được.
                 look = " Bạn xem bản nháp trên màn hình giúp tôi." if shown else ""
-                final_text = (f"Bạn có chắc muốn {deferred['phrase']} không?{look} "
+                why = {"unsure": "Tôi chưa chắc đã nghe đúng. ",
+                       "late": "Tôi xử lý hơi lâu nên hỏi lại cho chắc. "}.get(
+                           deferred.get("voice"), "")
+                final_text = (f"{why}Bạn có chắc muốn {deferred['phrase']} không?{look} "
                               f"Nói 'có' để tôi làm, 'không' để bỏ qua.")
                 break
 
@@ -600,11 +630,11 @@ class Agent:
         return turn.text
 
     # ------------------------- nhật ký kết quả ------------------------- #
-    def _bat_dau_luot(self, user_text):
+    def _bat_dau_luot(self, user_text, parent_task_id=None):
         """Mở sổ theo dõi cho một lượt. Xem `memory/outcomes.py` cho ý nghĩa các trường."""
         self._luot = {"cau": user_text, "dap": "", "tool": [], "nhom": [], "so_vong": 0,
                       "nguon_ngoai": False, "loi": "", "ket": None}
-        self._task = Task("agent")
+        self._task = Task("agent", parent_task_id=parent_task_id)
 
     def _them_ket_qua(self, result):
         """Nối kết quả một action vào task đang mở. Không có task (đã đóng) -> bỏ qua."""
@@ -625,11 +655,15 @@ class Agent:
         Gọi nhiều lần cho một lượt là vô hại: lần đầu đóng sổ, các lần sau không làm gì.
         Cần tính chất đó vì `run()` bọc ngoài bằng except để bắt ca `hong`.
         """
-        so = self._luot
+        so, task = self._luot, self._task
         self._luot = None
         self._task = None
         if so is None:
             return
+        if self.task_sink is not None:
+            self.task_sink.record(task, tools=so["tool"], groups=so["nhom"],
+                                  nguon_ngoai=so["nguon_ngoai"],
+                                  memory_retrieval=so.get("memory_retrieval"))
         if ket_qua is None:
             ket_qua = so["ket"] or ("loi_tool" if so["loi"] else "xong")
         if self.outcomes is None:
@@ -672,7 +706,7 @@ class Agent:
                 return {"name": call.name, "ly_do": ly_do}
         return None
 
-    def _find_destructive(self, tool_calls, user_text=None):
+    def _find_destructive(self, tool_calls, user_text=None, voice_late=False):
         """Trả {name, arguments, phrase, preview} cho lời gọi CẦN DUYỆT đầu tiên, hoặc None.
 
         Chính sách "lời gọi nào cần duyệt" nằm ở `ToolRegistry.gate` — hàm này chỉ soi CẢ
@@ -683,7 +717,7 @@ class Agent:
         for call in tool_calls:
             can_duyet = self.registry.gate(call.name, call.arguments or {},
                                            nhiem=self._nhiem > 0,
-                                           user_text=user_text)
+                                           user_text=user_text, voice_late=voice_late)
             if can_duyet is not None:
                 return can_duyet
         return None
@@ -711,6 +745,8 @@ class Agent:
         """
         if self.pending is None:
             return None
+        if self._expire_pending():
+            return _EXPIRED_TEXT
         act = self.pending
         self.pending = None
         self._show_pending(None)              # xong việc -> dẹp panel
@@ -725,6 +761,49 @@ class Agent:
         self._chot_luot("tu_choi", "nguoi_dung_noi_khong", dap=text)
         return text
 
+    def _expire_pending(self):
+        """Hủy lời hỏi đã quá CONFIRMATION_TTL_S (R3.3). Trả True nếu vừa hủy."""
+        asked = (self.pending or {}).get("_asked_at")
+        if asked is None or time.monotonic() - asked <= CONFIRMATION_TTL_S:
+            return False
+        self.pending = None
+        self._show_pending(None)
+        if self._task is not None:
+            self._task.cancel("confirmation_expired")
+        self._chot_luot("bo_giua_chung", "loi_hoi_het_han")
+        return True
+
+    def _generate(self, **request):
+        """Gọi model với trần `LLM_TURN_CAP_SECONDS`; quá trần trả None và bỏ kết quả muộn.
+
+        Thread bị bỏ chờ không bị giết (không có cách dừng request HTTP an toàn), nên đếm
+        số thread còn chạy; quá `_MAX_ABANDONED_LLM` thì không mở request mới (R3.5).
+        """
+        self._abandoned_llm = [t for t in self._abandoned_llm if t.is_alive()]
+        if len(self._abandoned_llm) >= _MAX_ABANDONED_LLM:
+            logger.warning("Model còn %d lượt chậm chưa xong; không mở request mới",
+                           len(self._abandoned_llm))
+            return None
+        box = {}
+        context = contextvars.copy_context()
+
+        def call():
+            try:
+                box["turn"] = context.run(self.llm.generate, **request)
+            except BaseException as exc:          # chuyển lỗi về lượt chính
+                box["error"] = exc
+
+        worker = threading.Thread(target=call, daemon=True, name="llm-turn")
+        worker.start()
+        worker.join(config.LLM_TURN_CAP_SECONDS)
+        if worker.is_alive():
+            self._abandoned_llm.append(worker)
+            logger.warning("Model quá %.0f s; bỏ chờ lượt này", config.LLM_TURN_CAP_SECONDS)
+            return None
+        if "error" in box:
+            raise box["error"]
+        return box["turn"]
+
     def _resolve_pending(self, user_text):
         """Xử lý câu trả lời cho hành động đang chờ xác nhận.
 
@@ -732,6 +811,11 @@ class Agent:
         coi câu này là yêu cầu mới).
         """
         decision = match_confirmation(user_text)
+        if self._expire_pending():
+            if decision is None:              # câu mới: xử lý như yêu cầu mới
+                return None
+            self._remember(user_text, _EXPIRED_TEXT)
+            return AgentReply(text=_EXPIRED_TEXT, emotion="neutral")
         if decision is None:
             self.pending = None
             self._show_pending(None)          # bỏ chờ -> panel không được để lại lơ lửng

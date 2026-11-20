@@ -103,19 +103,21 @@ class CareStyleStore:
         if clean is None or not clean:
             return False
         with self._lock:
-            self._values.update(clean)
-            self._save()
+            values = dict(self._values, **clean)
+            self._save(values)              # ghi trước, lỗi thì ném (spec R1 §5)
+            self._values = values
         return True
 
     def reset(self):
         with self._lock:
-            self._values = dict(DEFAULT_CARE_STYLE)
             if self.path and self.path.exists():
                 try:
                     os.remove(self.path)
                 except OSError:
+                    # Không xóa được thì ghi đè mặc định; ghi cũng lỗi thì ném.
                     logger.warning("SALM không xoá được care style", exc_info=True)
-                    self._save()
+                    self._save(DEFAULT_CARE_STYLE)
+            self._values = dict(DEFAULT_CARE_STYLE)
         return self.snapshot()
 
     def _validated(self, data, partial=False):
@@ -146,9 +148,9 @@ class CareStyleStore:
             logger.warning("SALM bỏ qua care style hỏng; dùng mặc định", exc_info=True)
             self._values = dict(DEFAULT_CARE_STYLE)
 
-    def _save(self):
+    def _save(self, values):
         if self.path:
-            write_json(str(self.path), dict(self._values))
+            write_json(str(self.path), dict(values))
 
 
 def style_confirmation(changes, reset=False):

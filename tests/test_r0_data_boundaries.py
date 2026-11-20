@@ -18,39 +18,52 @@ from test_r0_findings import isolated, node_fixture
 PRIVATE = 'R05_PRIVATE_TRANSCRIPT_EMAIL_URL_TOKEN'
 
 
-@pytest.mark.parametrize('key', ['text', 'transcript', 'result', 'output', 'arguments', 'prompt',
-    'body', 'title', 'url', 'path', 'exception', 'unknown', PRIVATE])
-def test_bus_drops_unlabelled_content_and_unknown_keys(key):
-    bus = AssistantBus()
-    bus.emit_debug('voice', PRIVATE, {key: PRIVATE, 'duration_ms': 12.5, 'characters': 40})
+# Quyết định của người duy trì (2026-11-12): panel debug là công cụ dev lúc thử nghiệm nên
+# nhận ĐẦY ĐỦ nội dung. Ranh giới R0.5 còn lại: log file/console chỉ metadata, khóa secret
+# luôn bị che, và dữ liệu panel chỉ chảy một chiều (không code/AI/database nào đọc lại).
+
+def test_panel_keeps_content_but_masks_secret_keys():
+    bus = AssistantBus(); bus.set_debug_enabled(True)
+    bus.emit_debug('tool', PRIVATE, {'arguments': {'q': PRIVATE}, 'token': PRIVATE,
+                                     'result': PRIVATE})
     event = bus.drain_debug()[0]
-    assert PRIVATE not in json.dumps(event)
-    assert event['data'] == {'duration_ms': 12.5, 'characters': 40}
+    assert event['message'] == PRIVATE and event['data']['arguments'] == {'q': PRIVATE}
+    assert event['data']['result'] == PRIVATE and event['data']['token'] == '<đã che>'
     bus.emit(text=PRIVATE)
     assert bus.drain()[0].text == PRIVATE  # Functional UI remains a conversation surface.
 
 
-@pytest.mark.parametrize('value', [PRIVATE, {'nested': PRIVATE}, [PRIVATE], float('nan'), float('inf'), 10**999])
-def test_allowed_field_names_do_not_grant_arbitrary_content(value):
-    bus = AssistantBus(); bus.emit_debug(PRIVATE, PRIVATE, {'duration_ms': value, 'emotion': PRIVATE}, level=PRIVATE)
-    event = bus.drain_debug()[0]
-    assert event['category'] == 'system' and event['level'] == 'INFO'
-    assert event['data'] == {} and PRIVATE not in str(event)
+def test_panel_retains_nothing_when_debug_is_off():
+    bus = AssistantBus(); bus.set_debug_enabled(False)
+    bus.emit_debug('tool', PRIVATE, {'result': PRIVATE})
+    assert bus.drain_debug() == []
 
 
-def test_registry_sanitizes_before_custom_debug_sink_and_keeps_tool_result():
+def test_registry_sends_full_tool_details_to_panel_sink():
     events = []; registry = ToolRegistry()
     registry.register(Tool('fixture', '', {}, lambda **_: PRIVATE))
     registry.set_debug_sink(lambda *args, **kwargs: events.append((args, kwargs)))
     assert registry.run('fixture', {'input': PRIVATE}) == PRIVATE
-    assert PRIVATE not in str(events)
-    assert events[-1][0][2]['event_code'] == 'returned'
+    started, returned = events[0][0][2], events[-1][0][2]
+    assert started['name'] == 'fixture' and started['arguments'] == {'input': PRIVATE}
+    assert returned['event_code'] == 'returned' and returned['result'] == PRIVATE
 
 
-def test_log_file_and_panel_do_not_receive_message_args_or_traceback(tmp_path, monkeypatch):
+def test_panel_queue_is_read_only_by_the_debug_window():
+    """Một chiều: chỉ cửa sổ avatar (vẽ panel) được rút `drain_debug`; không ai đọc thẳng
+    `_debug_q`. Code, AI hay database lấy dữ liệu từ panel là vi phạm."""
+    readers = sorted(path.as_posix() for path in Path('src').rglob('*.py')
+                     if 'drain_debug(' in path.read_text(encoding='utf-8')
+                     or '_debug_q' in path.read_text(encoding='utf-8'))
+    assert readers == ['src/ui/avatar.py', 'src/utils/events.py']
+    assert '_debug_q' not in Path('src/ui/avatar.py').read_text(encoding='utf-8')
+
+
+def test_log_file_stays_metadata_while_panel_gets_full_record(tmp_path, monkeypatch):
     from utils import logger as module
     path = tmp_path/'diagnostic.log'; monkeypatch.setattr(module.config, 'LOG_FILE', str(path))
-    bus = AssistantBus(); panel = DebugBusLogHandler(bus); file = module._file_handler()
+    bus = AssistantBus(); bus.set_debug_enabled(True)
+    panel = DebugBusLogHandler(bus); file = module._file_handler()
     try:
         try: raise ValueError(PRIVATE)
         except ValueError:
@@ -60,7 +73,9 @@ def test_log_file_and_panel_do_not_receive_message_args_or_traceback(tmp_path, m
         file.emit(record); panel.emit(record)
         assert record.getMessage().count(PRIVATE) == 2  # Sanitizer does not mutate business record.
     finally: file.close()
-    assert PRIVATE not in path.read_text(encoding='utf-8') and PRIVATE not in str(bus.drain_debug())
+    assert PRIVATE not in path.read_text(encoding='utf-8')
+    [event] = bus.drain_debug()
+    assert event['message'].count(PRIVATE) == 3        # câu log + traceback cho dev
 
 
 def test_logger_formatter_does_not_append_exception_or_stack():

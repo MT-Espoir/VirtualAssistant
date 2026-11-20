@@ -8,6 +8,7 @@ Từ vựng, danh mục mã lý do và quy tắc ở đây theo `docs/alice_resu
 thuộc tính, không nằm trong câu.
 """
 
+import time
 import uuid
 
 STATUSES = frozenset({"verified", "dispatched", "unknown", "failed", "refused",
@@ -24,6 +25,7 @@ REASONS = frozenset({
     "process_exit_nonzero", "storage_error", "policy_refused", "user_declined",
     "superseded_by_new_request", "suppressed_by_dnd", "invalid_arguments",
     "handler_exception", "unexpected_response", "legacy_unclassified",
+    "confirmation_expired",
 })
 
 LAYERS = frozenset({"local", "bridge", "extension", "page", "gateway", "mqtt", "node",
@@ -31,15 +33,37 @@ LAYERS = frozenset({"local", "bridge", "extension", "page", "gateway", "mqtt", "
 
 EVIDENCE_POLICIES = frozenset({"read", "local_commit", "read_after_write", "dispatch_only"})
 
+# Khóa được phép trong bằng chứng (spec §11): không title, URL đầy đủ, nội dung hay render.
+_TARGET_KEYS = frozenset({"tab_id", "domain", "profile_id", "room_id", "device_id", "app",
+                          "reminder_id", "record_id"})
+_VALUE_KEYS = frozenset({"paused", "is_playing", "volume", "exit_code", "command_status",
+                         "enabled", "cutoff_minute", "closed_count", "failed_count"})
+
+
+def observation(kind, layer, target=None, value=None):
+    """Một quan sát làm bằng chứng (spec §3.3), chỉ giữ khóa đã allowlist (§11)."""
+    if layer not in LAYERS:
+        raise ValueError(f"Tầng ngoài danh mục: {layer}")
+    return {"kind": kind, "layer": layer, "observed_at": time.monotonic(),
+            "target": {k: v for k, v in (target or {}).items() if k in _TARGET_KEYS},
+            "value": {k: v for k, v in (value or {}).items() if k in _VALUE_KEYS}}
+
 
 class ActionResult(str):
-    """Câu trả lời của tool kèm trạng thái, mã lý do và tầng xa nhất đã biết chắc."""
+    """Câu trả lời của tool kèm trạng thái, mã lý do và tầng xa nhất đã biết chắc.
+
+    `started_at`/`ended_at` là `time.monotonic()` của process (R1.5), do registry điền khi
+    handler không tự điền; `evidence_policy` là khai báo của tool đã sinh kết quả.
+    """
 
     def __new__(cls, render, *, name, status, reason, layer,
-                side_effect_possible=False, request_id=None, legacy=False):
+                side_effect_possible=False, request_id=None, legacy=False, action_id=None,
+                evidence=()):
         if status not in STATUSES or reason not in REASONS or layer not in LAYERS:
             raise ValueError(f"ActionResult sai hợp đồng: {status}/{reason}/{layer}")
         result = super().__new__(cls, render)
+        # Mỗi lần thử một id (spec §3.5): phân biệt retry khi ghi outcome.
+        result.action_id = action_id or uuid.uuid4().hex
         result.name = name
         result.status = status
         result.reason = reason
@@ -47,17 +71,27 @@ class ActionResult(str):
         result.side_effect_possible = side_effect_possible
         result.request_id = request_id
         result.legacy = legacy
+        result.evidence = tuple(evidence)
+        result.evidence_policy = None
+        result.started_at = result.ended_at = 0.0
         return result
 
     @property
     def render(self):
         return str.__str__(self)
 
+    @property
+    def duration_ms(self):
+        if not self.started_at or self.ended_at < self.started_at:
+            return None
+        return round((self.ended_at - self.started_at) * 1000, 1)
+
     def with_render(self, render):
-        """Cùng kết quả, câu diễn đạt khác (vd câu nói gọn cho fast path)."""
-        return ActionResult(render, name=self.name, status=self.status, reason=self.reason,
-                            layer=self.layer, side_effect_possible=self.side_effect_possible,
-                            request_id=self.request_id, legacy=self.legacy)
+        """Cùng kết quả (cùng action_id, bằng chứng, mốc), câu diễn đạt khác."""
+        copy = ActionResult(render, name=self.name, status=self.status, reason=self.reason,
+                            layer=self.layer)
+        copy.__dict__.update(self.__dict__)
+        return copy
 
     @property
     def is_error(self):
@@ -122,8 +156,10 @@ class Task:
     hai nguồn sự thật lệch nhau khi action được nối thêm sau (lượt xác nhận).
     """
 
-    def __init__(self, entry_point, actions=(), parent_task_id=None):
-        self.task_id = str(uuid.uuid4())
+    def __init__(self, entry_point, actions=(), parent_task_id=None, task_id=None):
+        # `task_id` truyền vào khi task đã được cấp từ trước và phải sống qua restart
+        # (mục lịch lưu đĩa, spec §3.5); còn lại cấp mới.
+        self.task_id = task_id or str(uuid.uuid4())
         self.entry_point = entry_point
         self.actions = list(actions)
         self.parent_task_id = parent_task_id

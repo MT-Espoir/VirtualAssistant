@@ -178,7 +178,7 @@ def _run_routine(monkeypatch, outcomes, pending_after=None):
     agent = SimpleNamespace(pending=None)
     queue = list(outcomes)
 
-    def fake_dispatch(_agent, step, _bus, _fast=None):
+    def fake_dispatch(_agent, step, _bus, _fast=None, **_kw):
         task = queue.pop(0)
         if step == pending_after:
             agent.pending = {"name": "luu"}
@@ -195,7 +195,7 @@ def test_routine_with_a_returned_error_does_not_say_done(monkeypatch):
     said = _run_routine(monkeypatch, [Task("fast", [_r("verified")]),
                                       Task("fast", [_r("failed")]),
                                       Task("fast", [_r("verified")])])
-    assert "xong" not in said[-1] and "1 bước" in said[-1]
+    assert "xong" not in said[-1] and "bước 2" in said[-1]
 
 
 def test_routine_with_only_legacy_steps_keeps_old_tail(monkeypatch):
@@ -207,4 +207,182 @@ def test_routine_with_only_legacy_steps_keeps_old_tail(monkeypatch):
 def test_routine_stops_at_a_step_waiting_for_confirmation(monkeypatch):
     said = _run_routine(monkeypatch, [Task("agent"), Task("agent")], pending_after="b")
     assert said == ["bước a", "bước b",
-                    "Routine sáng tạm dừng ở đây để chờ bạn trả lời; 1 bước sau chưa chạy."]
+                    "Routine sáng tạm dừng ở đây để chờ bạn trả lời; còn 1 bước sau."]
+
+
+def _paused_routine(monkeypatch):
+    """Routine 3 bước dừng ở bước b; trả (app, agent, paused, said, task chờ)."""
+    import app
+    said, waiting = [], Task("agent")
+    agent = SimpleNamespace(pending=None)
+    queue = [Task("fast", [_r("verified")]), waiting, Task("fast", [_r("verified")])]
+
+    def fake_dispatch(_agent, step, _bus, _fast=None, **_kw):
+        if step == "b":
+            agent.pending = {"name": "luu"}
+        return f"bước {step}", None, queue.pop(0)
+
+    monkeypatch.setattr(app, "_dispatch", fake_dispatch)
+    monkeypatch.setattr(app, "_say", lambda _s, _b, text, _e: said.append(text))
+    routines = SimpleNamespace(get=lambda _n: {"name": "sáng", "steps": ["a", "b", "c"]})
+    paused = app._run_routine(agent, routines, "sáng", None, None, None)
+    return app, agent, paused, said, waiting
+
+
+def test_routine_resumes_after_yes_and_counts_the_confirmed_step(monkeypatch):
+    app, agent, paused, said, waiting = _paused_routine(monkeypatch)
+    agent.pending = None                      # người dùng nói "có", bước b chạy xong
+    waiting.add(_r("verified"))
+    assert app._resume_routine(agent, paused, waiting, None, None, None) is None
+    assert said[-2:] == ["bước c", "Đã chạy xong routine sáng."]
+
+
+def test_routine_stops_after_no(monkeypatch):
+    app, agent, paused, said, waiting = _paused_routine(monkeypatch)
+    agent.pending = None
+    waiting.add(_r("declined"))
+    assert app._resume_routine(agent, paused, waiting, None, None, None) is None
+    assert said[-1] == "Routine sáng dừng theo ý bạn. 1 bước sau chưa chạy."
+
+
+def test_routine_is_dropped_when_user_changes_topic(monkeypatch):
+    app, agent, paused, said, waiting = _paused_routine(monkeypatch)
+    agent.pending = None
+    waiting.cancel("superseded_by_new_request")
+    count = len(said)
+    assert app._resume_routine(agent, paused, Task("agent"), None, None, None) is None
+    assert len(said) == count                 # không chạy bước c, không nói thêm
+
+
+# --------------------------- lịch E8 --------------------------- #
+
+def _scheduler(tmp_path, delivered, stale):
+    from services.scheduler import ReminderScheduler
+    return ReminderScheduler(notify=lambda _m, _k, **_: delivered,
+                             store_path=str(tmp_path / "r.json"), poll_interval=5,
+                             on_stale=stale.append)
+
+
+def test_reminder_blocked_by_dnd_is_postponed_without_spending_retries(tmp_path):
+    from datetime import datetime, timedelta
+    stale = []
+    sched = _scheduler(tmp_path, False, stale)
+    now = datetime(2030, 1, 1, 8, 0)
+    sched.add("uống thuốc", now)
+    sched._fire_due(now)
+    [task] = sched.list()
+    assert task["due_at"] == now.isoformat() and "attempts" not in task
+    assert datetime.fromisoformat(task["fire_at"]) == now + timedelta(seconds=5)
+    assert stale == []
+
+
+def test_reminder_blocked_past_sixty_minutes_is_dropped_quietly(tmp_path):
+    from datetime import datetime, timedelta
+    stale = []
+    sched = _scheduler(tmp_path, False, stale)
+    due = datetime(2030, 1, 1, 8, 0)
+    sched.add("uống thuốc", due)
+    sched._fire_due(due + timedelta(minutes=61))
+    assert sched.list() == [] and stale == ["uống thuốc"]
+
+
+def test_blocked_do_command_is_not_postponed(tmp_path):
+    """Lệnh 'do' đã chạy rồi; chỉ lời báo kết quả bị chặn. Hoãn = chạy lại side effect."""
+    from datetime import datetime
+    sched = _scheduler(tmp_path, False, [])
+    now = datetime(2030, 1, 1, 8, 0)
+    sched.add("tắt đèn", now, kind="do")
+    sched._fire_due(now)
+    assert sched.list() == []
+
+
+def test_old_entries_without_due_at_use_fire_at(tmp_path):
+    import json
+    from services.scheduler import ReminderScheduler
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps([{"id": "a1", "message": "x", "kind": "remind",
+                                 "fire_at": "2030-01-01T08:00:00"}]), encoding="utf-8")
+    [task] = ReminderScheduler(store_path=str(path)).list()
+    assert task["due_at"] == "2030-01-01T08:00:00"
+
+
+# --------------------------- SALM E6 --------------------------- #
+
+def test_care_style_write_failure_keeps_old_values(tmp_path, monkeypatch):
+    from features.salm import care_style
+    store = care_style.CareStyleStore(tmp_path / "style.json")
+    before = store.snapshot()
+
+    def broken(*_a, **_k):
+        raise OSError("đĩa đầy")
+    monkeypatch.setattr(care_style, "write_json", broken)
+    with pytest.raises(OSError):
+        store.update({"length": "concise"})
+    assert store.snapshot() == before
+
+
+# --------------------------- webcam E5, panel E10 --------------------------- #
+
+def test_turn_off_webcam_failure_is_not_reported_as_done():
+    from features.camera.commands import turn_off_webcam
+
+    class Camera:
+        def pause(self):
+            raise RuntimeError("driver")
+    result = turn_off_webcam(Camera())
+    assert result.status == "failed" and "chưa tắt" in result
+    ok = turn_off_webcam(SimpleNamespace(pause=lambda: None))
+    assert (ok, ok.status) == ("Đã tắt webcam.", "verified")
+
+
+def test_panel_callback_goes_through_the_adapter():
+    import app
+
+    def boom():
+        raise RuntimeError("x")
+    agent = SimpleNamespace(registry=_registry(boom))
+    assert app._run_from_panel(agent, "khong_co", {}) is None
+    task = app._run_from_panel(agent, "luu", {})
+    assert task.entry_point == "panel" and task.status == "failed"
+
+
+# --------------------------- âm lượng / độ sáng --------------------------- #
+
+class _Endpoint:
+    def __init__(self, sticks_at=None):
+        self.value, self.sticks_at = 0.5, sticks_at
+
+    def GetMasterVolumeLevelScalar(self):
+        return self.value
+
+    def SetMasterVolumeLevelScalar(self, value, _ctx):
+        self.value = self.sticks_at if self.sticks_at is not None else value
+
+
+def _fake_pycaw(monkeypatch, endpoint):
+    import sys
+    from types import ModuleType
+    from actions.system import system_control
+    module = ModuleType("pycaw.pycaw")
+    module.AudioUtilities = SimpleNamespace(
+        GetSpeakers=lambda: SimpleNamespace(EndpointVolume=endpoint))
+    monkeypatch.setitem(sys.modules, "pycaw", ModuleType("pycaw"))
+    monkeypatch.setitem(sys.modules, "pycaw.pycaw", module)
+    monkeypatch.setattr(system_control.os, "name", "nt")
+    monkeypatch.setattr(system_control, "_co_initialize", lambda: None)
+    return system_control
+
+
+def test_volume_is_verified_only_when_read_back_matches(monkeypatch):
+    system_control = _fake_pycaw(monkeypatch, _Endpoint())
+    ok = system_control.control_volume(level=30)
+    assert (ok, ok.status) == ("Đã đặt âm lượng 30%.", "verified")
+    relative = system_control.control_volume(change=-10)
+    assert (relative, relative.status) == ("Đã chỉnh âm lượng về 20%.", "verified")
+
+
+def test_volume_read_back_mismatch_is_unknown(monkeypatch):
+    system_control = _fake_pycaw(monkeypatch, _Endpoint(sticks_at=0.5))
+    result = system_control.control_volume(level=30)
+    assert (result.status, result.reason) == ("unknown", "unexpected_response")
+    assert "đọc lại thấy 50%" in result

@@ -78,7 +78,11 @@ class LateNightSignal:
 
 
 class LateNightPolicyStore:
-    """Explicit-only preference; observed behavior never writes this store."""
+    """Explicit-only preference; observed behavior never writes this store.
+
+    Đạt điều kiện `local_commit` (spec R1 §5): ghi bền TRƯỚC rồi mới đổi RAM, ghi lỗi thì
+    ném cho caller, và không coi JSON fallback là commit khi SQLite là nơi đọc trước.
+    """
 
     def __init__(self, path=None, database=None):
         self.path = Path(path) if path else None
@@ -117,34 +121,28 @@ class LateNightPolicyStore:
         if clean is None:
             raise ValueError("Giờ nhắc khuya phải nằm từ 18:00 đến 03:30.")
         with self._lock:
+            self._save(clean)
             self._value = clean
-            self._save()
         return self.snapshot()
 
     def disable(self):
         with self._lock:
-            cutoff = self._value.get("cutoff_minute")
-            self._value = {"enabled": False, "cutoff_minute": cutoff,
-                           "source": "explicit_user"}
-            self._save()
+            value = {"enabled": False, "cutoff_minute": self._value.get("cutoff_minute"),
+                     "source": "explicit_user"}
+            self._save(value)
+            self._value = value
         return self.snapshot()
 
     def reset(self):
         with self._lock:
+            # Xóa lỗi thì ném lên: báo "đã đặt lại" trong khi giá trị cũ quay về sau
+            # restart là đúng kiểu lỗi F01.
+            if self.database is not None:
+                self.database.delete_user_preference(POLICY_KEY)
+            if self.path and self.path.exists():
+                os.remove(self.path)
             self._value = {"enabled": False, "cutoff_minute": None,
                            "source": "explicit_user"}
-            if self.database is not None:
-                try:
-                    self.database.delete_user_preference(POLICY_KEY)
-                except Exception:
-                    logger.warning("Không xóa được Late-night policy khỏi SQLite",
-                                   exc_info=True)
-            if self.path and self.path.exists():
-                try:
-                    os.remove(self.path)
-                except OSError:
-                    logger.warning("Không xóa được fallback Late-night policy",
-                                   exc_info=True)
         return self.snapshot()
 
     def _load(self):
@@ -166,18 +164,15 @@ class LateNightPolicyStore:
         if clean is not None:
             self._value = clean
 
-    def _save(self):
-        payload = dict(self._value)
+    def _save(self, value):
+        """Ghi bền `value`; lỗi thì ném. Có SQLite thì chỉ SQLite là commit: `_load` đọc
+        SQLite trước, nên ghi lặng lẽ sang JSON sẽ làm giá trị cũ sống lại sau restart."""
+        payload = dict(value)
         if self.database is not None:
-            try:
-                self.database.set_user_preference(
-                    POLICY_KEY, payload, source="explicit_user",
-                    consent_scope="late_night_care")
-                return
-            except Exception:
-                logger.warning("Không lưu được Late-night policy vào SQLite; "
-                               "dùng fallback local", exc_info=True)
-        if self.path:
+            self.database.set_user_preference(
+                POLICY_KEY, payload, source="explicit_user",
+                consent_scope="late_night_care")
+        elif self.path:
             write_json(str(self.path), payload)
 
 

@@ -111,13 +111,14 @@ def test_k8_rejected_remove_is_not_counted_as_closed(record_property):
     bridge, registry = ExtensionFixtureBridge(fail_ids=[11]), ToolRegistry()
     _register_browser_tools(registry, bridge)
     gated = registry.gate('browser_close_tab', {'keyword': 'r0'})
-    with pytest.raises(RuntimeError) as error:
-        registry.run('browser_close_tab', gated['arguments'], confirmed=True)
-    phrase = str(error.value)
+    result = registry.run_result('browser_close_tab', gated['arguments'], confirmed=True)
+    phrase = result.render
     observe(record_property, 'K8', reply=phrase, successful_remove_ids=bridge.removed,
             remaining_ids=[tab['id'] for tab in bridge.tabs],
             reported_closed_count=bridge.responses[-1]['closedCount'])
+    # Remove bị từ chối và đọc lại thấy tab còn mở: thất bại thật, không side effect.
     assert 'Đã đóng 1 tab' not in phrase
+    assert (result.status, result.side_effect_possible) == ('failed', False)
 
 
 def test_k8_unconfirmed_close_still_blocked():

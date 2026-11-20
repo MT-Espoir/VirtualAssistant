@@ -6,6 +6,7 @@ Chạy: ``cd src`` rồi ``python -m evals.memory_retrieval``.
 import json
 from collections import defaultdict
 
+from memory.outcomes import is_verified_outcome
 from memory.profile import rank_memory_entries
 from evals.memory_cases import MEMORY_RETRIEVAL_CASES
 
@@ -88,7 +89,8 @@ def analyze_traced_outcomes(records):
     def _success_rate(rows):
         if not rows:
             return None
-        successful = sum(r.get("ket_qua") == "xong" for r in rows)
+        # "xong" cũ không phải bằng chứng thành công (R1.4): chỉ task verified mới đếm.
+        successful = sum(is_verified_outcome(r) for r in rows)
         return round(successful / len(rows), 4)
 
     return {

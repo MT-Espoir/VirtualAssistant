@@ -1,11 +1,14 @@
 """Hạ tầng log có cấu trúc cho panel debug thời gian thực.
 
-Module này không biết Tkinter. Producer ở bất kỳ thread nào chỉ đẩy dict đã làm sạch
-vào ``AssistantBus``; cửa sổ avatar mới là nơi đọc queue và vẽ trên main thread.
+Module này không biết Tkinter. Producer ở bất kỳ thread nào đẩy dict vào
+``AssistantBus``; cửa sổ avatar là nơi DUY NHẤT đọc queue và vẽ trên main thread.
+
+Panel là công cụ của dev lúc thử nghiệm nên hiện đầy đủ nội dung (chỉ che secret).
+Không code, AI hay database nào được lấy dữ liệu từ panel; log file vẫn chỉ metadata.
 """
 
 import logging
-from utils.privacy import logger_group
+from utils.privacy import logger_group, panel_text
 
 
 _SECRET_MARKERS = ("password", "passwd", "secret", "token", "api_key", "apikey",
@@ -54,11 +57,8 @@ class DebugBusLogHandler(logging.Handler):
 
     def emit(self, record):
         try:
-            details = {"logger": logger_group(record.name)}
-            self.bus.emit_debug(
-                "log", "Log record", details,
-                level=record.levelname,
-            )
+            details = {"logger": record.name, "group": logger_group(record.name)}
+            self.bus.emit_debug("log", panel_text(record), details, level=record.levelname)
         except Exception:
             # Debug UI là observer phụ trợ; tuyệt đối không được làm hỏng luồng thật.
             self.handleError(record)

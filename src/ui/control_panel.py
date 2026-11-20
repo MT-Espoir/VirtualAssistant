@@ -6,6 +6,8 @@ from tkinter import messagebox, simpledialog
 
 def control_blocks(snapshot, section="Thiết bị trong phòng"):
     sections = list(dict.fromkeys(row["section"] for row in snapshot["rows"]))
+    if snapshot.get("browser") is not None:
+        sections.append("Chrome")
     labels = {"Hoạt động và chăm sóc": "Chăm sóc", "Giọng nói và trí nhớ": "Giọng & nhớ",
               "Thiết bị trong phòng": "IoT", "Nhóm công cụ": "Công cụ"}
     blocks = [("body", "Lựa chọn được lưu tự động, trừ chế độ debug chỉ áp dụng cho phiên này. Dùng các mục bên dưới để chuyển nhóm chức năng.")]
@@ -46,6 +48,8 @@ def control_blocks(snapshot, section="Thiết bị trong phòng"):
                         until = datetime.fromisoformat(state[key]).astimezone()
                         if until > datetime.now().astimezone():
                             blocks.append(("field", label, until.strftime("%H:%M %d/%m")))
+    if section == "Chrome" and snapshot.get("browser") is not None:
+        blocks.extend(_chrome_blocks(snapshot["browser"]))
     camera = snapshot.get("camera")
     if section == "Webcam" and camera:
         face = camera["face_auth"]
@@ -73,6 +77,37 @@ def control_blocks(snapshot, section="Thiết bị trong phòng"):
             if detail.get("error"):
                 blocks.append(("body", label + ": " + str(detail["error"])))
         blocks.append(("body", "Gợi ý khớp khuôn mặt chỉ là tiện ích, không thay đổi quyền truy cập."))
+    return blocks
+
+
+_CHROME_STATE = {"connected": "Đã kết nối", "awaiting_selected_profile": "Chờ profile đã chọn",
+                 "waiting": "Chờ extension kết nối"}
+_CHROME_REJECTION = {"profile_not_selected": "Một profile khác vừa muốn kết nối nhưng chưa được chọn.",
+                     "client_already_active": "Một profile khác đang chờ trong lúc profile đã chọn còn kết nối."}
+
+
+def _chrome_blocks(browser):
+    """Chọn profile Chrome mà Alice điều khiển (R2.1). Chỉ hiện ID ẩn danh rút gọn."""
+    status = browser["status"]
+    blocks = [("field", "Trạng thái", _CHROME_STATE.get(status["state"], status["state"]))]
+    if status.get("last_rejection") in _CHROME_REJECTION:
+        blocks.append(("badge", _CHROME_REJECTION[status["last_rejection"]], "warn"))
+    if not browser["profiles"]:
+        blocks.append(("body", "Chưa có profile Chrome nào kết nối. Bật extension AI Assistant Bridge "
+                               "trong profile muốn dùng."))
+        return blocks
+    blocks.append(("body", "Alice chỉ điều khiển profile đã chọn; lựa chọn được nhớ qua lần khởi "
+                           "động lại. Đặt tên để dễ nhận ra từng profile."))
+    for row in browser["profiles"]:
+        name = row["alias"] or "Profile " + row["profile_id"][:8]
+        state = ("đang dùng" if row["selected"] and row["connected"] else
+                 "đã chọn, đang ngắt" if row["selected"] else "chưa chọn")
+        blocks.append(("field", name, state))
+        buttons = [("ĐẶT TÊN", {"action": "browser_alias", "profile_id": row["profile_id"]}, "off")]
+        if not row["selected"]:
+            buttons.insert(0, ("CHỌN", {"action": "browser_select",
+                                        "profile_id": row["profile_id"]}, "go"))
+        blocks.append(("buttons", buttons))
     return blocks
 
 
@@ -138,6 +173,14 @@ class ControlPanelHost:
                     if messagebox.askyesno("Đăng ký khuôn mặt",
                                            "Lưu 5 mẫu đặc trưng được mã hóa trên máy này, không lưu ảnh. Tiếp tục?", parent=self.root):
                         self.system_controls.face_action(action)
+                elif action == "browser_select":
+                    self.system_controls.browser_select(request["profile_id"])
+                elif action == "browser_alias":
+                    value = simpledialog.askstring("Tên profile Chrome",
+                                                   "Tên gợi nhớ (vd: Cá nhân, Công việc):",
+                                                   parent=self.root)
+                    if value is not None:
+                        self.system_controls.browser_alias(request["profile_id"], value)
                 elif action == "delete_face":
                     if messagebox.askyesno("Xóa template", "Xóa mẫu khuôn mặt đã đăng ký?", parent=self.root):
                         self.system_controls.face_action(action)

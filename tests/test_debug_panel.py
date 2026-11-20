@@ -23,8 +23,10 @@ def test_debug_event_che_secret_va_giu_thu_tu():
     })
     event = bus.drain_debug()[0]
     assert bus.drain() == []       # debug không làm nhiễu queue chức năng của avatar
-    assert event["category"] == "tool"
-    assert event['data'] == {}  # Drop unknown keys, not just secret-labelled values.
+    assert event["category"] == "tool" and event["message"] == "gọi API"
+    # Panel dev-only giữ nội dung, nhưng khóa secret luôn bị che.
+    assert event["data"] == {"api_key": "<đã che>",
+                             "nested": {"access_token": "<đã che>", "ok": 7}}
 
 
 def test_phan_loai_tab_va_format_event():
@@ -56,8 +58,8 @@ def test_llm_raw_response_shows_blank_lines_as_literal_escape_before_cleanup():
     reply = Agent(_LLM(), registry).run("trả lời thử")
 
     event = next(item for item in seen if item["category"] == "llm")
-    assert event['message'] == 'llm: llm_turn'
-    assert "Câu một.\n\nCâu hai." not in event["message"]
+    # Panel thấy nguyên văn lời model; xuống dòng hiện thành ký tự thoát nhìn thấy được.
+    assert "Câu một.\\n\\nCâu hai." in event["message"]
     assert event["data"]["line_breaks"] == 3
     assert event["data"]["blank_line_boundaries"] == 1
     assert event["data"]["duration_ms"] >= 0
@@ -83,11 +85,10 @@ def test_say_logs_exact_tts_text_and_total_duration():
     events = bus.drain_debug()
 
     assert synth.spoken == ["Câu một.\nCâu hai."]
-    assert 'Câu một' not in str(events)
+    assert 'Câu một' in events[0]['message']          # panel thấy đúng lời Alice nói
     assert events[0]['data']['event_code'] == 'tts_input'
     assert events[0]["data"]["line_breaks"] == 1
     assert events[0]["data"]["blank_line_boundaries"] == 0
-    assert 'Câu một' not in events[-1]['message']
     assert events[-1]["data"]["duration_ms"] >= 0
 
 
@@ -102,7 +103,8 @@ def test_registry_phat_tool_start_va_result():
 
     assert registry.run("cong", {"a": 2, "b": 3}) == 5
     assert [item[2]['event_code'] for item in seen] == ['started', 'returned']
-    assert 'result' not in seen[-1][2]
+    assert seen[0][2]["name"] == "cong" and seen[0][2]["arguments"] == {"a": 2, "b": 3}
+    assert seen[-1][2]["result"] == "5"
     assert seen[-1][3] == "SUCCESS"
 
 
@@ -119,9 +121,10 @@ def test_registry_phat_tool_error_roi_nem_lai():
         seen.append((message, data, level)))
     with pytest.raises(ValueError, match="hỏng"):
         registry.run("fail", {})
-    assert seen[-1][0] == "tool: failed"
+    assert seen[-1][0] == "Tool lỗi: fail"
     assert seen[-1][2] == "ERROR"
-    assert seen[-1][1]['error_type'] == 'ValueError' and 'error' not in seen[-1][1]
+    assert seen[-1][1]['error_type'] == 'ValueError'
+    assert seen[-1][1]['error'] == 'ValueError: hỏng'
 
 
 def test_salm_chi_phat_khi_trang_thai_nhan_dien_thay_doi():

@@ -19,6 +19,33 @@ class VoiceUtterance(str):
         return value
 
 
+# Ngưỡng chính sách khởi đầu (nền tảng §5.2, chốt 2026-10-09), chưa hiệu chuẩn trên corpus
+# tiếng Việt: lệnh giọng rủi ro cao dưới ngưỡng hoặc thiếu điểm thì hỏi xác nhận.
+VOICE_CONFIDENCE_THRESHOLD = 0.70
+
+
+def voice_unsure(text):
+    """Lời nói chưa đủ chắc cho lệnh rủi ro cao. Gõ phím (chuỗi thường) không áp ngưỡng STT.
+
+    Thiếu điểm (engine không cho confidence) không bao giờ được coi là đạt ngưỡng; đúng
+    0.70 không kích hoạt điều kiện "dưới ngưỡng".
+    """
+    if not isinstance(text, VoiceUtterance):
+        return False
+    try:
+        return text.confidence is None or float(text.confidence) < VOICE_CONFIDENCE_THRESHOLD
+    except (TypeError, ValueError):
+        return True
+
+
+def with_text(source, text):
+    """Giữ metadata STT khi cắt câu (vd bỏ wake word); chuỗi thường thì trả chuỗi thường."""
+    if not isinstance(source, VoiceUtterance):
+        return text
+    return VoiceUtterance(text, confidence=source.confidence, alternatives=source.alternatives,
+                          capture=source.capture, engine=source.engine)
+
+
 @dataclass(frozen=True)
 class VoiceAssessment:
     retry: bool

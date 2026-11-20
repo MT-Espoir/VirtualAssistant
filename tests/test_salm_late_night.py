@@ -1,3 +1,4 @@
+import pytest
 from datetime import datetime, timedelta, timezone
 
 from features.salm.late_night import (
@@ -87,15 +88,40 @@ class _BrokenPreferenceDatabase:
         raise OSError("offline")
 
 
-def test_policy_falls_back_to_local_file_when_database_is_unavailable(tmp_path):
+def test_policy_does_not_treat_json_fallback_as_commit(tmp_path):
+    """D3: SQLite là nơi đọc trước, nên ghi JSON khi SQLite lỗi không phải commit — giá
+    trị cũ sẽ sống lại sau restart. Store phải ném lỗi và giữ nguyên giá trị trong RAM."""
     path = tmp_path / "late-night-policy.json"
     policy = LateNightPolicyStore(path, database=_BrokenPreferenceDatabase())
-    policy.configure(23 * 60)
+    before = policy.snapshot()
+    with pytest.raises(OSError):
+        policy.configure(23 * 60)
+    with pytest.raises(OSError):
+        policy.disable()
+    with pytest.raises(OSError):
+        policy.reset()
+    assert policy.snapshot() == before and not path.exists()
 
-    restored = LateNightPolicyStore(path, database=_BrokenPreferenceDatabase())
-    assert restored.snapshot()["cutoff_minute"] == 23 * 60
-    restored.reset()
-    assert not path.exists()
+
+def test_late_night_command_reports_storage_error_instead_of_success(tmp_path):
+    from types import SimpleNamespace
+    from features.salm.runtime import SalmRuntime
+
+    class _Storage:
+        database = None
+        records = []
+
+        def append(self, record):
+            self.records.append(record)
+
+    policy = LateNightPolicyStore(tmp_path / "p.json", database=_BrokenPreferenceDatabase())
+    salm = SalmRuntime("", storage=_Storage(), late_night_policy=policy,
+                       power=SimpleNamespace(), windows_probe=SimpleNamespace(),
+                       gsmtc=SimpleNamespace(), wasapi=SimpleNamespace())
+    reply = salm.try_late_night_command("bật nhắc khuya lúc 23:30", now=10)
+    assert (reply.status, reply.reason) == ("failed", "storage_error")
+    assert "chưa lưu" in reply and not policy.snapshot()["enabled"]
+    assert not _Storage.records
 
 
 def test_command_matcher_is_scoped_and_parses_vietnamese_times():

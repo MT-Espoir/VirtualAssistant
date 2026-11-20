@@ -46,11 +46,11 @@ class RecordingRegistry:
     def get(self, name):
         return self._inner.get(name)          # để Agent đọc metadata tool (vd cờ destructive)
 
-    def gate(self, name, arguments, nhiem=False, user_text=None):
+    def gate(self, name, arguments, nhiem=False, user_text=None, voice_late=False):
         """Chuyển tiếp NGUYÊN VẸN, kể cả cờ vết nhiễm: eval phải thấy đúng cổng duyệt của
         bản thật, nếu không ca "xoá hết việc" sẽ chạy trong eval mà ngoài đời thì dừng lại hỏi."""
         return self._inner.gate(name, arguments, nhiem=nhiem,
-                                user_text=user_text)
+                                user_text=user_text, voice_late=voice_late)
 
     def tu_choi(self, name, arguments, nhiem=False, tu_dong=False):
         """Cùng lý do với `gate`: eval phải thấy đúng luật từ chối của bản thật."""

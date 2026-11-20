@@ -2,7 +2,11 @@
 
 import re
 
+from agent.results import ActionResult
+from utils.logger import get_logger
 from utils.text_norm import norm
+
+logger = get_logger(__name__)
 
 
 _OFF_COMMAND = re.compile(
@@ -53,8 +57,21 @@ def extract_camera_off_command(text, wake_words=()):
 
 
 def turn_off_webcam(camera):
-    """Use the existing pause lifecycle: release capture and invalidate consumers."""
+    """Use the existing pause lifecycle: release capture and invalidate consumers.
+
+    Trả `ActionResult` (spec R1 §6 E5): pause là thay đổi trong process, xong không lỗi
+    là `verified`; lỗi thì `failed`, không bao giờ nói "Đã tắt".
+    """
     if camera is None:
-        return "Webcam của Alice hiện không được bật."
-    camera.pause()
-    return "Đã tắt webcam."
+        # Hậu điều kiện "webcam của Alice không chạy" đã đúng sẵn.
+        return ActionResult("Webcam của Alice hiện không được bật.", name="camera.pause",
+                            status="verified", reason="ok", layer="local")
+    try:
+        camera.pause()
+    except Exception:
+        logger.warning("Không tắt được webcam", exc_info=True)
+        return ActionResult("Tôi chưa tắt được webcam. Bạn thử lại giúp tôi.",
+                            name="camera.pause", status="failed",
+                            reason="handler_exception", layer="local")
+    return ActionResult("Đã tắt webcam.", name="camera.pause", status="verified",
+                        reason="ok", layer="local")

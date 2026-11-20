@@ -22,6 +22,9 @@ logger = get_logger(__name__)
 _DEFAULT_STORE = os.path.join(os.path.dirname(__file__), "reminders.json")
 MAX_ATTEMPTS = 3
 RETRY_DELAY = timedelta(minutes=1)
+# Lời nhắc bị chế độ không làm phiền chặn quá chừng này so với giờ hẹn gốc thì bỏ, chỉ hiện
+# lặng lẽ: nhắc "uống thuốc lúc 8h" vào 10h dễ gây hại hơn là im (spec R1 §6 E8, D6).
+REMINDER_STALE_AFTER = timedelta(minutes=60)
 
 
 def _local_naive(moment: datetime) -> datetime:
@@ -34,9 +37,13 @@ def _local_naive(moment: datetime) -> datetime:
 
 
 class ReminderScheduler:
-    def __init__(self, notify=None, store_path=None, poll_interval=5):
-        # notify(message, kind): kind = "remind" (đọc nhắc) | "do" (thực thi lệnh theo lịch).
-        self.notify = notify or (lambda msg, kind="remind": logger.info("🔔 Nhắc: %s", msg))
+    def __init__(self, notify=None, store_path=None, poll_interval=5, on_stale=None):
+        # notify(message, kind, task_id=...): kind = "remind" (đọc nhắc) | "do" (thực thi
+        # lệnh theo lịch); task_id là id task gốc cấp lúc hẹn, sống qua restart.
+        # Trả False (đúng giá trị False) = lời nhắc bị gate chặn, chưa tới tai người dùng.
+        self.notify = notify or (lambda msg, kind="remind", **_: logger.info("🔔 Nhắc: %s", msg))
+        # on_stale(message): lời nhắc bị chặn quá REMINDER_STALE_AFTER -> hiện lặng lẽ.
+        self.on_stale = on_stale or (lambda msg: logger.info("Bỏ lời nhắc quá hạn: %s", msg))
         self.store_path = store_path or _DEFAULT_STORE
         self.poll_interval = poll_interval
         self._tasks = {}                 # id -> {"id","message","fire_at"(iso)}
@@ -47,8 +54,12 @@ class ReminderScheduler:
 
     # ------------------------- thao tác dữ liệu ------------------------- #
     def add(self, message: str, fire_at: datetime, kind: str = "remind") -> dict:
+        at = _local_naive(fire_at).isoformat()
+        # `due_at` là giờ hẹn gốc, không đổi; `fire_at` là lần thử kế tiếp.
+        # `task_id`: task gốc của lần thực thi về sau, cấp ngay lúc hẹn và lưu đĩa để task
+        # con sau restart vẫn nối đúng gốc (spec §3.5, §13).
         task = {"id": uuid.uuid4().hex[:6], "message": message,
-                "fire_at": _local_naive(fire_at).isoformat(), "kind": kind}
+                "fire_at": at, "due_at": at, "kind": kind, "task_id": str(uuid.uuid4())}
         with self._lock:
             self._commit({**self._tasks, task["id"]: task})
         logger.info("Đặt nhắc %s lúc %s: %s", task["id"], task["fire_at"], message)
@@ -79,12 +90,40 @@ class ReminderScheduler:
         now = now or datetime.now()
         for task in self.due(now):
             try:
-                self.notify(task["message"], task.get("kind", "remind"))
+                delivered = self.notify(task["message"], task.get("kind", "remind"),
+                                        task_id=task.get("task_id"))
             except Exception as e:  # notify lỗi không được làm chết scheduler
                 logger.error("Lỗi khi nhắc: %s", e)
                 if self._retry(task, now):
                     continue
+            else:
+                if delivered is False and self._postpone(task, now):
+                    continue
             self.cancel(task["id"])
+
+    def _postpone(self, task, now) -> bool:
+        """Hoãn lời nhắc bị gate chặn tới vòng quét sau. False = không hoãn nữa.
+
+        Chỉ áp cho 'remind': lệnh 'do' đã chạy rồi, chỉ phần báo kết quả bị chặn. Lần hoãn
+        không tính vào MAX_ATTEMPTS vì đây không phải lỗi. Quá REMINDER_STALE_AFTER thì
+        action là `not_attempted` và task `cancelled`, cùng mã `suppressed_by_dnd`.
+        """
+        if task.get("kind", "remind") != "remind":
+            return False
+        now = _local_naive(now)
+        if now - datetime.fromisoformat(task["due_at"]) > REMINDER_STALE_AFTER:
+            logger.info("Lời nhắc %s: cancelled/suppressed_by_dnd", task["id"])
+            try:
+                self.on_stale(task["message"])
+            except Exception as e:
+                logger.error("Không hiện được lời nhắc quá hạn: %s", e)
+            return False
+        with self._lock:
+            if task["id"] not in self._tasks:
+                return True
+            later = dict(task, fire_at=(now + timedelta(seconds=self.poll_interval)).isoformat())
+            self._commit({**self._tasks, task["id"]: later})
+        return True
 
     def _retry(self, task, now) -> bool:
         """Hẹn lại một lời nhắc vừa lỗi. Trả False nếu không được thử lại.
@@ -133,10 +172,14 @@ class ReminderScheduler:
             for t in data:
                 try:
                     fire_at = _local_naive(datetime.fromisoformat(t["fire_at"]))
+                    # Mục lưu trước khi có `due_at` lấy giờ hẹn kế tiếp làm giờ gốc.
+                    due_at = _local_naive(datetime.fromisoformat(t.get("due_at")
+                                                                 or t["fire_at"]))
                 except (KeyError, TypeError, ValueError):
                     logger.warning("Bỏ một mục lịch có giờ không hợp lệ")
                     continue
-                tasks[t["id"]] = dict(t, fire_at=fire_at.isoformat())
+                tasks[t["id"]] = dict(t, fire_at=fire_at.isoformat(),
+                                      due_at=due_at.isoformat())
             self._tasks = tasks
         except (OSError, ValueError, KeyError) as e:
             logger.warning("Không đọc được file nhắc việc: %s", e)
