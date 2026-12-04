@@ -38,6 +38,12 @@ from utils.config import config
 from utils.logger import get_logger
 from utils.telemetry import measured
 from memory.timefmt import format_now
+from scheduler.alice_bridge import (
+    fallback_for_turn_decisions,
+    turn_decision_scope,
+    verify_turn_response_times,
+)
+from scheduler.llm_contract import format_14day_calendar_prompt
 
 logger = get_logger(__name__)
 
@@ -52,6 +58,14 @@ _EMO_RE = re.compile(r"#\s*emotion\s*:\s*(happy|neutral|sad|cry)\b", re.IGNORECA
 _CJK_RE = re.compile(r"[　-〿぀-ヿ㐀-䶿一-鿿"
                      r"가-힯＀-￯]+")
 
+_SCHEDULE_TOOL_NAMES = frozenset({
+    "schedule_reminder",
+    "schedule_action",
+    "list_reminders",
+    "cancel_reminder",
+    "smart_schedule",
+})
+
 
 @dataclass
 class AgentReply:
@@ -63,8 +77,8 @@ class AgentReply:
 # Lời hỏi xác nhận hết hiệu lực sau chừng này (R3.3, chốt 2026-11-12): "có" muộn hơn không
 # còn duyệt hành động cũ, người dùng phải yêu cầu lại.
 CONFIRMATION_TTL_S = 60.0
-_EXPIRED_TEXT = "Lời hỏi lúc nãy đã quá 60 giây nên tôi chưa làm gì. Bạn yêu cầu lại giúp tôi nhé."
-_SLOW_TEXT = "Tôi xử lý hơi lâu nên chưa làm gì cả. Bạn nói lại giúp tôi nhé."
+_EXPIRED_TEXT = "Lời hỏi lúc nãy đã quá 60 giây nên tôi chưa thực hiện tác vụ nào. Xin vui lòng yêu cầu lại giúp tôi ạ."
+_SLOW_TEXT = "Xin lỗi, tôi xử lý hơi lâu nên chưa thực hiện thao tác nào. Xin vui lòng nhắc lại yêu cầu giúp tôi ạ."
 # Model chậm bị bỏ chờ vẫn có thể còn chạy; quá chừng này lượt bỏ dở thì không mở thêm.
 _MAX_ABANDONED_LLM = 2
 
@@ -187,7 +201,7 @@ class Agent:
     # Nhân cách/tâm trạng đặt sau BASE+CASE vì nó đổi theo tâm trạng nên phá cache. Nếu
     # giọng/thái độ tệ đi, đưa nó lên đầu lại — chỉ mất cache mỗi khi tâm trạng đổi, vẫn
     # giữ được phần lớn lợi ích.
-    def _compose_system(self, base_system, user_text):
+    def _compose_system(self, base_system, user_text, include_calendar=False):
         """Ghép system prompt: khối ổn định trước, khối biến động sau. Trả chuỗi."""
         parts = [base_system]                       # BASE + CASE — ổn định giữa các lượt cùng case
 
@@ -229,6 +243,12 @@ class Agent:
             if thoi_quen:
                 parts.append(thoi_quen)
 
+        if include_calendar:
+            try:
+                parts.append(format_14day_calendar_prompt())
+            except Exception as e:
+                logger.warning("Không tạo được lịch 14 ngày: %s", e)
+
         return "\n\n".join(p for p in parts if p)
 
     @measured("agent", "agent_run")
@@ -263,7 +283,13 @@ class Agent:
         system, tools = self.surface.select(user_text, self.registry)
         tools = [spec for spec in tools if not self.registry.has(spec["name"]) or self.registry.is_enabled(spec["name"])]
 
-        system = self._compose_system(system, user_text)
+        include_calendar = any(
+            (self.registry.has(spec["name"])
+             and getattr(self.registry.get(spec["name"]), "group", None) == "schedule")
+            or spec["name"] in _SCHEDULE_TOOL_NAMES
+            for spec in tools
+        )
+        system = self._compose_system(system, user_text, include_calendar=include_calendar)
 
         messages = list(self.stm.messages()) + [Message(role="user", text=user_text)]
 
@@ -276,138 +302,139 @@ class Agent:
         ac_rule_result = None
         turn_started = time.monotonic()
         is_voice = isinstance(user_text, VoiceUtterance)
-        for iteration in range(self.max_iterations):
-            llm_started = time.perf_counter()
-            turn = self._generate(system=system, messages=messages, tools=tools)
-            if turn is None:
-                # Model quá trần thời gian: không chờ thêm, kết quả đến sau bị bỏ (R3.5).
-                final_text = _SLOW_TEXT
-                break
-            voice_late = is_voice and time.monotonic() - turn_started > config.VOICE_DEADLINE_SECONDS
-            self._debug_llm_turn(
-                turn, iteration + 1,
-                duration_ms=(time.perf_counter() - llm_started) * 1000)
-            if self._luot is not None:
-                self._luot["so_vong"] = iteration + 1
-            messages.append(Message(role="assistant", text=turn.text,
-                                    tool_calls=turn.tool_calls))
+        with turn_decision_scope() as turn_decisions:
+            for iteration in range(self.max_iterations):
+                llm_started = time.perf_counter()
+                turn = self._generate(system=system, messages=messages, tools=tools)
+                if turn is None:
+                    # Model quá trần thời gian: không chờ thêm, kết quả đến sau bị bỏ (R3.5).
+                    final_text = _SLOW_TEXT
+                    break
+                voice_late = is_voice and time.monotonic() - turn_started > config.VOICE_DEADLINE_SECONDS
+                self._debug_llm_turn(
+                    turn, iteration + 1,
+                    duration_ms=(time.perf_counter() - llm_started) * 1000)
+                if self._luot is not None:
+                    self._luot["so_vong"] = iteration + 1
+                messages.append(Message(role="assistant", text=turn.text,
+                                        tool_calls=turn.tool_calls))
 
-            # Model tự quyết khi nào XONG: khi không còn gọi tool nữa -> câu cuối là
-            # câu trả lời. Không đoán "đã xong" hộ model (đoán sai làm rớt các bước
-            # sau: 'mở A, B, C' mà không có từ nối vẫn phải chạy đủ). Đổi lại mỗi lệnh
-            # tốn thêm 1 lượt LLM soạn lời — chấp nhận để đúng & dễ đoán.
-            if not turn.wants_tools:
-                final_text = (turn.text if not ac_timer_requested or ac_timer_saved else
-                              "Tôi chưa đặt được lịch tắt máy lạnh. Bạn kiểm tra kết nối thiết bị rồi thử lại.")
+                # Model tự quyết khi nào XONG: khi không còn gọi tool nữa -> câu cuối là
+                # câu trả lời. Không đoán "đã xong" hộ model (đoán sai làm rớt các bước
+                # sau: 'mở A, B, C' mà không có từ nối vẫn phải chạy đủ). Đổi lại mỗi lệnh
+                # tốn thêm 1 lượt LLM soạn lời — chấp nhận để đúng & dễ đoán.
+                if not turn.wants_tools:
+                    final_text = (turn.text if not ac_timer_requested or ac_timer_saved else
+                                  "Tôi chưa đặt được lịch tắt máy lạnh. Bạn kiểm tra kết nối thiết bị rồi thử lại.")
+                    if ac_rule_requested:
+                        final_text = describe_automation_result(ac_rule_result)
+                    break
+
+                # Chặn hành động khó hoàn tác: nếu model định gọi tool destructive, KHÔNG
+                # chạy ngay — hoãn lại + hỏi người dùng, chỉ thực thi khi họ đáp "có" ở lượt
+                # sau. Chốt trong CODE nên STT/model nghe nhầm cũng không lỡ tay.
+                # Từ chối xét TRƯỚC cả bước soi destructive: cái này không có đường đi
+                # tiếp, nên không cần dựng câu hỏi xác nhận làm gì.
+                tu_choi = self._find_refused(turn.tool_calls)
+                if tu_choi is not None:
+                    debug_tool = getattr(self.registry, "debug_event", None)
+                    if debug_tool is not None:
+                        debug_tool(
+                            f"Model yêu cầu {tu_choi['name']} nhưng bị từ chối",
+                            {"name": tu_choi["name"], "reason": tu_choi["ly_do"]},
+                            level="WARNING")
+                    self._ghi_nhan_tool(tu_choi["name"], f"{tu_choi['name']}: bị từ chối")
+                    self._them_ket_qua(_refused(tu_choi["name"], tu_choi["ly_do"]))
+                    final_text = f"Xin lỗi, {tu_choi['ly_do']}."
+                    break
+
+                # A single explicit duration must survive model omissions and confirmation.
+                ac_request = match_ac_off_timer(user_text)
+                if ac_request:
+                    for call in turn.tool_calls:
+                        if call.name == "control_room_ac":
+                            call.arguments.update(ac_request[1])
+                try:
+                    deferred = self._find_destructive(turn.tool_calls, user_text, voice_late)
+                except ActionRefused as exc:
+                    self._ghi_nhan_tool(exc.name)
+                    self._ghi_nhan_loi(f"{exc.name}: {exc.ly_do}")
+                    self._them_ket_qua(_refused(exc.name, exc.ly_do))
+                    final_text = f"Tôi chưa thực hiện: {exc.ly_do}"
+                    break
+                if deferred is not None:
+                    debug_tool = getattr(self.registry, "debug_event", None)
+                    if debug_tool is not None:
+                        debug_tool(
+                            f"Model yêu cầu {deferred['name']} — đang chờ người dùng duyệt",
+                            {"name": deferred["name"],
+                             "arguments": deferred.get("arguments") or {},
+                             "phrase": deferred.get("phrase")},
+                            level="WARNING")
+                    # KHÔNG chốt sổ ở đây: kết quả của lượt này chưa biết, nó nằm ở câu trả
+                    # lời của người dùng lượt sau (tu_choi / bo_giua_chung / xong). Sổ được
+                    # mang theo cùng `self.pending` và do `_resolve_pending` chốt.
+                    #
+                    # Nhưng GHI TÊN TOOL ngay bây giờ, dù nó chưa chạy: chữ ký một thất bại là
+                    # (case, tool, ket_qua), nên thiếu tên thì mọi bản ghi `tu_choi` giống hệt
+                    # nhau và không học được gì. Tool bị từ chối vẫn là tool model đã CHỌN.
+                    self._ghi_nhan_tool(deferred["name"])
+                    deferred["_camera_gesture_ready_at"] = time.monotonic()
+                    deferred["_asked_at"] = time.monotonic()
+                    self.pending = deferred
+                    shown = self._show_pending(deferred.get("preview"))
+                    # Có gì để NHÌN thì đừng bắt người dùng nghe lại — mắt đọc một lá thư
+                    # nhanh hơn tai nghe TTS đọc nó rất nhiều, và soát lỗi được.
+                    look = " Xin vui lòng kiểm tra bản nháp trên màn hình giúp tôi ạ." if shown else ""
+                    why = {"unsure": "Tôi chưa chắc đã nghe đúng. ",
+                           "late": "Tôi xử lý hơi lâu nên xin phép hỏi lại cho chắc chắn. "}.get(
+                               deferred.get("voice"), "")
+                    final_text = (f"{why}Cậu chủ có chắc chắn muốn {deferred['phrase']} không?{look} "
+                                  f"Xin nói 'có' để tôi tiến hành, hoặc 'không' để bỏ qua ạ.")
+                    break
+
+                results = [self._run_tool(c, user_text=user_text) for c in turn.tool_calls]
                 if ac_rule_requested:
-                    final_text = describe_automation_result(ac_rule_result)
-                break
+                    for call, result in zip(turn.tool_calls, results):
+                        if call.name == "configure_climate_automation" and not getattr(result, "is_error", False):
+                            ac_rule_result = result.content
+                if ac_timer_requested:
+                    for call, result in zip(turn.tool_calls, results):
+                        if call.name != "control_room_ac" or getattr(result, "is_error", False):
+                            continue
+                        try:
+                            saved = json.loads(result.content or "{}")
+                        except (TypeError, ValueError):
+                            continue
+                        if saved.get("status") in ("scheduled", "queued_for_mqtt", "published_to_broker",
+                                                  "received", "ir_sent", "node_result_ok_uncorrelated") and saved.get("run_until"):
+                            ac_timer_saved = True
 
-            # Chặn hành động khó hoàn tác: nếu model định gọi tool destructive, KHÔNG
-            # chạy ngay — hoãn lại + hỏi người dùng, chỉ thực thi khi họ đáp "có" ở lượt
-            # sau. Chốt trong CODE nên STT/model nghe nhầm cũng không lỡ tay.
-            # Từ chối xét TRƯỚC cả bước soi destructive: cái này không có đường đi
-            # tiếp, nên không cần dựng câu hỏi xác nhận làm gì.
-            tu_choi = self._find_refused(turn.tool_calls)
-            if tu_choi is not None:
-                debug_tool = getattr(self.registry, "debug_event", None)
-                if debug_tool is not None:
-                    debug_tool(
-                        f"Model yêu cầu {tu_choi['name']} nhưng bị từ chối",
-                        {"name": tu_choi["name"], "reason": tu_choi["ly_do"]},
-                        level="WARNING")
-                self._ghi_nhan_tool(tu_choi["name"], f"{tu_choi['name']}: bị từ chối")
-                self._them_ket_qua(_refused(tu_choi["name"], tu_choi["ly_do"]))
-                final_text = f"Xin lỗi, {tu_choi['ly_do']}."
-                break
+                # Bề mặt tool được quyền MỞ THÊM tool giữa lượt (`IndexedTools` mở một nhóm).
+                # `getattr` chứ không phải method bắt buộc: `AllTools` và `Router` không có
+                # `expand`, và thêm một method rỗng vào hai lớp không bao giờ dùng tới nó là
+                # đúng thứ YAGNI cấm. Xem `docs/indexed_tools_spec.md` §3.
+                them = getattr(self.surface, "expand", None)
+                if them is not None:
+                    for call in turn.tool_calls:
+                        moi = them(call.name, call.arguments or {}, self.registry)
+                        if moi:
+                            # NỐI VÀO CUỐI, không chèn giữa và không sắp xếp lại: tool nằm
+                            # trong tiền tố gửi lên LLM, mà đổi tiền tố là mất KV cache —
+                            # 16–20 giây mỗi lượt trên Ollama (`test_prefix_stability.py`).
+                            tools = tools + moi
 
-            # A single explicit duration must survive model omissions and confirmation.
-            ac_request = match_ac_off_timer(user_text)
-            if ac_request:
-                for call in turn.tool_calls:
-                    if call.name == "control_room_ac":
-                        call.arguments.update(ac_request[1])
-            try:
-                deferred = self._find_destructive(turn.tool_calls, user_text, voice_late)
-            except ActionRefused as exc:
-                self._ghi_nhan_tool(exc.name)
-                self._ghi_nhan_loi(f"{exc.name}: {exc.ly_do}")
-                self._them_ket_qua(_refused(exc.name, exc.ly_do))
-                final_text = f"Tôi chưa thực hiện: {exc.ly_do}"
-                break
-            if deferred is not None:
-                debug_tool = getattr(self.registry, "debug_event", None)
-                if debug_tool is not None:
-                    debug_tool(
-                        f"Model yêu cầu {deferred['name']} — đang chờ người dùng duyệt",
-                        {"name": deferred["name"],
-                         "arguments": deferred.get("arguments") or {},
-                         "phrase": deferred.get("phrase")},
-                        level="WARNING")
-                # KHÔNG chốt sổ ở đây: kết quả của lượt này chưa biết, nó nằm ở câu trả
-                # lời của người dùng lượt sau (tu_choi / bo_giua_chung / xong). Sổ được
-                # mang theo cùng `self.pending` và do `_resolve_pending` chốt.
-                #
-                # Nhưng GHI TÊN TOOL ngay bây giờ, dù nó chưa chạy: chữ ký một thất bại là
-                # (case, tool, ket_qua), nên thiếu tên thì mọi bản ghi `tu_choi` giống hệt
-                # nhau và không học được gì. Tool bị từ chối vẫn là tool model đã CHỌN.
-                self._ghi_nhan_tool(deferred["name"])
-                deferred["_camera_gesture_ready_at"] = time.monotonic()
-                deferred["_asked_at"] = time.monotonic()
-                self.pending = deferred
-                shown = self._show_pending(deferred.get("preview"))
-                # Có gì để NHÌN thì đừng bắt người dùng nghe lại — mắt đọc một lá thư
-                # nhanh hơn tai nghe TTS đọc nó rất nhiều, và soát lỗi được.
-                look = " Bạn xem bản nháp trên màn hình giúp tôi." if shown else ""
-                why = {"unsure": "Tôi chưa chắc đã nghe đúng. ",
-                       "late": "Tôi xử lý hơi lâu nên hỏi lại cho chắc. "}.get(
-                           deferred.get("voice"), "")
-                final_text = (f"{why}Bạn có chắc muốn {deferred['phrase']} không?{look} "
-                              f"Nói 'có' để tôi làm, 'không' để bỏ qua.")
-                break
+                # Kết quả tool đã là câu hoàn chỉnh -> đọc thẳng, khỏi tốn 1 lượt LLM soạn lời.
+                shortcut = self._speakable_shortcut(iteration, turn.tool_calls, results)
+                if shortcut is not None:
+                    final_text, spoke_tool_output = shortcut, True
+                    break
 
-            results = [self._run_tool(c, user_text=user_text) for c in turn.tool_calls]
-            if ac_rule_requested:
-                for call, result in zip(turn.tool_calls, results):
-                    if call.name == "configure_climate_automation" and not getattr(result, "is_error", False):
-                        ac_rule_result = result.content
-            if ac_timer_requested:
-                for call, result in zip(turn.tool_calls, results):
-                    if call.name != "control_room_ac" or getattr(result, "is_error", False):
-                        continue
-                    try:
-                        saved = json.loads(result.content or "{}")
-                    except (TypeError, ValueError):
-                        continue
-                    if saved.get("status") in ("scheduled", "queued_for_mqtt", "published_to_broker",
-                                              "received", "ir_sent", "node_result_ok_uncorrelated") and saved.get("run_until"):
-                        ac_timer_saved = True
-
-            # Bề mặt tool được quyền MỞ THÊM tool giữa lượt (`IndexedTools` mở một nhóm).
-            # `getattr` chứ không phải method bắt buộc: `AllTools` và `Router` không có
-            # `expand`, và thêm một method rỗng vào hai lớp không bao giờ dùng tới nó là
-            # đúng thứ YAGNI cấm. Xem `docs/indexed_tools_spec.md` §3.
-            them = getattr(self.surface, "expand", None)
-            if them is not None:
-                for call in turn.tool_calls:
-                    moi = them(call.name, call.arguments or {}, self.registry)
-                    if moi:
-                        # NỐI VÀO CUỐI, không chèn giữa và không sắp xếp lại: tool nằm
-                        # trong tiền tố gửi lên LLM, mà đổi tiền tố là mất KV cache —
-                        # 16–20 giây mỗi lượt trên Ollama (`test_prefix_stability.py`).
-                        tools = tools + moi
-
-            # Kết quả tool đã là câu hoàn chỉnh -> đọc thẳng, khỏi tốn 1 lượt LLM soạn lời.
-            shortcut = self._speakable_shortcut(iteration, turn.tool_calls, results)
-            if shortcut is not None:
-                final_text, spoke_tool_output = shortcut, True
-                break
-
-            messages.append(Message(role="user", tool_results=results))
-        else:
-            logger.warning("Agent đạt giới hạn %d vòng công cụ", self.max_iterations)
-            final_text = "Xin lỗi, yêu cầu quá phức tạp nên tôi chưa hoàn tất được."
-            self._danh_dau_ket("het_vong")
+                messages.append(Message(role="user", tool_results=results))
+            else:
+                logger.warning("Agent đạt giới hạn %d vòng công cụ", self.max_iterations)
+                final_text = "Xin lỗi, yêu cầu quá phức tạp nên tôi chưa hoàn tất được."
+                self._danh_dau_ket("het_vong")
 
         text, emotion = _split_emotion(final_text)
         text = _clean_text(text)
@@ -418,6 +445,11 @@ class Agent:
                 text = self.profile.resolve(text)
             except Exception as e:   # hỏng chỗ này cùng lắm là đọc ra '@ten', không được làm câm trợ lý
                 logger.warning("Không thay được tham chiếu tên: %s", e)
+
+        if turn_decisions and self.pending is None and not spoke_tool_output:
+            if not verify_turn_response_times(text, turn_decisions):
+                logger.warning("LLM nêu mốc giờ ngoài Decision — dùng fallback tất định (§10.3)")
+                text = fallback_for_turn_decisions(turn_decisions)
 
         # Chốt sổ Ở ĐÂY chứ không phải lúc thoát vòng lặp: câu trả lời chỉ sạch sau
         # `_clean_text`, mà bộ dò lỗ hổng năng lực cần đọc đúng câu người dùng đã nghe.

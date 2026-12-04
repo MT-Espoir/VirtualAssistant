@@ -349,6 +349,8 @@ class HudPanel:
                                 block[2] if len(block) > 2 else "info")
             elif kind == "toggle":
                 y = self._toggle(x, y, wrap, *block[1:])
+            elif kind == "timeline":
+                y = self._timeline(x, y, wrap, block[1])
         return y + self._u(8)
 
     def _toggle(self, x, y, wrap, label, enabled, value, detail):
@@ -540,3 +542,201 @@ class HudPanel:
     def _picked(self, value):
         if self.on_pick is not None:
             self.on_pick(value)
+
+    def _timeline(self, x, y, wrap, data):
+        """Trục thời gian dọc: nền Routine, khối sự kiện (tự chia cột khi trùng giờ), travel và vạch BÂY GIỜ."""
+        data = data or {}
+        start_hour = max(0, min(23, int(data.get("start_hour", 6))))
+        end_hour = max(start_hour + 1, min(24, int(data.get("end_hour", 24))))
+        min_m = start_hour * 60
+        max_m = end_hour * 60
+        span_m = max(60, max_m - min_m)
+
+        px_per_hour = self._u(32)
+        top = y + self._u(6)
+        height = int(round((span_m / 60.0) * px_per_hour))
+        axis_w = self._u(40)
+        track_x = x + axis_w
+        track_w = max(self._u(80), wrap - axis_w)
+
+        def _y_at(minute):
+            clamped = max(min_m, min(max_m, float(minute)))
+            return top + ((clamped - min_m) / 60.0) * px_per_hour
+
+        self.inner.create_rectangle(
+            track_x, top, track_x + track_w, top + height,
+            outline=HUD_DIM, width=self._u(1),
+        )
+
+        routine_bg = {
+            "work": "#0f202c",
+            "sleep": "#161326",
+            "morning_peak": "#0f2620",
+            "leisure": "#1a1f16",
+            "personal": "#131c24",
+        }
+        for rt in data.get("routines") or []:
+            rs = max(min_m, int(rt.get("start_min", min_m)))
+            re_m = min(max_m, int(rt.get("end_min", min_m)))
+            if re_m <= rs:
+                continue
+            ry0, ry1 = _y_at(rs), _y_at(re_m)
+            tag_name = str(rt.get("label") or "")
+            fill = routine_bg.get(tag_name, "#111a22")
+            self.inner.create_rectangle(
+                track_x + 1, ry0, track_x + track_w - 1, ry1,
+                fill=fill, outline="",
+            )
+            if ry1 - ry0 >= self._u(14) and tag_name:
+                self.inner.create_text(
+                    track_x + track_w - self._u(6), ry0 + self._u(3),
+                    text=tag_name.upper(), anchor="ne", fill=HUD_DIM,
+                    font=self._font(FONT_SMALL),
+                )
+
+        for hr in range(start_hour, end_hour + 1):
+            hy = _y_at(hr * 60)
+            self.inner.create_text(
+                x + axis_w - self._u(5), hy,
+                text=f"{hr:02d}:00", anchor="e", fill=HUD_DIM,
+                font=self._font(FONT_SMALL),
+            )
+            if start_hour < hr < end_hour:
+                self.inner.create_line(
+                    track_x, hy, track_x + track_w, hy,
+                    fill="#183344", width=self._u(1),
+                )
+
+        raw_events = list(data.get("events") or [])
+        prepared = []
+        for idx, ev in enumerate(raw_events):
+            s_raw = int(ev.get("start_min", min_m))
+            e_raw = int(ev.get("end_min", s_raw + 15))
+            tb = max(0, int(ev.get("travel_before_min") or 0))
+            ta = max(0, int(ev.get("travel_after_min") or 0))
+            s_occ = max(min_m, s_raw - tb)
+            e_occ = min(max_m, max(s_occ + 10, e_raw + ta))
+            if e_occ <= min_m or s_occ >= max_m:
+                continue
+            prepared.append({
+                "idx": idx,
+                "s_occ": s_occ,
+                "e_occ": e_occ,
+                "s_raw": max(min_m, min(max_m, s_raw)),
+                "e_raw": max(min_m, min(max_m, max(s_raw + 10, e_raw))),
+                "ev": ev,
+            })
+        prepared.sort(key=lambda it: (it["s_occ"], it["e_occ"]))
+
+        clusters = []
+        current_cluster = []
+        cluster_end = -1
+        for item in prepared:
+            if not current_cluster or item["s_occ"] < cluster_end:
+                current_cluster.append(item)
+                cluster_end = max(cluster_end, item["e_occ"])
+            else:
+                clusters.append(current_cluster)
+                current_cluster = [item]
+                cluster_end = item["e_occ"]
+        if current_cluster:
+            clusters.append(current_cluster)
+
+        tone_styles = {
+            "local": ("#0f2838", HUD_COLOR),
+            "google": ("#10261b", HUD_QUOTE),
+            "strict": ("#241d0f", "#ffd166"),
+            "action": ("#21172a", "#d6a4ff"),
+            "done": ("#131a1f", HUD_DIM),
+        }
+
+        for cluster in clusters:
+            lane_ends = []
+            for item in cluster:
+                placed = False
+                for li, lend in enumerate(lane_ends):
+                    if item["s_occ"] >= lend:
+                        lane_ends[li] = item["e_occ"]
+                        item["lane"] = li
+                        placed = True
+                        break
+                if not placed:
+                    item["lane"] = len(lane_ends)
+                    lane_ends.append(item["e_occ"])
+            total_lanes = max(1, len(lane_ends))
+
+            for item in cluster:
+                ev = item["ev"]
+                lane = item["lane"]
+                col_w = (track_w - self._u(6)) / total_lanes
+                bx0 = track_x + self._u(3) + lane * col_w
+                bx1 = bx0 + col_w - self._u(2)
+                by0_occ, by1_occ = _y_at(item["s_occ"]), _y_at(item["e_occ"])
+                by0_raw, by1_raw = _y_at(item["s_raw"]), _y_at(item["e_raw"])
+                by1_raw = max(by0_raw + self._u(16), by1_raw)
+
+                fill, border = tone_styles.get(ev.get("tone"), ("#0f2838", HUD_COLOR))
+
+                if by0_occ < by0_raw:
+                    self.inner.create_rectangle(
+                        bx0, by0_occ, bx1, by0_raw,
+                        fill="#0e161d", outline=HUD_DIM, width=self._u(1),
+                    )
+                if by1_occ > by1_raw:
+                    self.inner.create_rectangle(
+                        bx0, by1_raw, bx1, by1_occ,
+                        fill="#0e161d", outline=HUD_DIM, width=self._u(1),
+                    )
+
+                self.inner.create_rectangle(
+                    bx0, by0_raw, bx1, by1_raw,
+                    fill=fill, outline=border, width=self._u(1),
+                )
+
+                text_w = max(self._u(24), int(bx1 - bx0 - self._u(8)))
+                title = str(ev.get("title") or "")
+                time_lbl = str(ev.get("time_label") or "")
+                meta = str(ev.get("meta") or "")
+                box_h = by1_raw - by0_raw
+                if box_h >= self._u(30) and meta:
+                    caption = f"{time_lbl} {title}\n{meta}".strip()
+                elif box_h >= self._u(18) and time_lbl:
+                    caption = f"{time_lbl} · {title}"
+                else:
+                    caption = title
+
+                self.inner.create_text(
+                    bx0 + self._u(4), by0_raw + self._u(2),
+                    text=caption, anchor="nw", fill=HUD_TEXT,
+                    font=self._font(FONT_SMALL), width=text_w,
+                )
+
+                val = ev.get("value")
+                if val is not None:
+                    tag = f"tl_{id(ev)}_{item['idx']}"
+                    hit = self.inner.create_rectangle(
+                        bx0, min(by0_occ, by0_raw), bx1, max(by1_occ, by1_raw),
+                        outline="", fill="", tags=tag,
+                    )
+                    self.inner.tag_bind(tag, "<Button-1>", lambda _e, v=val: self._picked(v))
+                    self.inner.tag_raise(hit)
+
+        now_m = data.get("now_minute")
+        if now_m is not None and min_m <= int(now_m) <= max_m:
+            ny = _y_at(int(now_m))
+            self.inner.create_line(
+                track_x - self._u(2), ny, track_x + track_w, ny,
+                fill="#ffd166", width=self._u(2),
+            )
+            r = self._u(3)
+            self.inner.create_oval(
+                track_x - r, ny - r, track_x + r, ny + r,
+                fill="#ffd166", outline="",
+            )
+            self.inner.create_text(
+                track_x + track_w - self._u(4), ny - self._u(2),
+                text="BÂY GIỜ", anchor="se", fill="#ffd166",
+                font=self._font(FONT_SMALL),
+            )
+
+        return top + height + self._u(14)

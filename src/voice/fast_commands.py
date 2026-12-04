@@ -20,6 +20,31 @@ def match_control_panel_command(text):
     return "hide" if match.group(1) in ("dong", "tat", "an") else "show"
 
 
+def match_schedule_hud_command(text):
+    """Nhận lệnh mở/đóng nhanh HUD Lịch / Timeline / Tasklist (không tốn LLM)."""
+    words = _norm(text)
+    words = re.sub(r"^alice\s+", "", words)
+    words = re.sub(r"^(?:hay|vui long|lam on|cho toi)\s+", "", words)
+    words = re.sub(r"\s+(?:giup toi|len man hinh|tren man hinh|nhe|voi|di|a)$", "", words)
+    match = re.fullmatch(
+        r"(?:(mo|bat|hien|hien thi|xem|dong|tat|an)\s+)?"
+        r"(bang lich|lich trinh|timeline|bang tasklist|tasklist|bang viec can lam|lich hom nay|su kien sap toi)",
+        words,
+    )
+    if not match:
+        return None
+    verb = match.group(1)
+    target = match.group(2)
+    if verb in ("dong", "tat", "an"):
+        return {"action": "hide"}
+    if not verb and target not in ("bang lich", "timeline", "bang tasklist", "tasklist"):
+        return None
+    view = "tasks" if target in ("bang tasklist", "tasklist", "bang viec can lam") else (
+        "upcoming" if target == "su kien sap toi" else "today"
+    )
+    return {"action": "show", "view": view}
+
+
 def _first_match(text, rules):
     """rules: list tuple mà phần tử [0] là danh sách cụm khoá. Trả tuple khớp đầu tiên."""
     t = _norm(text)
@@ -188,21 +213,21 @@ _CONFIRM_NO_PHRASES = ("khong can", "khong lam", "khong dong", "khong muon", "th
 # kẹp [0,1]). Đặt cụm đặc thù trước. 'say' = câu xác nhận thân thiện đọc lại.
 _PERSONA_RULES = [
     (["vui tinh hon", "hai huoc hon", "hai hon", "dua nhieu hon", "vui hon chut", "vui ve hon"],
-     {"trait": "humor", "delta": 0.15, "say": "Được, mình sẽ vui tính hơn nhé!"}),
+     {"trait": "humor", "delta": 0.15, "say": "Vâng, tôi sẽ giữ nét dí dỏm tinh tế hơn khi trao đổi ạ."}),
     (["bot dua", "nghiem tuc hon", "dung dan hon", "it dua di", "bot hai"],
-     {"trait": "humor", "delta": -0.15, "say": "Ừ, mình sẽ nghiêm túc hơn."}),
+     {"trait": "humor", "delta": -0.15, "say": "Rõ, tôi sẽ giữ thái độ nghiêm túc và chuẩn mực hơn ạ."}),
     (["than thien hon", "am ap hon", "gan gui hon", "diu dang hon", "tinh cam hon"],
-     {"trait": "warmth", "delta": 0.15, "say": "Mình sẽ thân thiện hơn với bạn."}),
+     {"trait": "warmth", "delta": 0.15, "say": "Vâng, tôi sẽ điều chỉnh giọng điệu ân cần và gần gũi hơn ạ."}),
     (["lanh lung hon", "bot than", "xa cach hon", "lanh hon"],
-     {"trait": "warmth", "delta": -0.15, "say": "Được, mình sẽ tiết chế hơn."}),
+     {"trait": "warmth", "delta": -0.15, "say": "Rõ, tôi sẽ giữ tác phong tiết chế và chừng mực hơn ạ."}),
     (["trang trong hon", "lich su hon", "trinh trong hon"],
-     {"trait": "formality", "delta": 0.15, "say": "Vâng, tôi sẽ trang trọng hơn."}),
+     {"trait": "formality", "delta": 0.15, "say": "Vâng, tôi sẽ trình bày theo lối trang trọng hơn ạ."}),
     (["thoai mai hon", "suong sa hon", "bot trang trong", "tu nhien hon", "than mat hon"],
-     {"trait": "formality", "delta": -0.15, "say": "Oke, mình nói thoải mái hơn nhé."}),
+     {"trait": "formality", "delta": -0.15, "say": "Vâng, tôi sẽ điều chỉnh lời nói tự nhiên và cởi mở hơn ạ."}),
     (["nang dong hon", "soi noi hon", "hao hung hon", "nhiet hon"],
-     {"trait": "energy", "delta": 0.15, "say": "Yeah, mình sẽ sôi nổi hơn!"}),
+     {"trait": "energy", "delta": 0.15, "say": "Vâng, tôi sẽ phản hồi với nhịp điệu sôi nổi hơn ạ."}),
     (["tram hon", "binh tinh hon", "nhe nhang hon", "diu lai", "cham lai"],
-     {"trait": "energy", "delta": -0.15, "say": "Ừ, mình sẽ nhẹ nhàng hơn."}),
+     {"trait": "energy", "delta": -0.15, "say": "Rõ, tôi sẽ giữ nhịp nói điềm tĩnh và chậm rãi hơn ạ."}),
 ]
 _PERSONA_RESET_KWS = ["reset tinh cach", "ve tinh cach mac dinh", "tinh cach mac dinh",
                       "tinh cach binh thuong", "khoi phuc tinh cach", "tinh cach ban dau"]
@@ -216,7 +241,7 @@ def match_persona_command(text):
     if not t:
         return None
     if any(k in t for k in _PERSONA_RESET_KWS):
-        return {"reset": True, "say": "Mình đã quay lại tính cách ban đầu."}
+        return {"reset": True, "say": "Rõ, tôi đã khôi phục lại phong cách ban đầu ạ."}
     m = _first_match(text, _PERSONA_RULES)
     return dict(m[1]) if m else None
 

@@ -11,5 +11,5 @@ FEATURE = Feature(
     # vẫn dùng được — `register` tự bỏ qua nguồn nào là None.
     prompt=CASE_TASK,
     router_hint=ROUTER_HINT,
-    max_spec_chars=2_800,
+    max_spec_chars=1_600,
 )

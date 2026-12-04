@@ -7,18 +7,30 @@ dòng nào. `register(reg, ctx)` chỉ là lớp bọc mỏng lấy dependency t
 
 from agent.tools import Tool, ToolRegistry
 from datetime import datetime, timedelta
+from scheduler.alice_bridge import (
+    ScheduleHudController,
+    cancel_core_reminder,
+    format_confirm_phrase,
+    list_core_reminders,
+    run_smart_schedule,
+    schedule_core_reminder,
+    smart_schedule_needs_confirm,
+)
+from scheduler.service import SchedulerService
 from utils.text_norm import strip_accents
 import re
 
 
-
 def register(reg, ctx):
-    """Đăng ký tool của feature `schedule` theo đúng thứ tự đăng ký cũ."""
-    if ctx.scheduler is not None:
-        _register_schedule_tools(reg, ctx.scheduler)
+    """Đăng ký tool của feature `schedule` theo đúng thứ tự đăng ký."""
+    core = ctx.scheduler_core if isinstance(ctx.scheduler_core, SchedulerService) else None
+    hud = ctx.schedule_hud if isinstance(ctx.schedule_hud, ScheduleHudController) else None
+    if ctx.scheduler is None and core is None:
+        return
+    _register_schedule_tools(reg, ctx.scheduler, core=core, hud=hud)
 
 
-def _register_schedule_tools(reg: ToolRegistry, scheduler):
+def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
     def reject_care_policy_collision(command=None, **_):
         value = strip_accents(str(command or "").lower())
         late_terms = ("nhac khuya", "nhat khuya", "thuc khuya", "late night")
@@ -33,11 +45,21 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler):
         fire = _parse_fire_time(delay_minutes=delay_minutes, at=at)
         if fire is None:
             return "Cần cho biết thời điểm: delay_minutes (số phút nữa) hoặc at (HH:MM)."
+        if core is not None:
+            out = schedule_core_reminder(core, message, fire)
+            if hud is not None:
+                hud.refresh_if_open()
+            return out
         task = scheduler.add(message, fire)
         return (f"Đã đặt nhắc lúc {fire.strftime('%H:%M %d/%m')}: "
                 f"\"{message}\" (mã {task['id']}).")
 
     def list_reminders():
+        if core is not None:
+            out = list_core_reminders(core, legacy_scheduler=scheduler)
+            if hud is not None:
+                hud.open_hud(view="today")
+            return out
         tasks = scheduler.list()
         if not tasks:
             return "Hiện không có lịch nhắc nào."
@@ -48,27 +70,44 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler):
         return "Các lịch nhắc:\n" + "\n".join(lines)
 
     def cancel_reminder(task_id):
+        if core is not None:
+            out = cancel_core_reminder(core, task_id, legacy_scheduler=scheduler)
+            if hud is not None:
+                hud.refresh_if_open()
+            return out
         return ("Đã hủy lịch nhắc." if scheduler.cancel(task_id)
                 else f"Không tìm thấy lịch nhắc mã '{task_id}'.")
 
     def schedule_action(command, delay_minutes=None, at=None):
+        if scheduler is None:
+            return "Bộ hẹn lệnh chưa sẵn sàng."
         fire = _parse_fire_time(delay_minutes=delay_minutes, at=at)
         if fire is None:
             return "Cần cho biết thời điểm: delay_minutes (số phút nữa) hoặc at (HH:MM)."
         scheduler.add(command, fire, kind="do")
+        if hud is not None:
+            hud.refresh_if_open()
         return f"Được, tôi sẽ tự làm giúp bạn lúc {fire.strftime('%H:%M %d/%m')}: {command}."
+
+    def smart_schedule(**kwargs):
+        out = run_smart_schedule(core, kwargs)
+        if hud is not None:
+            intent_name = (kwargs or {}).get("intent")
+            if intent_name == "list_schedule":
+                hud.open_hud(view="upcoming" if kwargs.get("date") is None else "today")
+            else:
+                hud.refresh_if_open()
+        return out
 
     reg.register(Tool(
         name="schedule_reminder",
-        description="Đặt một lời NHẮC (chỉ ĐỌC nhắc, KHÔNG tự làm) vào thời điểm sau. Dùng khi "
-                    "người dùng nói 'nhắc tôi X lúc...'. Cho 'delay_minutes' (số phút nữa) HOẶC "
-                    "'at' (giờ HH:MM, hoặc ISO datetime).",
+        description="Đặt lời NHẮC (chỉ nhắc, không tự làm). Dùng delay_minutes hoặc at.",
         input_schema={
             "type": "object",
             "properties": {
-                "message": {"type": "string", "description": "Nội dung cần nhắc"},
-                "delay_minutes": {"type": "number", "description": "Nhắc sau bao nhiêu phút"},
-                "at": {"type": "string", "description": "Giờ nhắc, vd '15:00' hoặc ISO datetime"},
+                "message": {"type": "string", "description": "Nội dung nhắc"},
+                "delay_minutes": {"type": "number", "description": "Số phút nữa"},
+                "at": {"type": "string", "description": "HH:MM hoặc ISO"},
             },
             "required": ["message"],
         },
@@ -77,16 +116,13 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler):
 
     reg.register(Tool(
         name="schedule_action",
-        description="Hẹn THỰC THI một lệnh vào thời điểm sau (trợ lý TỰ LÀM khi tới giờ, không "
-                    "chỉ nhắc). Dùng khi người dùng nói 'lúc X hãy mở/phát/làm Y', '22h30 mở "
-                    "youtube'. 'command' = câu lệnh sẽ chạy (vd 'mở youtube'). Cho 'delay_minutes' "
-                    "(số phút nữa) HOẶC 'at' (giờ HH:MM).",
+        description="Hẹn TỰ LÀM một lệnh vào giờ sau. Dùng delay_minutes hoặc at.",
         input_schema={
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "Lệnh cần thực thi khi tới giờ, vd 'mở youtube'"},
-                "delay_minutes": {"type": "number", "description": "Làm sau bao nhiêu phút"},
-                "at": {"type": "string", "description": "Giờ thực thi, vd '22:30'"},
+                "command": {"type": "string", "description": "Lệnh thực thi, vd 'mở youtube'"},
+                "delay_minutes": {"type": "number", "description": "Số phút nữa"},
+                "at": {"type": "string", "description": "Giờ HH:MM"},
             },
             "required": ["command"],
         },
@@ -101,7 +137,7 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler):
 
     reg.register(Tool(
         name="list_reminders",
-        description="Liệt kê lịch nhắc chung; không chứa hẹn giờ tắt thiết bị.",
+        description="Liệt kê lịch nhắc hiện có.",
         input_schema={"type": "object", "properties": {}},
         handler=list_reminders,
         speakable=True,
@@ -109,13 +145,53 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler):
 
     reg.register(Tool(
         name="cancel_reminder",
-        description="Hủy một lịch nhắc theo mã (id).",
+        description="Hủy lịch nhắc theo mã.",
         input_schema={
             "type": "object",
-            "properties": {"task_id": {"type": "string", "description": "Mã lịch nhắc"}},
+            "properties": {"task_id": {"type": "string", "description": "Mã nhắc"}},
             "required": ["task_id"],
         },
         handler=cancel_reminder,
+    ))
+
+    reg.register(Tool(
+        name="smart_schedule",
+        description="Lịch thông minh (đặt/dời/huỷ/xem/giờ trống/ghi đè/hoãn/hoàn tác).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "intent": {
+                    "type": "string",
+                    "enum": [
+                        "add_task", "add_event", "move_item", "cancel_item",
+                        "query_free_slots", "set_day_override",
+                        "snooze_reminder", "list_schedule", "undo",
+                    ],
+                },
+                "title": {"type": "string"},
+                "date": {"type": "object"},
+                "time": {"type": "object"},
+                "duration_min": {"type": "integer"},
+                "context_tag": {"type": "string"},
+                "flexibility": {"type": "string", "enum": ["fixed", "movable"]},
+                "is_all_day": {"type": "boolean"},
+                "rrule": {"type": "string"},
+                "target_query": {"type": "object"},
+                "new_date": {"type": "object"},
+                "new_time": {"type": "object"},
+                "override_mode": {"type": "string", "enum": ["disable", "replace"]},
+                "replace_with_context": {"type": "string"},
+                "confirm_sleep_override": {"type": "boolean"},
+                "snooze_minutes": {"type": "integer"},
+                "audit_id": {"type": "integer"},
+                "travel_before_min": {"type": "integer"},
+                "travel_after_min": {"type": "integer"},
+            },
+            "required": ["intent"],
+        },
+        handler=smart_schedule,
+        destructive=lambda **kw: smart_schedule_needs_confirm(core, kw),
+        confirm_message=lambda **kw: format_confirm_phrase(core, kw),
     ))
 
 

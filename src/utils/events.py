@@ -32,6 +32,7 @@ class AssistantEvent:
     care_style: Optional[dict] = None  # preference SALM-2 -> panel xem/reset
     activity: Optional[dict] = None  # aggregate read-only -> Activity Insights panel
     control: Optional[dict] = None   # main HUD system controls, separate from debug
+    schedule_hud: Optional[dict] = None  # Lịch trình / Timeline / Tasklist HUD
 
 
 class AssistantBus:
@@ -105,6 +106,13 @@ class AssistantBus:
         if action == "show":
             self.set_ui_target("hud")
         self._q.put(AssistantEvent(control={"action": action}))
+
+    def emit_schedule_hud(self, payload):
+        """Gửi snapshot HUD lịch trình/timeline/tasklist sang main thread Tk; {} = ẩn."""
+        data = deepcopy(dict(payload)) if payload else {}
+        if data and data.get("action") != "hide":
+            self.set_ui_target("hud")
+        self._q.put(AssistantEvent(schedule_hud=data))
 
     def set_debug_enabled(self, enabled):
         """Stop formatting and retaining diagnostics outside a debug session."""

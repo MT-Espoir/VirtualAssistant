@@ -6,28 +6,47 @@ dòng nào. `register(reg, ctx)` chỉ là lớp bọc mỏng lấy dependency t
 """
 
 from agent.tools import Tool, ToolRegistry
-
+from scheduler.alice_bridge import (
+    ScheduleHudController,
+    add_core_task,
+    complete_core_task,
+    list_core_tasks,
+    remove_core_task,
+)
+from scheduler.service import SchedulerService
 
 
 def register(reg, ctx):
     """Đăng ký tool của feature `task` theo đúng thứ tự đăng ký cũ."""
-    if ctx.tasks is not None:
-        _register_task_tools(reg, ctx.tasks)
+    core = ctx.scheduler_core if isinstance(ctx.scheduler_core, SchedulerService) else None
+    hud = ctx.schedule_hud if isinstance(ctx.schedule_hud, ScheduleHudController) else None
+    if ctx.tasks is not None or core is not None:
+        _register_task_tools(reg, ctx.tasks, core=core, hud=hud)
     if ctx.routines is not None:
         _register_routine_tools(reg, ctx.routines)
 
 
-def _register_task_tools(reg: ToolRegistry, tasks):
+def _register_task_tools(reg: ToolRegistry, tasks, core=None, hud=None):
     """Tool quản lý VIỆC CẦN LÀM (to-do). Khớp việc theo từ khoá trong nội dung; khớp nhiều
     -> hỏi lại, không đoán bừa. remove_task là destructive -> Agent tự hỏi xác nhận."""
 
     def add_task(text, due=None):
+        if core is not None:
+            out = add_core_task(core, text, due=due)
+            if hud is not None:
+                hud.refresh_if_open()
+            return out
         t = tasks.add(text, due=due)
         if t is None:
             return "Bạn muốn thêm việc gì? Hãy nói nội dung việc cần làm."
         return f'Đã thêm việc: "{t["text"]}".'
 
     def list_tasks(include_done=False):
+        if core is not None:
+            out = list_core_tasks(core, include_done=include_done)
+            if hud is not None:
+                hud.open_hud(view="tasks")
+            return out
         items = tasks.list(include_done=include_done)
         if not items:
             return "Hiện không có việc nào cần làm."
@@ -35,6 +54,11 @@ def _register_task_tools(reg: ToolRegistry, tasks):
         return f"Có {len(items)} việc:\n{lines}"
 
     def complete_task(keyword):
+        if core is not None:
+            out = complete_core_task(core, keyword)
+            if hud is not None:
+                hud.refresh_if_open()
+            return out
         matches = [m for m in tasks.find(keyword) if not m["done"]]
         if not matches:
             return f"Không thấy việc nào chưa xong giống '{keyword}'."
@@ -45,6 +69,11 @@ def _register_task_tools(reg: ToolRegistry, tasks):
         return f'Đã đánh dấu xong: "{matches[0]["text"]}".'
 
     def remove_task(keyword):
+        if core is not None:
+            out = remove_core_task(core, keyword)
+            if hud is not None:
+                hud.refresh_if_open()
+            return out
         matches = tasks.find(keyword)          # cả việc đã xong cũng xoá được
         if not matches:
             return f"Không thấy việc nào giống '{keyword}'."
@@ -56,14 +85,12 @@ def _register_task_tools(reg: ToolRegistry, tasks):
 
     reg.register(Tool(
         name="add_task",
-        description="Thêm một việc cần làm (to-do) KHÔNG gắn giờ cụ thể. Dùng khi người dùng "
-                    "nói 'thêm việc...', 'ghi chú việc...', 'tôi cần làm...'. (Nếu có GIỜ cụ "
-                    "thể để nhắc thì dùng schedule_reminder, không phải tool này.)",
+        description="Thêm việc cần làm (to-do) không gắn giờ cụ thể.",
         input_schema={
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "Nội dung việc cần làm"},
-                "due": {"type": "string", "description": "Hạn (tuỳ chọn), vd 'thứ 6'"},
+                "text": {"type": "string", "description": "Nội dung việc"},
+                "due": {"type": "string", "description": "Hạn (tuỳ chọn)"},
             },
             "required": ["text"],
         },
@@ -72,13 +99,11 @@ def _register_task_tools(reg: ToolRegistry, tasks):
 
     reg.register(Tool(
         name="list_tasks",
-        description="Liệt kê các việc cần làm. Dùng khi người dùng hỏi 'còn việc gì', "
-                    "'việc hôm nay', 'danh sách việc'. Mặc định chỉ việc chưa xong.",
+        description="Liệt kê việc cần làm (mặc định chưa xong).",
         input_schema={
             "type": "object",
             "properties": {
-                "include_done": {"type": "boolean",
-                                 "description": "true = liệt kê cả việc đã xong"},
+                "include_done": {"type": "boolean", "description": "Gồm việc đã xong"},
             },
         },
         handler=list_tasks,
@@ -87,12 +112,11 @@ def _register_task_tools(reg: ToolRegistry, tasks):
 
     reg.register(Tool(
         name="complete_task",
-        description="Đánh dấu một việc là ĐÃ XONG (không xoá), khớp theo từ khoá trong nội "
-                    "dung. Dùng khi người dùng nói 'xong việc...', 'làm xong...', 'hoàn thành...'.",
+        description="Đánh dấu việc ĐÃ XONG theo từ khoá.",
         input_schema={
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "Từ khoá nội dung việc, vd 'mua sữa'"},
+                "keyword": {"type": "string", "description": "Từ khoá việc"},
             },
             "required": ["keyword"],
         },
@@ -101,12 +125,11 @@ def _register_task_tools(reg: ToolRegistry, tasks):
 
     reg.register(Tool(
         name="remove_task",
-        description="Xoá hẳn một việc khỏi danh sách, khớp theo từ khoá. Trợ lý sẽ tự hỏi "
-                    "xác nhận trước khi xoá. Dùng khi người dùng nói 'xoá việc...', 'bỏ việc...'.",
+        description="Xoá việc theo từ khoá (sẽ hỏi xác nhận).",
         input_schema={
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "Từ khoá nội dung việc cần xoá"},
+                "keyword": {"type": "string", "description": "Từ khoá việc"},
             },
             "required": ["keyword"],
         },
@@ -139,16 +162,13 @@ def _register_routine_tools(reg: ToolRegistry, routines):
 
     reg.register(Tool(
         name="create_routine",
-        description="Tạo một QUY TRÌNH (routine) có tên gồm nhiều bước, để chạy lại bằng một "
-                    "câu. Dùng khi người dùng nói 'tạo routine X gồm A, B, C', 'đặt routine...'. "
-                    "Tách mỗi việc thành một phần tử trong 'steps' (câu lệnh tiếng Việt).",
+        description="Tạo routine có tên gồm nhiều bước lệnh tiếng Việt.",
         input_schema={
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Tên routine, vd 'buổi sáng'"},
+                "name": {"type": "string", "description": "Tên routine"},
                 "steps": {"type": "array", "items": {"type": "string"},
-                          "description": "Danh sách bước, mỗi bước là một câu lệnh, "
-                                         "vd ['mở chrome', 'đọc thời tiết']"},
+                          "description": "Các bước lệnh"},
             },
             "required": ["name", "steps"],
         },
@@ -164,19 +184,18 @@ def _register_routine_tools(reg: ToolRegistry, routines):
 
     reg.register(Tool(
         name="list_routines",
-        description="Liệt kê các routine đã có. Dùng khi người dùng hỏi 'có routine nào', "
-                    "'các quy trình của tôi'.",
+        description="Liệt kê các routine đã có.",
         input_schema={"type": "object", "properties": {}},
         handler=list_routines,
     ))
 
     reg.register(Tool(
         name="delete_routine",
-        description="Xoá một routine theo tên. Trợ lý sẽ tự hỏi xác nhận trước khi xoá.",
+        description="Xoá routine theo tên (sẽ hỏi xác nhận).",
         input_schema={
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Tên routine cần xoá"},
+                "name": {"type": "string", "description": "Tên routine"},
             },
             "required": ["name"],
         },

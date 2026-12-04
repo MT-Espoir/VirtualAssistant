@@ -390,21 +390,21 @@
   },
   {
     "name": "schedule_reminder",
-    "description": "Đặt một lời NHẮC (chỉ ĐỌC nhắc, KHÔNG tự làm) vào thời điểm sau. Dùng khi người dùng nói 'nhắc tôi X lúc...'. Cho 'delay_minutes' (số phút nữa) HOẶC 'at' (giờ HH:MM, hoặc ISO datetime).",
+    "description": "Đặt lời NHẮC (chỉ nhắc, không tự làm). Dùng delay_minutes hoặc at.",
     "input_schema": {
       "type": "object",
       "properties": {
         "message": {
           "type": "string",
-          "description": "Nội dung cần nhắc"
+          "description": "Nội dung nhắc"
         },
         "delay_minutes": {
           "type": "number",
-          "description": "Nhắc sau bao nhiêu phút"
+          "description": "Số phút nữa"
         },
         "at": {
           "type": "string",
-          "description": "Giờ nhắc, vd '15:00' hoặc ISO datetime"
+          "description": "HH:MM hoặc ISO"
         }
       },
       "required": [
@@ -414,21 +414,21 @@
   },
   {
     "name": "schedule_action",
-    "description": "Hẹn THỰC THI một lệnh vào thời điểm sau (trợ lý TỰ LÀM khi tới giờ, không chỉ nhắc). Dùng khi người dùng nói 'lúc X hãy mở/phát/làm Y', '22h30 mở youtube'. 'command' = câu lệnh sẽ chạy (vd 'mở youtube'). Cho 'delay_minutes' (số phút nữa) HOẶC 'at' (giờ HH:MM).",
+    "description": "Hẹn TỰ LÀM một lệnh vào giờ sau. Dùng delay_minutes hoặc at.",
     "input_schema": {
       "type": "object",
       "properties": {
         "command": {
           "type": "string",
-          "description": "Lệnh cần thực thi khi tới giờ, vd 'mở youtube'"
+          "description": "Lệnh thực thi, vd 'mở youtube'"
         },
         "delay_minutes": {
           "type": "number",
-          "description": "Làm sau bao nhiêu phút"
+          "description": "Số phút nữa"
         },
         "at": {
           "type": "string",
-          "description": "Giờ thực thi, vd '22:30'"
+          "description": "Giờ HH:MM"
         }
       },
       "required": [
@@ -438,7 +438,7 @@
   },
   {
     "name": "list_reminders",
-    "description": "Liệt kê lịch nhắc chung; không chứa hẹn giờ tắt thiết bị.",
+    "description": "Liệt kê lịch nhắc hiện có.",
     "input_schema": {
       "type": "object",
       "properties": {}
@@ -446,17 +446,105 @@
   },
   {
     "name": "cancel_reminder",
-    "description": "Hủy một lịch nhắc theo mã (id).",
+    "description": "Hủy lịch nhắc theo mã.",
     "input_schema": {
       "type": "object",
       "properties": {
         "task_id": {
           "type": "string",
-          "description": "Mã lịch nhắc"
+          "description": "Mã nhắc"
         }
       },
       "required": [
         "task_id"
+      ]
+    }
+  },
+  {
+    "name": "smart_schedule",
+    "description": "Lịch thông minh (đặt/dời/huỷ/xem/giờ trống/ghi đè/hoãn/hoàn tác).",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "type": "string",
+          "enum": [
+            "add_task",
+            "add_event",
+            "move_item",
+            "cancel_item",
+            "query_free_slots",
+            "set_day_override",
+            "snooze_reminder",
+            "list_schedule",
+            "undo"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "date": {
+          "type": "object"
+        },
+        "time": {
+          "type": "object"
+        },
+        "duration_min": {
+          "type": "integer"
+        },
+        "context_tag": {
+          "type": "string"
+        },
+        "flexibility": {
+          "type": "string",
+          "enum": [
+            "fixed",
+            "movable"
+          ]
+        },
+        "is_all_day": {
+          "type": "boolean"
+        },
+        "rrule": {
+          "type": "string"
+        },
+        "target_query": {
+          "type": "object"
+        },
+        "new_date": {
+          "type": "object"
+        },
+        "new_time": {
+          "type": "object"
+        },
+        "override_mode": {
+          "type": "string",
+          "enum": [
+            "disable",
+            "replace"
+          ]
+        },
+        "replace_with_context": {
+          "type": "string"
+        },
+        "confirm_sleep_override": {
+          "type": "boolean"
+        },
+        "snooze_minutes": {
+          "type": "integer"
+        },
+        "audit_id": {
+          "type": "integer"
+        },
+        "travel_before_min": {
+          "type": "integer"
+        },
+        "travel_after_min": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "intent"
       ]
     }
   },
@@ -648,17 +736,17 @@
   },
   {
     "name": "add_task",
-    "description": "Thêm một việc cần làm (to-do) KHÔNG gắn giờ cụ thể. Dùng khi người dùng nói 'thêm việc...', 'ghi chú việc...', 'tôi cần làm...'. (Nếu có GIỜ cụ thể để nhắc thì dùng schedule_reminder, không phải tool này.)",
+    "description": "Thêm việc cần làm (to-do) không gắn giờ cụ thể.",
     "input_schema": {
       "type": "object",
       "properties": {
         "text": {
           "type": "string",
-          "description": "Nội dung việc cần làm"
+          "description": "Nội dung việc"
         },
         "due": {
           "type": "string",
-          "description": "Hạn (tuỳ chọn), vd 'thứ 6'"
+          "description": "Hạn (tuỳ chọn)"
         }
       },
       "required": [
@@ -668,26 +756,26 @@
   },
   {
     "name": "list_tasks",
-    "description": "Liệt kê các việc cần làm. Dùng khi người dùng hỏi 'còn việc gì', 'việc hôm nay', 'danh sách việc'. Mặc định chỉ việc chưa xong.",
+    "description": "Liệt kê việc cần làm (mặc định chưa xong).",
     "input_schema": {
       "type": "object",
       "properties": {
         "include_done": {
           "type": "boolean",
-          "description": "true = liệt kê cả việc đã xong"
+          "description": "Gồm việc đã xong"
         }
       }
     }
   },
   {
     "name": "complete_task",
-    "description": "Đánh dấu một việc là ĐÃ XONG (không xoá), khớp theo từ khoá trong nội dung. Dùng khi người dùng nói 'xong việc...', 'làm xong...', 'hoàn thành...'.",
+    "description": "Đánh dấu việc ĐÃ XONG theo từ khoá.",
     "input_schema": {
       "type": "object",
       "properties": {
         "keyword": {
           "type": "string",
-          "description": "Từ khoá nội dung việc, vd 'mua sữa'"
+          "description": "Từ khoá việc"
         }
       },
       "required": [
@@ -697,13 +785,13 @@
   },
   {
     "name": "remove_task",
-    "description": "Xoá hẳn một việc khỏi danh sách, khớp theo từ khoá. Trợ lý sẽ tự hỏi xác nhận trước khi xoá. Dùng khi người dùng nói 'xoá việc...', 'bỏ việc...'.",
+    "description": "Xoá việc theo từ khoá (sẽ hỏi xác nhận).",
     "input_schema": {
       "type": "object",
       "properties": {
         "keyword": {
           "type": "string",
-          "description": "Từ khoá nội dung việc cần xoá"
+          "description": "Từ khoá việc"
         }
       },
       "required": [
@@ -713,20 +801,20 @@
   },
   {
     "name": "create_routine",
-    "description": "Tạo một QUY TRÌNH (routine) có tên gồm nhiều bước, để chạy lại bằng một câu. Dùng khi người dùng nói 'tạo routine X gồm A, B, C', 'đặt routine...'. Tách mỗi việc thành một phần tử trong 'steps' (câu lệnh tiếng Việt).",
+    "description": "Tạo routine có tên gồm nhiều bước lệnh tiếng Việt.",
     "input_schema": {
       "type": "object",
       "properties": {
         "name": {
           "type": "string",
-          "description": "Tên routine, vd 'buổi sáng'"
+          "description": "Tên routine"
         },
         "steps": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Danh sách bước, mỗi bước là một câu lệnh, vd ['mở chrome', 'đọc thời tiết']"
+          "description": "Các bước lệnh"
         }
       },
       "required": [
@@ -737,7 +825,7 @@
   },
   {
     "name": "list_routines",
-    "description": "Liệt kê các routine đã có. Dùng khi người dùng hỏi 'có routine nào', 'các quy trình của tôi'.",
+    "description": "Liệt kê các routine đã có.",
     "input_schema": {
       "type": "object",
       "properties": {}
@@ -745,13 +833,13 @@
   },
   {
     "name": "delete_routine",
-    "description": "Xoá một routine theo tên. Trợ lý sẽ tự hỏi xác nhận trước khi xoá.",
+    "description": "Xoá routine theo tên (sẽ hỏi xác nhận).",
     "input_schema": {
       "type": "object",
       "properties": {
         "name": {
           "type": "string",
-          "description": "Tên routine cần xoá"
+          "description": "Tên routine"
         }
       },
       "required": [

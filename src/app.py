@@ -63,9 +63,13 @@ from voice.fast_commands import (explicit_ui_target, match_avatar_command,
                                  match_confirmation, match_persona_command,
                                  match_routine_command)
 from services.scheduler import ReminderScheduler
+from scheduler.alice_bridge import ScheduleHudController
+from scheduler.reminders import ReminderEngine
+from scheduler.service import SchedulerService
+from scheduler.store import SchedulerStore
 from services.control_panel import SystemControls
 from utils.control_settings import controls
-from voice.fast_commands import match_control_panel_command
+from voice.fast_commands import match_control_panel_command, match_schedule_hud_command
 from ui.avatar import AvatarWindow
 from ui.avatar_face import guess_emotion
 from utils.config import config
@@ -387,7 +391,8 @@ _AGENT_LOCK = threading.Lock()
 
 
 @measured("unknown", "response_ready")
-def _dispatch(agent, text, bus, fast_match=None, proactive=False, parent_task_id=None):
+def _dispatch(agent, text, bus, fast_match=None, proactive=False, parent_task_id=None,
+              schedule_hud=None):
     """Xử lý MỘT câu lệnh -> (response, emotion, task). KHÔNG tự nói (người gọi lo phần NÓI).
 
     Cùng đường với lượt thường: fast-path giao diện/cuộn/chụp, hoặc agent. Tách ra để
@@ -403,6 +408,14 @@ def _dispatch(agent, text, bus, fast_match=None, proactive=False, parent_task_id
         bus.emit_control(control_action)
         return ("Đã mở bảng điều khiển." if control_action == "show"
                 else "Đã đóng bảng điều khiển."), "neutral", None
+    sched_hud_cmd = match_schedule_hud_command(text)
+    if sched_hud_cmd is not None and not proactive and schedule_hud is not None:
+        annotate(channel="fast_local")
+        if sched_hud_cmd["action"] == "hide":
+            schedule_hud.hide_hud()
+            return "Đã đóng bảng lịch.", "neutral", None
+        schedule_hud.open_hud(view=sched_hud_cmd.get("view", "today"))
+        return "Đã mở bảng lịch lên màn hình.", "neutral", None
     # Scheduled action vẫn được thực thi trong DND, nhưng không được lộ trạng thái UI
     # trước gate. Phần thông báo kết quả sẽ đi qua ProactiveDispatcher sau đó.
     if not proactive:
@@ -585,7 +598,7 @@ def _resume_routine(agent, paused, turn_task, bus, synth, voice_io, fast_match=N
 def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                     intervention_gate=None, voice_turn=None, salm_care_response=None,
                     salm_style_command=None, salm_late_night_command=None, camera=None,
-                    stop_event=None, input_reader=None):
+                    stop_event=None, input_reader=None, schedule_hud=None):
     """Vòng xử lý (thread nền): nghe/gõ -> agent -> phát trạng thái cho avatar + nói.
 
     Chu trình half-duplex nghiêm ngặt cho từng lượt: NGHE -> NGHĨ -> NÓI (chặn) ->
@@ -706,7 +719,9 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                         bus.emit(state="idle")
                         continue
                     if not remainder:               # chỉ gọi tên, chưa có yêu cầu cụ thể
-                        answered_at = _reply_and_idle(synth, bus, voice_io, "Dạ, bạn cần gì?")
+                        answered_at = _reply_and_idle(
+                            synth, bus, voice_io,
+                            "Vâng, tôi đang lắng nghe. Xin cho biết chỉ dẫn ạ.")
                         continue
                     text = with_text(raw, remainder)   # giữ confidence/alternatives STT
                 else:
@@ -768,13 +783,13 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                         "", name="voice.confirm", status="declined", reason="user_declined",
                         layer="local")]))
                     answered_at = _reply_and_idle(synth, bus, voice_io,
-                                                  "Được, tôi không làm nữa.", "neutral")
+                                                  "Rõ, tôi đã hủy thao tác này ạ.", "neutral")
                     continue
                 if decision == "yes":
                     if time.monotonic() - asked["asked_at"] > CONFIRMATION_TTL_S:
                         answered_at = _reply_and_idle(
                             synth, bus, voice_io, "Lời hỏi lúc nãy đã quá 60 giây nên tôi "
-                            "chưa làm gì. Bạn yêu cầu lại giúp tôi nhé.", "neutral")
+                            "chưa thực hiện tác vụ nào. Xin vui lòng yêu cầu lại giúp tôi ạ.", "neutral")
                         continue
                     text = asked["text"]
             gate = _voice_command_gate(text, agent, fast_match)
@@ -836,7 +851,8 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                     continue
 
             # 2) NGHĨ — qua _dispatch (fast-path giao diện/cuộn/chụp, hoặc agent)
-            response, emotion, turn_task = _dispatch(agent, text, bus, fast_match)
+            response, emotion, turn_task = _dispatch(agent, text, bus, fast_match,
+                                                schedule_hud=schedule_hud)
 
             # 3) NÓI — có barge-in (vừa nói vừa nghe wake word) hoặc chặn như cũ
             print(f"Trợ lý: {response}\n")
@@ -1080,7 +1096,7 @@ def _frame_reminder(message):
     return f"Đến giờ rồi, bạn nhờ tôi nhắc: {msg}."
 
 
-def _compose_brief(profile, tasks):
+def _compose_brief(profile, tasks, scheduler_core=None):
     """Soạn nội dung bản tin sáng: chào + thời tiết + việc hôm nay. (Không qua agent/LLM.)"""
     parts = ["Chào buổi sáng!"]
     try:
@@ -1089,10 +1105,16 @@ def _compose_brief(profile, tasks):
         parts.append(get_weather(loc))
     except Exception as e:
         logger.warning("Bản tin sáng: không lấy được thời tiết: %s", e)
-    items = tasks.list() if tasks else []
-    if items:
-        parts.append(f"Hôm nay bạn có {len(items)} việc cần làm: "
-                     + "; ".join(t["text"] for t in items) + ".")
+    if isinstance(scheduler_core, SchedulerService):
+        task_titles = [
+            it.title for it in scheduler_core.list_items(kind="TASK")
+            if it.status in ("UNSCHEDULED", "SCHEDULED")
+        ]
+    else:
+        task_titles = [t["text"] for t in (tasks.list() if tasks else [])]
+    if task_titles:
+        parts.append(f"Hôm nay bạn có {len(task_titles)} việc cần làm: "
+                     + "; ".join(task_titles) + ".")
     else:
         parts.append("Hôm nay bạn chưa có việc nào cần làm.")
     return " ".join(parts)
@@ -1199,6 +1221,38 @@ def _stale_reminder(agent, bus, message):
                                           reason="suppressed_by_dnd", layer="local")])
     task.cancel("suppressed_by_dnd")
     _record_task(agent, task)
+
+
+def _fire_core_reminder(dispatcher, synth, bus, scheduler_service, reminder, item,
+                        closing_event=None, schedule_hud=None):
+    """Phát nhắc nhở từ ReminderEngine qua InterventionGate; trả False nếu bị gate chặn."""
+    scheduler_service.target_resolver.remember(item_id=item.id, reminder_id=reminder.id)
+    if schedule_hud is not None:
+        schedule_hud.refresh_if_open()
+    if closing_event is not None and closing_event.is_set():
+        return False
+    if _global_proactive_blocked(dispatcher):
+        return False
+    print(f"\n🔔 Nhắc: {item.title}")
+    return bool(_submit_proactive_speech(
+        dispatcher, synth, bus, _frame_reminder(item.title), "happy", "scheduled_reminder"))
+
+
+def _handle_missed_core_reminders(dispatcher, synth, bus, scheduler_service,
+                                  summary_text, missed_reminders=None,
+                                  closing_event=None, schedule_hud=None):
+    """Báo tóm tắt nhắc nhở đã lỡ (quá misfire_grace_min) lên bus + giọng nói."""
+    if missed_reminders:
+        last_rem = missed_reminders[-1]
+        scheduler_service.target_resolver.remember(
+            item_id=last_rem.item_id, reminder_id=last_rem.id)
+    if schedule_hud is not None:
+        schedule_hud.refresh_if_open()
+    if closing_event is not None and closing_event.is_set():
+        return
+    bus.emit(text=summary_text, proactive=True)
+    _submit_proactive_speech(
+        dispatcher, synth, bus, summary_text, "neutral", "missed_reminders_summary")
 
 
 def _run_scheduled(bus, synth, agent, dispatcher, message, kind, fast_match=None,
@@ -1320,6 +1374,26 @@ def main():
     proactive_dispatcher.start()
 
     scheduler = ReminderScheduler()      # notify + start() đặt SAU khi có agent (lịch 'do' cần agent)
+    scheduler_store = None
+    reminder_engine = None
+    scheduler_service = None
+    if config.SCHEDULER_DB_PATH:
+        try:
+            scheduler_store = SchedulerStore(config.SCHEDULER_DB_PATH)
+            scheduler_store.migrate_legacy_json(
+                tasks_path=(config.TASKS_PATH or None),
+                reminders_path=scheduler.store_path,
+            )
+            reminder_engine = ReminderEngine(scheduler_store)
+            scheduler_service = SchedulerService(
+                scheduler_store, reminder_engine=reminder_engine
+            )
+            logger.info("Context-Aware Scheduling Core sẵn sàng: %s", config.SCHEDULER_DB_PATH)
+        except Exception as e:
+            logger.warning("Không khởi tạo được Scheduling Core; dùng lịch cũ: %s", e)
+            scheduler_store = None
+            reminder_engine = None
+            scheduler_service = None
 
     browser = _make_browser_bridge()
     screen = _make_screen_controller()
@@ -1531,11 +1605,15 @@ def main():
 
     # Toàn bộ tool đến từ danh mục feature — xem `features/catalog.py`.
     actions = AssistantActions()
+    schedule_hud = ScheduleHudController(
+        scheduler_service, legacy_scheduler=scheduler, mcp=mcp, bus=bus
+    )
     feature_ctx = FeatureContext(actions=actions, activity_insights=activity_insights,
                                  bus=bus, browser=browser, camera=camera, iot=iot_client,
                                  contacts=contacts, habits=habits, location=location, mcp=mcp,
                                  places=places, profile=profile, routines=routines,
-                                 scheduler=scheduler, screen=screen, tasks=tasks)
+                                 scheduler=scheduler, scheduler_core=scheduler_service,
+                                 schedule_hud=schedule_hud, screen=screen, tasks=tasks)
     registry, report = build_registry(feature_ctx)
     registry.set_feature_gate(lambda group: (
         controls.get("feature." + group, True) and
@@ -1598,6 +1676,20 @@ def main():
         proactive_dispatcher, synth, bus, text, "neutral", "action_correction"))
     # Lời nhắc lỡ trong lúc không làm phiền: chỉ hiện chữ, không đọc thành tiếng (D6).
     scheduler.on_stale = lambda msg: _stale_reminder(agent, bus, msg)
+    if reminder_engine is not None and scheduler_service is not None:
+        reminder_engine.on_fire = (
+            lambda rem, item: _fire_core_reminder(
+                proactive_dispatcher, synth, bus, scheduler_service, rem, item,
+                closing_event=app_closing, schedule_hud=schedule_hud,
+            )
+        )
+        reminder_engine.on_missed_summary = (
+            lambda summary_text, missed_rems=None: _handle_missed_core_reminders(
+                proactive_dispatcher, synth, bus, scheduler_service,
+                summary_text, missed_rems, closing_event=app_closing,
+                schedule_hud=schedule_hud,
+            )
+        )
 
     # Chủ động: bản tin sáng + theo dõi pin (vòng nền).
     monitor = None
@@ -1610,8 +1702,8 @@ def main():
         def _on_brief():
             print("\n☀️ Bản tin sáng")
             _submit_proactive_speech(proactive_dispatcher, synth, bus,
-                                     _compose_brief(profile, tasks), "happy",
-                                     "morning_brief")
+                                     _compose_brief(profile, tasks, scheduler_core=scheduler_service),
+                                     "happy", "morning_brief")
 
         def _on_battery(pct):
             # Quản trị pin: BÁO rồi LÀM. Hạ sáng là việc duy nhất trợ lý được tự làm ở đây
@@ -1650,7 +1742,8 @@ def main():
                                     (salm.try_style_command if salm is not None else None),
                                     (salm.try_late_night_command
                                      if salm is not None else None)),
-                              kwargs={"camera": camera, "stop_event": app_closing},
+                              kwargs={"camera": camera, "stop_event": app_closing,
+                                      "schedule_hud": schedule_hud},
                               daemon=True)
 
     # Persona bật -> tâm trạng dẫn khuôn mặt: tắt tự reset về neutral (emotion_hold_ms=0).
@@ -1800,6 +1893,8 @@ def main():
             camera.set_emotion_enabled(enabled)
         elif key == "feature.schedule":
             (scheduler.start if enabled else scheduler.stop)()
+            if reminder_engine is not None:
+                (reminder_engine.start_thread if enabled else reminder_engine.stop_thread)()
 
     system_controls = SystemControls(report, camera, apply_live=_apply_control, iot=iot_client,
                                      browser=browser)
@@ -1866,6 +1961,8 @@ def main():
                        on_open_mail=_open_mail_from_panel,
                        on_care_style_action=_care_style_from_panel,
                        on_activity_action=_activity_from_panel,
+                       on_schedule_action=schedule_hud.handle_action,
+                       on_schedule_visibility=schedule_hud.set_visible,
                        debug_panel=debug_enabled, camera_service=camera,
                        system_controls=system_controls, on_restart=_restart_from_control)
     camera.set_face_enabled(config.CAMERA_FACE_ENABLED)
@@ -1887,6 +1984,8 @@ def main():
         try:
             if controls.get("feature.schedule", True):
                 scheduler.start()
+                if reminder_engine is not None:
+                    reminder_engine.start_thread()
         except Exception:
             logger.warning("Không khởi động được scheduler", exc_info=True)
         if iot_voice_alerts is not None:
@@ -1915,6 +2014,8 @@ def main():
         except Exception as e:
             logger.warning("Không củng cố được trí nhớ lúc đóng phiên: %s", e)
         scheduler.stop()
+        if reminder_engine is not None:
+            reminder_engine.stop_thread()
         system_controls.stop()
         if iot_voice_alerts is not None:
             iot_voice_alerts.stop()

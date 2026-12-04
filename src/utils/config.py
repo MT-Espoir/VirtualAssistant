@@ -361,6 +361,7 @@ class Config:
     # Rỗng = dùng file mặc định trong src/services/ (đã gitignore, dữ liệu cá nhân).
     TASKS_PATH = _get_path("TASKS_PATH")
     ROUTINES_PATH = _get_path("ROUTINES_PATH")
+    SCHEDULER_DB_PATH = _get_path("SCHEDULER_DB_PATH", "data/scheduler.db")
     # Sổ danh bạ cục bộ (tên -> email) để soạn/gửi mail theo tên. Rỗng = file mặc định.
     CONTACTS_PATH = _get_path("CONTACTS_PATH")
 
@@ -434,6 +435,10 @@ class Config:
     # Hạn dùng lấy theo LỚP BIẾN ĐỘNG CHẬM NHẤT: thẩm mỹ của một quán đổi theo năm.
     # Giờ mở cửa/điểm số KHÔNG nằm trong này — chúng tra từ bản đồ lúc bấm vào thẻ.
     RESEARCH_CACHE_TTL_DAYS = _get_int("RESEARCH_CACHE_TTL_DAYS", 90)
+    # Tìm kiếm URL cho lane research: Tầng 1 SearXNG local -> Tầng 2 Brave Search API.
+    SEARXNG_URL = _get("SEARXNG_URL", "http://127.0.0.1:8080")
+    BRAVE_API_KEY = _get("BRAVE_API_KEY", "")
+    RESEARCH_SEARCH_TIMEOUT = _get_float("RESEARCH_SEARCH_TIMEOUT", 4.0)
     # Ngữ cảnh vị trí THÔ được phép bơm vào prompt: province | district | none.
     # Mặc định 'none': tầng tool đã giải '@current' thành toạ độ nên LLM không cần biết.
     LOCATION_LLM_GRANULARITY = _get("LOCATION_LLM_GRANULARITY", "none")

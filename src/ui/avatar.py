@@ -81,7 +81,8 @@ class AvatarWindow(ControlPanelHost):
     def __init__(self, bus=None, title="Trợ lý AI", scale=None, opacity=None,
                  emotion_hold_ms=None, on_open_place=None, on_draft_decision=None,
                  on_open_mail=None, on_care_style_action=None,
-                 on_activity_action=None, debug_panel=False, camera_service=None,
+                 on_activity_action=None, on_schedule_action=None,
+                 on_schedule_visibility=None, debug_panel=False, camera_service=None,
                  system_controls=None, on_restart=None):
         self.bus = bus
         # Panel dùng chung khung HUD (`ui/hud.py`), tạo LƯỜI ở lần dùng đầu: phiên nào
@@ -104,7 +105,10 @@ class AvatarWindow(ControlPanelHost):
         self.on_open_mail = on_open_mail
         self.on_care_style_action = on_care_style_action
         self.on_activity_action = on_activity_action
+        self.on_schedule_action = on_schedule_action
+        self.on_schedule_visibility = on_schedule_visibility
         self._activity_payload = {}
+        self._schedule_payload = {}
         self.state, self.emotion, self.message = "idle", "neutral", ""
         # Giữ cảm xúc bao lâu rồi tự về neutral. <=0 = KHÔNG tự reset (để Persona/tâm trạng
         # dẫn dắt khuôn mặt). None = dùng mặc định EMOTION_HOLD_MS.
@@ -145,6 +149,7 @@ class AvatarWindow(ControlPanelHost):
         if bus is not None:
             self.root.after(100, self._poll)
 
+        self.root.bind("<F9>", lambda _e: self._toggle_schedule_hud())
         self.root.bind("<F10>", lambda _e: self._show_control())
         self._schedule_blink()
 
@@ -280,9 +285,14 @@ class AvatarWindow(ControlPanelHost):
         """Lấy (hoặc dựng lười) một HudPanel theo khoá. Mọi panel dùng CHUNG khung HUD."""
         if self._panels.get(key) is None:
             from ui.hud import HudPanel
-            size = ((min(520, self.root.winfo_screenwidth() - 60),
-                     min(700, self.root.winfo_screenheight() - 60))
-                    if key == "control" else (430, 560))
+            if key == "control":
+                size = (min(520, self.root.winfo_screenwidth() - 60),
+                        min(700, self.root.winfo_screenheight() - 60))
+            elif key == "schedule":
+                size = (min(510, self.root.winfo_screenwidth() - 60),
+                        min(670, self.root.winfo_screenheight() - 60))
+            else:
+                size = (430, 560)
             self._panels[key] = HudPanel(self.root, title=title, on_pick=on_pick,
                                          close_value=close_value,
                                          size=size,
@@ -299,6 +309,11 @@ class AvatarWindow(ControlPanelHost):
             self._visible_panels.discard(key)
         if self.bus is not None and hasattr(self.bus, "set_ui_target"):
             self.bus.set_ui_target("hud" if self._visible_panels else "avatar")
+        if key == "schedule" and self.on_schedule_visibility is not None:
+            try:
+                self.on_schedule_visibility(bool(visible))
+            except Exception:
+                pass
 
     # cập nhật trực tiếp (dùng ở demo/test tay)
     def _show_places(self, payload):
@@ -436,6 +451,110 @@ class AvatarWindow(ControlPanelHost):
         if updated:
             self._show_activity(updated)
 
+    def _toggle_schedule_hud(self):
+        panel = self._panels.get("schedule")
+        if panel is not None and getattr(panel, "_visible", False):
+            panel.hide()
+            return
+        if self.on_schedule_action is not None:
+            updated = self.on_schedule_action({"action": "refresh"})
+            if updated:
+                self._show_schedule_hud(updated)
+
+    def _show_schedule_hud(self, payload):
+        """Mở/cập nhật HUD Lịch trình, Timeline & Tasklist."""
+        try:
+            if isinstance(payload, dict) and payload.get("action") == "hide":
+                panel = self._panels.get("schedule")
+                if panel is not None:
+                    panel.hide()
+                return
+            if not payload:
+                return
+            from ui.schedule_hud import schedule_hud_blocks
+            prev_view = (self._schedule_payload.get("view"), self._schedule_payload.get("sub_view"))
+            self._schedule_payload = dict(payload)
+            panel = self._panel("schedule", "LỊCH & TASKLIST", self._schedule_panel_pick)
+            panel.title = "LỊCH & TASKLIST"
+            pos = panel.inner.yview()[0] if (panel.inner is not None and panel._visible) else 0
+            panel.show(schedule_hud_blocks(self._schedule_payload))
+            if panel.inner is not None and pos and prev_view == (payload.get("view"), payload.get("sub_view")):
+                panel.inner.yview_moveto(pos)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("Không mở được HUD Lịch", exc_info=True)
+
+    def _schedule_dialog_callbacks(self):
+        from tkinter import simpledialog
+
+        def _confirm_cancel(title):
+            return messagebox.askyesno("Huỷ lịch", f"Huỷ mục '{title}'?", parent=self.root)
+
+        def _prompt_edit_time(item_dict):
+            default_start = (item_dict or {}).get("start_local_iso") or ""
+            start_str = simpledialog.askstring(
+                "Sửa giờ", "Thời gian bắt đầu (YYYY-MM-DD HH:MM):",
+                initialvalue=default_start, parent=self.root,
+            )
+            if not start_str:
+                return None
+            dur = simpledialog.askinteger(
+                "Thời lượng", "Thời lượng (phút):",
+                initialvalue=int((item_dict or {}).get("duration_min") or 30),
+                minvalue=1, maxvalue=1440, parent=self.root,
+            )
+            if dur is None:
+                return None
+            return {"start_local": start_str.strip(), "duration_min": dur}
+
+        def _prompt_create(default_date):
+            title = simpledialog.askstring("Thêm lịch / việc mới", "Tiêu đề:", parent=self.root)
+            if not title or not title.strip():
+                return None
+            default_dt = f"{default_date.isoformat()} 09:00" if default_date else ""
+            start_str = simpledialog.askstring(
+                "Thời gian", "Thời gian (YYYY-MM-DD HH:MM, bỏ trống = Tasklist chưa xếp giờ):",
+                initialvalue=default_dt, parent=self.root,
+            )
+            if start_str is None:
+                return None
+            dur = simpledialog.askinteger(
+                "Thời lượng", "Thời lượng (phút):",
+                initialvalue=30, minvalue=1, maxvalue=1440, parent=self.root,
+            )
+            if dur is None:
+                return None
+            ctx_tag = simpledialog.askstring(
+                "Ngữ cảnh", "Ngữ cảnh (work / personal / leisure):",
+                initialvalue="personal", parent=self.root,
+            ) or "personal"
+            return {
+                "title": title.strip(),
+                "kind": "TASK",
+                "start_local": start_str.strip(),
+                "duration_min": dur,
+                "context_tag": ctx_tag.strip() or "personal",
+                "flexibility": "MOVABLE",
+            }
+
+        return {
+            "confirm_cancel": _confirm_cancel,
+            "prompt_edit_time": _prompt_edit_time,
+            "prompt_create": _prompt_create,
+        }
+
+    def _schedule_panel_pick(self, action):
+        if not isinstance(action, dict) or self.on_schedule_action is None:
+            return
+        try:
+            updated = self.on_schedule_action(
+                action, dialog_callbacks=self._schedule_dialog_callbacks()
+            )
+        except TypeError:
+            updated = self.on_schedule_action(action)
+        if updated:
+            self._show_schedule_hud(updated)
+
     def set(self, state=None, emotion=None, text=None):
         if state:
             self.state = state
@@ -487,6 +606,9 @@ class AvatarWindow(ControlPanelHost):
                 continue
             if getattr(ev, "activity", None) is not None:
                 self._show_activity(ev.activity)
+                continue
+            if getattr(ev, "schedule_hud", None) is not None:
+                self._show_schedule_hud(ev.schedule_hud)
                 continue
             if ev.state:
                 self.state = ev.state
