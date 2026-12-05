@@ -473,6 +473,7 @@
             "add_event",
             "move_item",
             "cancel_item",
+            "complete_task",
             "query_free_slots",
             "set_day_override",
             "snooze_reminder",

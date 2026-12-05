@@ -29,6 +29,20 @@ def normalize_vi(text: str) -> str:
     return " ".join(stripped.lower().split())
 
 
+_TARGET_STOP_TOKENS = frozenset({
+    "su", "kien", "lich", "viec", "cua", "cho", "va", "mot", "nguoi",
+    "cai", "nay", "do", "di", "toi", "ban", "minh", "hen", "nhac",
+    "vao", "luc", "ngay", "thang", "nam",
+})
+
+
+def _distinctive_tokens(text_norm: str) -> set[str]:
+    return {
+        tok for tok in (text_norm or "").split()
+        if len(tok) > 1 and tok not in _TARGET_STOP_TOKENS
+    }
+
+
 @dataclass
 class TargetResolution:
     status: str  # 'found' | 'not_found' | 'needs_clarification'
@@ -258,6 +272,17 @@ class TargetResolver:
                 prox = proximity_map.get(it.id or -1, float("inf"))
                 scored.append((kw_score, prox, it))
 
+            if not scored:
+                q_tokens = _distinctive_tokens(" ".join(keywords_norm))
+                if q_tokens:
+                    for it in items:
+                        title_norm = normalize_vi(it.title)
+                        t_tokens = _distinctive_tokens(title_norm)
+                        overlap = len(q_tokens & t_tokens)
+                        min_need = 1 if len(t_tokens) == 1 and len(q_tokens) == 1 else 2
+                        if overlap >= min_need:
+                            prox = proximity_map.get(it.id or -1, float("inf"))
+                            scored.append(((overlap, 0, 0), prox, it))
             if not scored:
                 return TargetResolution(status="not_found", item=None, candidates=[], reminder=None)
 

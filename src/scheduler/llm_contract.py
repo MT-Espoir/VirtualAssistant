@@ -1,6 +1,7 @@
 """Pydantic LLM contracts, privacy calendar context, and response verification."""
 
 import re
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
@@ -22,7 +23,8 @@ _WEEKDAY_VI = (
 _WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 _CLOCK_TIME_RE = re.compile(
-    r"(?<!\d)(\d{1,2})\s*(?::|h|g|giờ)\s*(\d{2})?(?!\d)",
+    r"(?<!\d)(\d{1,2})\s*(?::(?=\d{2})\s*(\d{2})|(?:giờ|h|g)(?![^\W\d_])\s*(\d{2})?)"
+    r"(?:\s*(chiều|tối|đêm|trưa|sáng|pm|am)(?![^\W\d_]))?(?!\d)",
     re.IGNORECASE,
 )
 
@@ -177,6 +179,7 @@ class Decision(BaseModel):
     resolved: Optional[ResolvedDateOutput] = None
     conflicts: List[ConflictOutput] = Field(default_factory=list)
     candidate_slots: List[CandidateSlotOutput] = Field(default_factory=list)
+    listed_ranges: List[str] = Field(default_factory=list)
     needs_confirmation: bool = False
     echo_back: Optional[str] = None
     message: Optional[str] = None
@@ -234,11 +237,20 @@ def _normalize_hhmm(hh: int, mm: int) -> Optional[str]:
 
 
 def extract_clock_times(text: str) -> List[str]:
-    """Extract HH:MM strings mentioned in text."""
+    """Extract HH:MM strings mentioned in text (NFC-normalized, avoiding non-time units)."""
+    norm_text = unicodedata.normalize("NFC", text or "")
     found: List[str] = []
-    for match in _CLOCK_TIME_RE.finditer(text or ""):
+    for match in _CLOCK_TIME_RE.finditer(norm_text):
         hh = int(match.group(1))
-        mm = int(match.group(2) or 0)
+        mm_raw = match.group(2) if match.group(2) is not None else match.group(3)
+        mm = int(mm_raw or 0)
+        period = (match.group(4) or "").lower()
+        if period in ("chiều", "tối", "pm") and 1 <= hh <= 11:
+            hh += 12
+        elif period in ("đêm", "sáng", "am") and hh == 12:
+            hh = 0
+        elif period == "đêm" and 10 <= hh <= 11:
+            hh += 12
         norm = _normalize_hhmm(hh, mm)
         if norm and norm not in found:
             found.append(norm)
@@ -254,6 +266,7 @@ def allowed_times_from_decision(decision: Decision) -> set[str]:
         sources.append(c.range)
     for s in decision.candidate_slots:
         sources.append(s.range)
+    sources.extend(decision.listed_ranges)
     for src in sources:
         for t in extract_clock_times(src):
             allowed.add(t)

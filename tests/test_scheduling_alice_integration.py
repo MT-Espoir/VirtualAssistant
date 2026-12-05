@@ -459,3 +459,358 @@ def test_app_reminder_fire_gate_block_and_last_ref_snooze(tmp_path: Path):
     assert row["status"] == "PENDING"
     assert row["snooze_count"] == 1
     assert row["snoozed_until_utc"] is not None
+
+
+def test_smart_schedule_normalizes_llm_date_and_time_dicts(tmp_path: Path):
+    """HỒI QUY: Gemini sinh {'day':8,'month':12,'year':2026} và {'hour':11,'minute':30}."""
+    from scheduler.alice_bridge import build_task_intent, run_smart_schedule, smart_schedule_needs_confirm
+
+    _, _, svc = _make_core(tmp_path)
+    raw = {
+        "intent": "add_event",
+        "title": "Dự lễ tốt nghiệp của bạn",
+        "date": {"day": 8, "year": 2026, "month": 12},
+        "time": {"hour": 11, "minute": 30},
+    }
+    intent = build_task_intent(raw)
+    assert intent.date.type == "absolute" and intent.date.iso == "2026-12-08"
+    assert intent.time.type == "clock" and intent.time.hh == 11 and intent.time.mm == 30
+    assert smart_schedule_needs_confirm(svc, raw) is True
+
+    legacy_sched = ReminderScheduler(
+        notify=lambda *a, **kw: None,
+        store_path=str(tmp_path / "legacy_rem.json"),
+    )
+    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+
+    class _LLM:
+        def generate(self, *, system, messages, tools):
+            return AssistantTurn(
+                tool_calls=[ToolCall(id="c1", name="smart_schedule", arguments=raw)]
+            )
+
+    agent = Agent(_LLM(), reg)
+    reply1 = agent.run("Đặt lịch 08/12/2026 lúc 11:30")
+    assert agent.pending is not None
+    assert "08/12/2026" in reply1.text and "11:30" in reply1.text
+
+    reply2 = agent.run("có")
+    assert agent.pending is None
+    assert "11:30" in reply2.text
+    assert len(svc.list_items(status="SCHEDULED")) == 1
+
+    # Các biến thể phổ biến khác từ LLM + gợi ý schema khi lỗi
+    alt1 = build_task_intent({"intent": "add_task", "title": "A", "date": {"date": "2026-12-08"}, "time": {"type": "clock", "time": "11:30"}})
+    assert alt1.date.iso == "2026-12-08" and alt1.time.hh == 11 and alt1.time.mm == 30
+    alt2 = build_task_intent({"intent": "add_task", "title": "B", "date": "08/12/2026", "time": "11 giờ 30"})
+    assert alt2.date.iso == "2026-12-08" and alt2.time.hh == 11 and alt2.time.mm == 30
+    alt3 = build_task_intent({"intent": "list_schedule", "date": "thứ ba"})
+    assert alt3.date.type == "weekday" and alt3.date.weekday == "tue"
+
+    err = run_smart_schedule(svc, {"intent": "add_task"})
+    assert "iso" in err and "hh" in err
+
+
+def test_smart_schedule_move_normalizes_target_query_and_lists_upcoming(tmp_path: Path):
+    """HỒI QUY: Gemini sinh target_query={'title': ...} và list_schedule không truyền date."""
+    from scheduler.alice_bridge import build_task_intent, run_smart_schedule, smart_schedule_needs_confirm
+
+    _, _, svc = _make_core(tmp_path)
+    future_day = (datetime.now(VN_TZ) + timedelta(days=3)).date()
+    svc.create_item(
+        kind="EVENT",
+        title="Dự lễ tốt nghiệp của bạn",
+        context_tag="personal",
+        start_utc=datetime(future_day.year, future_day.month, future_day.day, 11, 30, tzinfo=VN_TZ),
+        end_utc=datetime(future_day.year, future_day.month, future_day.day, 12, 0, tzinfo=VN_TZ),
+    )
+
+    # 1. list_schedule không truyền date -> vẫn thấy sự kiện sắp tới khi hôm nay trống
+    upcoming_msg = run_smart_schedule(svc, {"intent": "list_schedule"})
+    assert "Dự lễ tốt nghiệp của bạn" in upcoming_msg
+
+    # 2. target_query={'title': ...} + new_time={'hour': 14, 'minute': 0}
+    raw_move = {
+        "intent": "move_item",
+        "target_query": {"title": "Dự lễ tốt nghiệp của bạn"},
+        "new_time": {"hour": 14, "minute": 0},
+    }
+    intent = build_task_intent(raw_move)
+    assert intent.target_query.title_keywords == ["Dự lễ tốt nghiệp của bạn"]
+    assert smart_schedule_needs_confirm(svc, raw_move) is True
+
+    # 3. Top-level title (không có target_query) + khớp mờ nhiều từ khoá
+    fuzzy = build_task_intent({
+        "intent": "move_item",
+        "title": "đi giữ lễ tốt nghiệp của người bạn",
+        "new_time": {"hour": 14, "minute": 0},
+    })
+    assert fuzzy.target_query.title_keywords == ["đi giữ lễ tốt nghiệp của người bạn"]
+    decision = svc.handle_intent(fuzzy, commit=True)
+    assert decision.status in ("OK", "WARN")
+    assert "14:00-14:30" in (decision.resolved.range or "")
+
+
+def test_smart_schedule_add_without_time_commits_after_confirmation(tmp_path: Path):
+    """HỒI QUY: add_task/add_event không có giờ phải ghi DB sau khi user xác nhận 'có' (kể cả Tier 2 WARN)."""
+    _, _, svc = _make_core(tmp_path)
+    legacy_sched = ReminderScheduler(
+        notify=lambda *a, **kw: None,
+        store_path=str(tmp_path / "legacy_rem.json"),
+    )
+    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+
+    # Chọn ngày thứ Hai tương lai trong giờ work, context leisure -> Tier 2 WARN
+    d = (datetime.now(VN_TZ) + timedelta(days=1)).date()
+    while d.weekday() != 0:
+        d = d + timedelta(days=1)
+
+    class _NoTimeLLM:
+        def generate(self, *, system, messages, tools):
+            return AssistantTurn(
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="smart_schedule",
+                        arguments={
+                            "intent": "add_task",
+                            "title": "Làm báo cáo",
+                            "date": {"type": "absolute", "iso": d.isoformat()},
+                            "context_tag": "leisure",
+                        },
+                    )
+                ]
+            )
+
+    agent = Agent(_NoTimeLLM(), reg)
+    reply1 = agent.run("Thêm việc làm báo cáo")
+    assert agent.pending is not None
+    assert svc.list_items() == []
+    assert "đúng không" in reply1.text.lower() or "chắc chắn" in reply1.text.lower()
+
+    # Cổng ToolRegistry vẫn chặn nếu gọi trực tiếp khi chưa confirmed=True
+    import pytest
+    from agent.tools import NeedsConfirmation
+    with pytest.raises(NeedsConfirmation):
+        reg.run(
+            "smart_schedule",
+            {
+                "intent": "add_task",
+                "title": "Làm báo cáo chưa duyệt",
+                "date": {"type": "absolute", "iso": d.isoformat()},
+            },
+            confirmed=False,
+        )
+    assert svc.list_items() == []
+
+    reply2 = agent.run("có")
+    assert agent.pending is None
+    assert "Đã thêm 'Làm báo cáo'" in reply2.text
+    items = svc.list_items(status="SCHEDULED")
+    assert len(items) == 1
+    assert items[0].title == "Làm báo cáo"
+
+
+def test_smart_schedule_window_add_message_and_list_schedule_10_3(tmp_path: Path):
+    """HỒI QUY: window add không bị ghi đè message; list_schedule pass §10.3 verify_turn_response_times."""
+    from scheduler.alice_bridge import (
+        run_smart_schedule,
+        turn_decision_scope,
+        verify_turn_response_times,
+    )
+
+    _, _, svc = _make_core(tmp_path)
+    d = (datetime.now(VN_TZ) + timedelta(days=1)).date()
+    while d.weekday() != 0:
+        d = d + timedelta(days=1)
+
+    out_add = run_smart_schedule(
+        svc,
+        {
+            "intent": "add_task",
+            "title": "Họp đầu tuần",
+            "date": {"type": "absolute", "iso": d.isoformat()},
+            "time": {"type": "window", "label": "morning"},
+            "context_tag": "work",
+        },
+    )
+    assert out_add.startswith("Đã thêm 'Họp đầu tuần'")
+    assert "khung giờ trống gợi ý" not in out_add.lower()
+
+    # §10.3: list_schedule cung cấp listed_ranges hợp lệ mà không lạm dụng candidate_slots
+    with turn_decision_scope() as decs:
+        out_list = run_smart_schedule(
+            svc, {"intent": "list_schedule", "date": {"type": "absolute", "iso": d.isoformat()}}
+        )
+        assert "08:00-08:30" in out_list
+        assert decs[0].candidate_slots == []
+        assert "08:00-08:30" in decs[0].listed_ranges
+        assert verify_turn_response_times(f"Bạn có lịch {out_list}", decs) is True
+        assert verify_turn_response_times("Bạn có lịch lúc 15:45", decs) is False
+
+    out_free = run_smart_schedule(
+        svc,
+        {
+            "intent": "query_free_slots",
+            "date": {"type": "absolute", "iso": d.isoformat()},
+            "context_tag": "work",
+        },
+    )
+    assert out_free.startswith("Các khung giờ trống gợi ý:")
+
+
+def test_smart_schedule_sleep_override_refusal_and_complete_task_and_aliases(tmp_path: Path):
+    """HỒI QUY: tắt sleep khi chưa confirm không crash; complete_task nằm trong enum; move_item lọc nguồn."""
+    from scheduler.alice_bridge import build_task_intent, run_smart_schedule, smart_schedule_needs_confirm
+
+    _, _, svc = _make_core(tmp_path)
+    legacy_sched = ReminderScheduler(
+        notify=lambda *a, **kw: None,
+        store_path=str(tmp_path / "legacy_rem.json"),
+    )
+    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+
+    # 1. set_day_override disable sleep without confirm -> no PolicyValidationError crash
+    args_sleep = {
+        "intent": "set_day_override",
+        "date": {"type": "day_offset", "n": 1},
+        "context_tag": "sleep",
+        "override_mode": "disable",
+        "confirm_sleep_override": False,
+    }
+    assert smart_schedule_needs_confirm(svc, args_sleep) is False
+    res_sleep = reg.run_result("smart_schedule", args_sleep, confirmed=True)
+    assert res_sleep.status != "failed"
+    assert "sleep" in res_sleep.render.lower()
+
+    # 2. complete_task có trong schema enum và chạy được
+    enum_vals = reg.get("smart_schedule").input_schema["properties"]["intent"]["enum"]
+    assert "complete_task" in enum_vals
+
+    # 3. move_item lọc theo date nguồn khi có cả date và new_date, kèm alias YYYY/MM/DD & 14h30p
+    d1 = (datetime.now(VN_TZ) + timedelta(days=3)).date()
+    d2 = d1 + timedelta(days=1)
+    d3 = d1 + timedelta(days=2)
+    for d in (d1, d2):
+        svc.create_item(
+            kind="EVENT",
+            title="Họp nhóm",
+            context_tag="work",
+            start_utc=datetime(d.year, d.month, d.day, 9, 0, tzinfo=VN_TZ),
+            end_utc=datetime(d.year, d.month, d.day, 9, 30, tzinfo=VN_TZ),
+        )
+
+    out_move = run_smart_schedule(
+        svc,
+        {
+            "intent": "move_item",
+            "target_query": {"title": "Họp nhóm"},
+            "date": d1.strftime("%Y/%m/%d"),
+            "new_date": d3.isoformat(),
+            "new_time": "14h30p",
+        },
+    )
+    assert "Đã dời 'Họp nhóm'" in out_move
+
+    parsed_iso_time = build_task_intent(
+        {
+            "intent": "add_event",
+            "title": "Test giây",
+            "date": {"offset": 5},
+            "time": "15:45:00",
+        }
+    )
+    assert parsed_iso_time.date.type == "day_offset" and parsed_iso_time.date.n == 5
+    assert parsed_iso_time.time.hh == 15 and parsed_iso_time.time.mm == 45
+
+
+def test_clock_time_extraction_vietnamese_and_move_time_ranges(tmp_path: Path):
+    """HỒI QUY: '11 giờ 30', '12 gồm', '2 giờ chiều' NFC/NFD & move_item với start_time/end_time."""
+    import unicodedata
+    import pytest
+    from pydantic import ValidationError
+    from scheduler.alice_bridge import build_task_intent, run_smart_schedule
+    from scheduler.llm_contract import extract_clock_times
+
+    # 1. Trích giờ tiếng Việt không khớp nhầm '12 gồm', giữ đúng '11 giờ 30' và '2 giờ chiều'
+    sample = (
+        "Thưa cậu chủ, lịch trình vào ngày 8 tháng 12 gồm một sự kiện là dự lễ tốt nghiệp "
+        "diễn ra từ 11 giờ 30 đến 12 giờ trưa, sau đó dời đến 2 giờ chiều ạ."
+    )
+    assert extract_clock_times(sample) == ["11:30", "12:00", "14:00"]
+    nfd_sample = unicodedata.normalize("NFD", "Lúc 11 giờ 30 đến 12 giờ trưa")
+    assert extract_clock_times(nfd_sample) == ["11:30", "12:00"]
+    assert extract_clock_times("Danh sách 12: gồm mục 8:5") == []
+
+    # 2. Hỗ trợ các dạng range {start_time, end_time} trong move_item & ưu tiên duration_min tường minh
+    r1 = build_task_intent({
+        "intent": "move_item",
+        "target_query": {"title": "Dự lễ tốt nghiệp của bạn"},
+        "new_time": {"start_time": "11:30", "end_time": "14:00"},
+    })
+    assert r1.new_time.hh == 11 and r1.new_time.mm == 30 and r1.duration_min == 150
+
+    r2 = build_task_intent({
+        "intent": "move_item",
+        "target_query": {"title_keywords": ["Dự lễ tốt nghiệp của bạn"]},
+        "new_time": {
+            "type": "clock_range",
+            "start_time": {"type": "clock", "hh": 11, "mm": 30},
+            "end_time": {"type": "clock", "hh": 14, "mm": 0},
+        },
+    })
+    assert r2.new_time.hh == 11 and r2.new_time.mm == 30 and r2.duration_min == 150
+
+    r3 = build_task_intent({
+        "intent": "move_item",
+        "target_query": "Dự lễ tốt nghiệp",
+        "new_time": "11 giờ 30 - 2 giờ chiều",
+    })
+    assert r3.new_time.hh == 11 and r3.new_time.mm == 30 and r3.duration_min == 150
+
+    # Nếu LLM truyền sẵn duration_min thì không bị range ghi đè
+    r4 = build_task_intent({
+        "intent": "move_item",
+        "target_query": "Dự lễ tốt nghiệp",
+        "new_time": {"start_time": "11:30", "end_time": "14:00"},
+        "duration_min": 90,
+    })
+    assert r4.duration_min == 90
+
+    # Khoảng giờ kết thúc <= bắt đầu phải báo ValidationError rõ
+    with pytest.raises(ValidationError):
+        build_task_intent({
+            "intent": "move_item",
+            "target_query": "Dự lễ tốt nghiệp",
+            "new_time": {"start_time": "11:30", "end_time": "02:00"},
+        })
+
+    # End-to-end move_item đổi 11:30-12:00 thành 11:30-14:00
+    _, _, svc = _make_core(tmp_path)
+    d = (datetime.now(VN_TZ) + timedelta(days=3)).date()
+    svc.create_item(
+        kind="EVENT",
+        title="Dự lễ tốt nghiệp của bạn",
+        context_tag="personal",
+        start_utc=datetime(d.year, d.month, d.day, 11, 30, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 12, 0, tzinfo=VN_TZ),
+    )
+    out = run_smart_schedule(
+        svc,
+        {
+            "intent": "move_item",
+            "target_query": {"title": "Dự lễ tốt nghiệp của bạn", "date": d.isoformat()},
+            "new_time": {"start_time": "11:30", "end_time": "14:00"},
+        },
+    )
+    assert "11:30-14:00" in out
+    moved_item = svc.list_items(status="SCHEDULED")[0]
+    assert moved_item.duration_min == 150
+
+    # list_schedule nhận date đặt nhầm bên trong target_query
+    listed = run_smart_schedule(
+        svc,
+        {"intent": "list_schedule", "target_query": {"date": d.isoformat()}},
+    )
+    assert "11:30-14:00 Dự lễ tốt nghiệp của bạn" in listed
+    assert "Không có lịch nào" not in listed

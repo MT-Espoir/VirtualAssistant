@@ -164,7 +164,7 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
                     "type": "string",
                     "enum": [
                         "add_task", "add_event", "move_item", "cancel_item",
-                        "query_free_slots", "set_day_override",
+                        "complete_task", "query_free_slots", "set_day_override",
                         "snooze_reminder", "list_schedule", "undo",
                     ],
                 },

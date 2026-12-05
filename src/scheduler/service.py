@@ -1079,17 +1079,16 @@ class SchedulerService:
                     message="Không tìm thấy khung giờ phù hợp trong chân trời tìm kiếm.",
                 )
             top = suggest_res.slots[0]
-            top_loc = top.start_utc.astimezone(tz)
-            return Decision(
-                status="OK" if top.tier == 1 else "WARN",
-                resolved=ResolvedDateOutput(
-                    date=top_loc.date().isoformat(),
-                    weekday=_WEEKDAY_VI[top_loc.weekday()],
-                    range=_format_range_local(top.start_utc, top.end_utc, tz),
-                ),
-                candidate_slots=_slots_to_output(suggest_res.slots, tz),
-                needs_confirmation=True,
-                echo_back=_format_echo_back_vi(top.start_utc, top.end_utc, tz, title=intent.title),
+            return self._evaluate_and_maybe_commit_add(
+                intent,
+                kind=kind,
+                target_date=top.start_utc.astimezone(tz).date(),
+                start_dt=top.start_utc,
+                end_dt=top.end_utc,
+                commit=commit,
+                now_dt=now_dt,
+                tz=tz,
+                candidate_slots=suggest_res.slots,
             )
 
         spec_start, spec_end, _, _ = resolve_time_spec(
@@ -1691,19 +1690,10 @@ class SchedulerService:
             and intent.context_tag.strip().lower() == "sleep"
             and not intent.confirm_sleep_override
         ):
-            if commit:
-                self.set_day_override(
-                    date_from=target_date.isoformat(),
-                    context_tag=intent.context_tag,
-                    mode=intent.override_mode,
-                    replace_with_context=intent.replace_with_context,
-                    confirm_sleep_override=False,
-                    actor="llm",
-                )
             return Decision(
                 status="CONFLICT",
                 resolved=resolved_out,
-                needs_confirmation=True,
+                needs_confirmation=False,
                 message="Từ chối tắt khung giờ ngủ ('sleep') khi chưa có xác nhận rõ.",
             )
 
@@ -1818,18 +1808,39 @@ class SchedulerService:
             weekday=_WEEKDAY_VI[target_date.weekday()],
         )
         if not occs:
+            msg = f"Không có lịch nào vào {resolved_out.weekday} {target_date:%d/%m/%Y}."
+            listed_ranges: List[str] = []
+            if intent.date is None:
+                upcoming = expand_items(
+                    self.store, day_end, day_end + timedelta(days=14),
+                    include_statuses=("SCHEDULED",),
+                )
+                if upcoming:
+                    up_lines = []
+                    for occ in upcoming[:5]:
+                        loc_d = occ.raw_start_utc.astimezone(tz).date()
+                        wd = _WEEKDAY_VI[loc_d.weekday()]
+                        rng = _format_range_local(occ.raw_start_utc, occ.raw_end_utc, tz)
+                        listed_ranges.append(rng)
+                        up_lines.append(
+                            f"{wd} {loc_d:%d/%m/%Y} {rng} {occ.title}"
+                        )
+                    msg += " Sắp tới: " + "; ".join(up_lines) + "."
             return Decision(
                 status="OK",
                 resolved=resolved_out,
-                message=f"Không có lịch nào vào {resolved_out.weekday} {target_date:%d/%m/%Y}.",
+                listed_ranges=listed_ranges,
+                message=msg,
             )
+        listed_ranges = [_format_range_local(occ.raw_start_utc, occ.raw_end_utc, tz) for occ in occs]
         lines = [
-            f"{_format_range_local(occ.raw_start_utc, occ.raw_end_utc, tz)} {occ.title}"
-            for occ in occs
+            f"{rng} {occ.title}"
+            for rng, occ in zip(listed_ranges, occs)
         ]
         return Decision(
             status="OK",
             resolved=resolved_out,
+            listed_ranges=listed_ranges,
             message="; ".join(lines),
         )
 

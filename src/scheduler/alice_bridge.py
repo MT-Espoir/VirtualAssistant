@@ -23,7 +23,7 @@ from scheduler.llm_contract import (
     verify_response_times,
 )
 from scheduler.models import Item, parse_utc
-from scheduler.service import SchedulerService
+from scheduler.service import ConcurrencyError, PolicyValidationError, SchedulerService
 from scheduler.target import normalize_vi
 
 MUTATING_INTENTS = frozenset({
@@ -108,7 +108,54 @@ def fallback_for_turn_decisions(decisions: Sequence[Decision]) -> str:
     return render_decision_fallback(decisions[-1])
 
 
+_WEEKDAY_ALIASES = {
+    "mon": "mon", "monday": "mon", "thu hai": "mon", "thu 2": "mon", "t2": "mon",
+    "tue": "tue", "tuesday": "tue", "thu ba": "tue", "thu 3": "tue", "t3": "tue",
+    "wed": "wed", "wednesday": "wed", "thu tu": "wed", "thu 4": "wed", "t4": "wed",
+    "thu": "thu", "thursday": "thu", "thu nam": "thu", "thu 5": "thu", "t5": "thu",
+    "fri": "fri", "friday": "fri", "thu sau": "fri", "thu 6": "fri", "t6": "fri",
+    "sat": "sat", "saturday": "sat", "thu bay": "sat", "thu 7": "sat", "t7": "sat",
+    "sun": "sun", "sunday": "sun", "chu nhat": "sun", "cn": "sun",
+}
+
+
+def _to_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, str) and re.fullmatch(r"-?\d+", val.strip()):
+        return int(val.strip())
+    return None
+
+
 def _normalize_date_arg(val: Any) -> Any:
+    if isinstance(val, dict):
+        d = {k: v for k, v in val.items() if v is not None}
+        dtype = str(d.get("type") or "").strip().lower()
+        year = _to_int(d.get("year"))
+        month = _to_int(d.get("month"))
+        day = _to_int(d.get("day"))
+        if year is not None and month is not None and day is not None:
+            return {"type": "absolute", "iso": f"{year:04d}-{month:02d}-{day:02d}"}
+        if month is not None and day is not None and dtype in ("", "month_day"):
+            return {"type": "month_day", "month": month, "day": day}
+        iso_cand = d.get("iso") or d.get("date") or d.get("value")
+        if isinstance(iso_cand, str) and iso_cand.strip() and dtype in ("", "absolute"):
+            return _normalize_date_arg(iso_cand)
+        if "weekday" in d and dtype in ("", "weekday"):
+            wd_key = _WEEKDAY_ALIASES.get(normalize_vi(str(d["weekday"])))
+            out: Dict[str, Any] = {"type": "weekday", "weekday": wd_key or d["weekday"]}
+            if "week_offset" in d:
+                out["week_offset"] = d["week_offset"]
+            return out
+        if ("n" in d or "day_offset" in d or "offset" in d) and dtype in ("", "day_offset"):
+            n_val = d["n"] if "n" in d else d.get("day_offset", d.get("offset"))
+            return {"type": "day_offset", "n": n_val}
+        return d
+
     if not isinstance(val, str):
         return val
     raw = val.strip()
@@ -123,6 +170,18 @@ def _normalize_date_arg(val: Any) -> Any:
         return {"type": "day_offset", "n": 2}
     if low in ("hom qua", "yesterday"):
         return {"type": "day_offset", "n": -1}
+    if low in _WEEKDAY_ALIASES:
+        return {"type": "weekday", "weekday": _WEEKDAY_ALIASES[low]}
+    m_ymd = re.fullmatch(r"(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})", raw)
+    if m_ymd:
+        yyyy, mm, dd = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+        return {"type": "absolute", "iso": f"{yyyy:04d}-{mm:02d}-{dd:02d}"}
+    m_dmy = re.fullmatch(r"(\d{1,2})[/\-](\d{1,2})(?:[/\-](\d{4}))?", raw)
+    if m_dmy:
+        dd, mm, yyyy = int(m_dmy.group(1)), int(m_dmy.group(2)), m_dmy.group(3)
+        if yyyy:
+            return {"type": "absolute", "iso": f"{int(yyyy):04d}-{mm:02d}-{dd:02d}"}
+        return {"type": "month_day", "month": mm, "day": dd}
     try:
         date.fromisoformat(raw)
         return {"type": "absolute", "iso": raw}
@@ -130,19 +189,113 @@ def _normalize_date_arg(val: Any) -> Any:
         return val
 
 
+def _apply_vi_period(hh: int, period: str) -> int:
+    p = normalize_vi(period or "")
+    if p in ("chieu", "toi", "pm") and 1 <= hh <= 11:
+        return hh + 12
+    if p in ("dem", "sang", "am") and hh == 12:
+        return 0
+    if p == "dem" and 10 <= hh <= 11:
+        return hh + 12
+    return hh
+
+
 def _normalize_time_arg(val: Any) -> Any:
+    if isinstance(val, dict):
+        d = {k: v for k, v in val.items() if v is not None}
+        ttype = str(d.get("type") or "").strip().lower()
+        str_cand = d.get("time") or d.get("clock") or d.get("value")
+        if isinstance(str_cand, str) and ttype in ("", "clock", "window"):
+            parsed = _normalize_time_arg(str_cand)
+            if isinstance(parsed, dict):
+                return parsed
+        hh = _to_int(d.get("hh") if "hh" in d else d.get("hour"))
+        mm = _to_int(d.get("mm") if "mm" in d else d.get("minute", d.get("min")))
+        if hh is not None and ttype in ("", "clock"):
+            per = d.get("period") or d.get("ampm")
+            if isinstance(per, str):
+                hh = _apply_vi_period(hh, per)
+            return {"type": "clock", "hh": hh, "mm": 0 if mm is None else mm}
+        label = d.get("label") or d.get("window")
+        if isinstance(label, str) and ttype in ("", "window"):
+            return {"type": "window", "label": label.strip().lower()}
+        if "anchor_item" in d and "offset_min" in d and ttype in ("", "relative_to"):
+            return {
+                "type": "relative_to",
+                "anchor_item": d["anchor_item"],
+                "offset_min": d["offset_min"],
+            }
+        return d
+
     if not isinstance(val, str):
         return val
     raw = val.strip()
     if not raw:
         return None
-    low = raw.lower()
+    low = normalize_vi(raw)
     if low in _WINDOW_LABELS:
         return {"type": "window", "label": low}
-    m = re.match(r"^(\d{1,2})\s*[:hg]\s*(\d{1,2})?$", low)
+    m = re.match(
+        r"^(\d{1,2})\s*(?:[:hg]|gio)\s*(\d{1,2})?(?:\s*(?:phut|p))?"
+        r"(?:\s*(chieu|toi|dem|trua|sang|pm|am))?$",
+        low,
+    )
     if m:
-        return {"type": "clock", "hh": int(m.group(1)), "mm": int(m.group(2) or 0)}
+        hh = _apply_vi_period(int(m.group(1)), m.group(3) or "")
+        return {"type": "clock", "hh": hh, "mm": int(m.group(2) or 0)}
+    m_iso = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})", low)
+    if m_iso:
+        return {"type": "clock", "hh": int(m_iso.group(1)), "mm": int(m_iso.group(2))}
     return val
+
+
+def _clock_minutes(spec: Any) -> Optional[int]:
+    if not isinstance(spec, dict) or spec.get("type") != "clock":
+        return None
+    hh = _to_int(spec.get("hh"))
+    mm = _to_int(spec.get("mm", 0))
+    if hh is None or mm is None or not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh * 60 + mm
+
+
+def _unwrap_time_range(val: Any) -> tuple[Any, Optional[int]]:
+    """Normalize a time arg or {start_time, end_time} range into (TimeSpec dict, duration_min)."""
+    if isinstance(val, dict):
+        d = {k: v for k, v in val.items() if v is not None}
+        ttype = str(d.get("type") or "").strip().lower()
+        if ("start_time" in d or "start" in d) and ttype in ("", "clock", "clock_range", "range", "time_range"):
+            start_raw = d["start_time"] if "start_time" in d else d["start"]
+            end_raw = d["end_time"] if "end_time" in d else d.get("end")
+            start_norm = _normalize_time_arg(start_raw)
+            if end_raw is None:
+                return start_norm, None
+            end_norm = _normalize_time_arg(end_raw)
+            s_min = _clock_minutes(start_norm)
+            e_min = _clock_minutes(end_norm)
+            if s_min is not None and e_min is not None:
+                dur = e_min - s_min
+                if dur > 0:
+                    return start_norm, dur
+                return {**dict(start_norm), "end_time": end_norm}, None
+            return d, None
+    elif isinstance(val, str):
+        m_rng = re.fullmatch(r"(.+?)\s*[-–~]\s*(.+)", val.strip())
+        if m_rng:
+            start_norm = _normalize_time_arg(m_rng.group(1))
+            end_norm = _normalize_time_arg(m_rng.group(2))
+            s_min = _clock_minutes(start_norm)
+            e_min = _clock_minutes(end_norm)
+            if s_min is not None and e_min is not None and e_min > s_min:
+                return start_norm, e_min - s_min
+    return _normalize_time_arg(val), None
+
+
+_TARGET_TEXT_KEYS = (
+    "title", "keyword", "keywords", "query", "name", "item", "item_title",
+    "event", "task", "text", "q",
+)
+_LAST_REF_ALIASES = frozenset({"last", "previous", "vua roi", "vua xong", "gan nhat"})
 
 
 def _normalize_target_arg(val: Any) -> Any:
@@ -150,12 +303,32 @@ def _normalize_target_arg(val: Any) -> Any:
         kw = val.strip()
         return {"title_keywords": [kw]} if kw else None
     if isinstance(val, dict):
-        out = dict(val)
-        if isinstance(out.get("title_keywords"), str):
-            out["title_keywords"] = [out["title_keywords"]]
-        if "date" in out:
-            out["date"] = _normalize_date_arg(out["date"])
-        return out
+        out: Dict[str, Any] = {}
+        kws = val.get("title_keywords")
+        if isinstance(kws, str):
+            kws = [kws.strip()] if kws.strip() else []
+        elif isinstance(kws, (list, tuple)):
+            kws = [str(x).strip() for x in kws if str(x).strip()]
+        else:
+            kws = []
+        if not kws:
+            for key in _TARGET_TEXT_KEYS:
+                raw = val.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    kws = [raw.strip()]
+                    break
+                if isinstance(raw, (list, tuple)):
+                    kws = [str(x).strip() for x in raw if str(x).strip()]
+                    if kws:
+                        break
+        if kws:
+            out["title_keywords"] = kws
+        if val.get("date") is not None:
+            out["date"] = _normalize_date_arg(val["date"])
+        ref = val.get("reference") if "reference" in val else val.get("ref")
+        if isinstance(ref, str) and normalize_vi(ref) in _LAST_REF_ALIASES:
+            out["reference"] = "last"
+        return out or None
     return val
 
 
@@ -170,9 +343,34 @@ def build_task_intent(raw_args: Dict[str, Any]) -> TaskIntent:
             data[key] = _normalize_date_arg(data[key])
     for key in ("time", "new_time"):
         if key in data:
-            data[key] = _normalize_time_arg(data[key])
+            norm_t, inferred_dur = _unwrap_time_range(data[key])
+            data[key] = norm_t
+            if inferred_dur is not None and data.get("duration_min") is None:
+                data["duration_min"] = inferred_dur
     if "target_query" in data:
         data["target_query"] = _normalize_target_arg(data["target_query"])
+    if data.get("intent") in ("list_schedule", "query_free_slots") and data.get("date") is None:
+        tq_existing = data.get("target_query")
+        if isinstance(tq_existing, dict) and tq_existing.get("date") is not None:
+            data["date"] = tq_existing["date"]
+    if data.get("intent") in ("move_item", "cancel_item", "complete_task"):
+        tq_existing = data.get("target_query")
+        if not tq_existing:
+            tq: Dict[str, Any] = {}
+            title_val = str(data.get("title") or "").strip()
+            if title_val:
+                tq["title_keywords"] = [title_val]
+            if data.get("date") is not None and data.get("new_date") is not None:
+                tq["date"] = data.pop("date")
+            if tq:
+                data["target_query"] = tq
+        elif (
+            isinstance(tq_existing, dict)
+            and tq_existing.get("date") is None
+            and data.get("date") is not None
+            and data.get("new_date") is not None
+        ):
+            tq_existing["date"] = data.pop("date")
     return TaskIntent.model_validate(data)
 
 
@@ -226,6 +424,8 @@ def format_confirm_phrase(core: Optional[SchedulerService], raw_args: Dict[str, 
 
 def format_decision_output(decision: Decision) -> str:
     """Format a Decision returned by SchedulerService.handle_intent into Vietnamese text."""
+    if decision.message:
+        return decision.message
     if decision.status == "OK" and not decision.needs_confirmation and decision.candidate_slots:
         slots_txt = "; ".join(
             f"{(s.weekday + ' ' + s.date + ' ') if s.date and s.weekday else ''}{s.range}"
@@ -233,8 +433,6 @@ def format_decision_output(decision: Decision) -> str:
             for s in decision.candidate_slots
         )
         return f"Các khung giờ trống gợi ý: {slots_txt}."
-    if decision.message:
-        return decision.message
     return render_decision_fallback(decision)
 
 
@@ -245,10 +443,20 @@ def run_smart_schedule(core: Optional[SchedulerService], raw_args: Dict[str, Any
     try:
         intent = build_task_intent(raw_args)
     except ValidationError as exc:
-        return f"Tham số lịch chưa hợp lệ: {exc.errors()[0].get('msg', exc)}"
+        err = exc.errors()[0]
+        loc = ".".join(str(p) for p in err.get("loc") or ()) or "args"
+        return (
+            f"Tham số lịch chưa hợp lệ ({loc}: {err.get('msg', exc)}). "
+            "Dùng date={'type':'absolute','iso':'YYYY-MM-DD'} hoặc {'type':'day_offset','n':0}; "
+            "time/new_time={'type':'clock','hh':0..23,'mm':0..59}; duration_min=150; "
+            "target_query={'title_keywords':['từ khóa']}."
+        )
 
     commit = intent.intent in MUTATING_INTENTS
-    decision = core.handle_intent(intent, commit=commit)
+    try:
+        decision = core.handle_intent(intent, commit=commit)
+    except (ConcurrencyError, PolicyValidationError) as exc:
+        return f"Không thực hiện được yêu cầu lịch: {exc}"
     record_turn_decision(decision)
     return format_decision_output(decision)
 
