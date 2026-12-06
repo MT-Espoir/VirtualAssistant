@@ -6,12 +6,15 @@ Hai hằng ở đây phục vụ hai lượt LLM khác nhau — xem chú thích 
 """
 
 CASE_SCHEDULE = (
-    "Nhóm HẸN GIỜ & LỊCH. 'nhắc tôi X lúc T' -> schedule_reminder (chỉ NHẮC, đừng hứa tự làm). "
-    "'lúc T hãy mở/làm Y' -> schedule_action với command=Y (trợ lý TỰ LÀM). "
-    "Lịch ngữ cảnh, tìm giờ trống, dời/huỷ/xem lịch, ghi đè, hoãn ('hoãn X phút'), hoàn tác -> "
-    "smart_schedule (add_task|add_event|move_item|cancel_item|query_free_slots|set_day_override|"
-    "snooze_reminder|list_schedule|undo); date:{type:absolute|day_offset|weekday|month_day,...}, "
-    "time:{type:clock|window|relative_to,...}. Đừng tự bịa giờ; dùng bảng 14 ngày."
+    "HẸN GIỜ & LỊCH. 'nhắc tôi X lúc T' -> schedule_reminder (chỉ NHẮC). "
+    "'lúc T hãy mở/làm Y' -> schedule_action (command=Y, TỰ LÀM). "
+    "Lịch/giờ trống/dời/huỷ/xem/ghi đè/hoãn/hoàn tác -> smart_schedule "
+    "(add_task|add_event|move_item|cancel_item|complete_task|query_free_slots|"
+    "set_day_override|snooze_reminder|list_schedule|undo); date:{type:...}, time:{type:...}. "
+    "Đừng bịa giờ; dùng bảng 14 ngày. "
+    "Xem lịch/sắp tới: gọi CẢ smart_schedule(list_schedule) (chứa EVENT) LẪN gws_calendar_* nếu có; "
+    "Google lỗi vẫn KHÔNG dừng, báo lịch nội bộ. "
+    "Đổi giờ 12h ('11:30 đến 2 giờ'->14:00): quy 24h rồi gọi thẳng move_item."
 )
 
 # Dòng mô tả case gửi cho BỘ PHÂN LOẠI (prompt ROUTER), khác `CASE_*` ở trên là

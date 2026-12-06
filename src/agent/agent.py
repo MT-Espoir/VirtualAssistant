@@ -267,11 +267,13 @@ class Agent:
 
     def _run(self, user_text: str, parent_task_id=None) -> AgentReply:
         # Nếu lượt trước đã hỏi xác nhận một hành động khó hoàn tác: giải quyết trước.
+        superseded_pending = False
         if self.pending is not None:
             reply = self._resolve_pending(user_text)
             if reply is not None:
                 return reply
             # None = câu này KHÔNG phải xác nhận -> đã huỷ chờ, xử lý như yêu cầu mới.
+            superseded_pending = True
 
         # Mở sổ theo dõi kết quả cho lượt này (xem memory/outcomes.py). Đặt SAU khối
         # trên vì lượt xác nhận thuộc về bản ghi của lượt trước, không mở bản ghi mới.
@@ -290,6 +292,12 @@ class Agent:
             for spec in tools
         )
         system = self._compose_system(system, user_text, include_calendar=include_calendar)
+        if superseded_pending:
+            system += (
+                "\n\n[Trạng thái lượt này: Lời hỏi xác nhận trước đó đã tự động hủy vì người "
+                "dùng vừa nêu thông tin hoặc yêu cầu mới. Hãy xử lý trực tiếp câu hiện tại như "
+                "một yêu cầu độc lập (gọi công cụ nếu cần).]"
+            )
 
         messages = list(self.stm.messages()) + [Message(role="user", text=user_text)]
 

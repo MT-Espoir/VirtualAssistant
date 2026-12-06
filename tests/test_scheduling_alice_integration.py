@@ -814,3 +814,159 @@ def test_clock_time_extraction_vietnamese_and_move_time_ranges(tmp_path: Path):
     )
     assert "11:30-14:00 Dự lễ tốt nghiệp của bạn" in listed
     assert "Không có lịch nào" not in listed
+
+
+def test_list_schedule_includes_upcoming_when_today_has_events_and_dedups(tmp_path: Path):
+    """HỒI QUY: list_schedule không truyền date phải trả cả hôm nay lẫn sắp tới, khử trùng & nhớ 1 mục."""
+    from scheduler.alice_bridge import (
+        run_smart_schedule,
+        turn_decision_scope,
+        verify_turn_response_times,
+    )
+
+    _, _, svc = _make_core(tmp_path)
+    today = datetime.now(VN_TZ).date()
+
+    # 1. Chỉ có duy nhất 1 mục sắp tới -> nhớ vào target_resolver để move_item không truyền target_query dùng được
+    d1 = today + timedelta(days=2)
+    single_evt = svc.create_item(
+        kind="EVENT",
+        title="Họp một mình",
+        context_tag="work",
+        start_utc=datetime(d1.year, d1.month, d1.day, 10, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d1.year, d1.month, d1.day, 10, 30, tzinfo=VN_TZ),
+    )
+    out_single = run_smart_schedule(svc, {"intent": "list_schedule"})
+    assert "Sắp tới:" in out_single and "Họp một mình" in out_single
+    assert svc.target_resolver.last_referenced_item_id == single_evt.id
+
+    # move_item không truyền target_query nhưng memory còn hạn -> resolve thành công
+    out_move = run_smart_schedule(
+        svc,
+        {"intent": "move_item", "new_time": "từ 11:30 cho đến 2 giờ chiều"},
+    )
+    assert "Đã dời 'Họp một mình'" in out_move
+    assert "11:30-14:00" in out_move
+
+    # 2. Thêm sự kiện hôm nay + sự kiện vắt qua nửa đêm + 6 sự kiện sắp tới -> khử trùng & cắt 5 + báo phần dư
+    svc.create_item(
+        kind="EVENT",
+        title="Họp sáng nay",
+        context_tag="work",
+        start_utc=datetime(today.year, today.month, today.day, 9, 0, tzinfo=VN_TZ),
+        end_utc=datetime(today.year, today.month, today.day, 9, 45, tzinfo=VN_TZ),
+    )
+    # Sự kiện vắt qua ranh giới ngày hôm nay -> ngày mai
+    svc.create_item(
+        kind="EVENT",
+        title="Trực đêm",
+        context_tag="work",
+        start_utc=datetime(today.year, today.month, today.day, 23, 0, tzinfo=VN_TZ),
+        end_utc=datetime((today + timedelta(days=1)).year, (today + timedelta(days=1)).month, (today + timedelta(days=1)).day, 1, 0, tzinfo=VN_TZ),
+    )
+    for k in range(1, 6):
+        dk = today + timedelta(days=2 + k)
+        svc.create_item(
+            kind="EVENT",
+            title=f"Sự kiện {k}",
+            context_tag="work",
+            start_utc=datetime(dk.year, dk.month, dk.day, 15, 0, tzinfo=VN_TZ),
+            end_utc=datetime(dk.year, dk.month, dk.day, 16, 0, tzinfo=VN_TZ),
+        )
+
+    svc.target_resolver.clear_memory()
+    with turn_decision_scope() as decs:
+        out_both = run_smart_schedule(svc, {"intent": "list_schedule"})
+        assert "Hôm nay" in out_both
+        assert "09:00-09:45 Họp sáng nay" in out_both
+        assert "Sắp tới:" in out_both
+        assert "Họp một mình" in out_both
+        assert out_both.count("Trực đêm") == 1
+        assert "(còn 1 mục khác)" in out_both
+        # Nhiều mục -> không ghi nhớ mơ hồ vào target_resolver
+        assert svc.target_resolver.last_referenced_item_id is None
+        assert verify_turn_response_times(out_both, decs) is True
+
+
+def test_vietnamese_range_strings_and_prompts_dual_source_and_superseded_note(tmp_path: Path):
+    """HỒI QUY: range 'từ...cho đến...', prompt kiểm tra 2 nguồn, và note khi pending bị hủy."""
+    import pytest
+    from pydantic import ValidationError
+    from agent.agent import Agent
+    from agent.tools import Tool, ToolRegistry
+    from conftest import full_report
+    from llm import prompts
+    from llm.client import AssistantTurn, ToolCall
+    from scheduler.alice_bridge import build_task_intent
+
+    # 1. Range tiếng Việt hợp lệ & vẫn chặn khoảng lùi giờ
+    parsed = build_task_intent({
+        "intent": "move_item",
+        "target_query": "Họp",
+        "new_time": "từ 11:30 cho đến 2 giờ chiều",
+    })
+    assert parsed.new_time.hh == 11 and parsed.new_time.mm == 30 and parsed.duration_min == 150
+
+    parsed2 = build_task_intent({
+        "intent": "move_item",
+        "target_query": "Họp",
+        "new_time": "11h30 tới 14h",
+    })
+    assert parsed2.new_time.hh == 11 and parsed2.new_time.mm == 30 and parsed2.duration_min == 150
+
+    parsed3 = build_task_intent({
+        "intent": "move_item",
+        "target_query": "Họp",
+        "new_time": "11:30 – 14:00",
+    })
+    assert parsed3.new_time.hh == 11 and parsed3.new_time.mm == 30 and parsed3.duration_min == 150
+
+    with pytest.raises(ValidationError):
+        build_task_intent({
+            "intent": "move_item",
+            "target_query": "Họp",
+            "new_time": "từ 11:30 cho đến 2 giờ",
+        })
+
+    # 2. Prompt merged chứa chỉ dẫn kiểm cả 2 nguồn và không dừng khi Google Calendar lỗi
+    merged = prompts.merged(full_report())
+    assert "list_schedule" in merged and "gws_calendar" in merged
+    assert "KHÔNG dừng" in merged or "KHÔNG dừng lại" in merged
+
+    # 3. Superseded pending: thêm note vào cuối system cho đúng lượt đó, không làm bẩn STM
+    seen_systems = []
+
+    class _FakeLLM:
+        def __init__(self):
+            self.step = 0
+
+        def generate(self, *, system, messages, tools):
+            seen_systems.append((system, list(messages)))
+            self.step += 1
+            if self.step == 1:
+                return AssistantTurn(tool_calls=[ToolCall(id="c1", name="do_x", arguments={"v": "1"})])
+            if self.step == 2:
+                return AssistantTurn(tool_calls=[ToolCall(id="c2", name="do_x", arguments={"v": "2"})])
+            return AssistantTurn(text="Đã hỏi lại xong.")
+
+    reg = ToolRegistry()
+    reg.register(Tool(
+        name="do_x",
+        description="test",
+        input_schema={"type": "object", "properties": {"v": {"type": "string"}}},
+        handler=lambda v="": f"ok {v}",
+        destructive=True,
+        confirm_message=lambda v="": f"chạy {v}",
+    ))
+    agent = Agent(_FakeLLM(), reg, system="BASE_STABLE")
+    r1 = agent.run("chạy 1")
+    assert agent.pending is not None and "chắc chắn" in r1.text.lower()
+
+    # Người dùng sửa thông số thay vì nói 'có' -> hủy pending và gắn trạng thái lượt mới
+    r2 = agent.run("đổi sang 2")
+    assert agent.pending is not None and "chạy 2" in r2.text
+    assert seen_systems[1][0].startswith("BASE_STABLE")
+    assert "đã tự động hủy" in seen_systems[1][0]
+    # Đảm bảo STM lưu câu gốc của user, không chèn note hệ thống vào user message
+    assert seen_systems[1][1][-1].text == "đổi sang 2"
+    assert all("đã tự động hủy" not in (m.text or "") for m in agent.stm.turns)

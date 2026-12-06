@@ -96,6 +96,23 @@ class TargetResolver:
         age_s = (now_dt - self.last_referenced_at).total_seconds()
         return 0.0 <= age_s <= self.reference_ttl_s
 
+    def has_valid_memory(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        for_reminder: bool = False,
+    ) -> bool:
+        """Return True if a recently referenced item/reminder is still within TTL."""
+        now_dt = ensure_aware_utc(now, self.config.tz) if now is not None else datetime.now(timezone.utc)
+        if not self._memory_is_valid(now_dt):
+            return False
+        if for_reminder:
+            return (
+                self.last_referenced_reminder_id is not None
+                or self.last_referenced_item_id is not None
+            )
+        return self.last_referenced_item_id is not None
+
     def _load_scheduled_items(self) -> List[Item]:
         with self.store.read() as conn:
             rows = conn.execute(

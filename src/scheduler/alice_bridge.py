@@ -259,6 +259,11 @@ def _clock_minutes(spec: Any) -> Optional[int]:
     return hh * 60 + mm
 
 
+_RANGE_STR_RE = re.compile(
+    r"^(?:tu\s+)?(.+?)(?:\s*[-–~]\s*|\s+(?:cho\s+den|den|toi|to)\s+)(.+)$"
+)
+
+
 def _unwrap_time_range(val: Any) -> tuple[Any, Optional[int]]:
     """Normalize a time arg or {start_time, end_time} range into (TimeSpec dict, duration_min)."""
     if isinstance(val, dict):
@@ -280,14 +285,17 @@ def _unwrap_time_range(val: Any) -> tuple[Any, Optional[int]]:
                 return {**dict(start_norm), "end_time": end_norm}, None
             return d, None
     elif isinstance(val, str):
-        m_rng = re.fullmatch(r"(.+?)\s*[-–~]\s*(.+)", val.strip())
+        norm_str = normalize_vi(val)
+        m_rng = _RANGE_STR_RE.fullmatch(norm_str)
         if m_rng:
             start_norm = _normalize_time_arg(m_rng.group(1))
             end_norm = _normalize_time_arg(m_rng.group(2))
             s_min = _clock_minutes(start_norm)
             e_min = _clock_minutes(end_norm)
-            if s_min is not None and e_min is not None and e_min > s_min:
-                return start_norm, e_min - s_min
+            if s_min is not None and e_min is not None:
+                if e_min > s_min:
+                    return start_norm, e_min - s_min
+                return {**dict(start_norm), "end_time": end_norm}, None
     return _normalize_time_arg(val), None
 
 
@@ -374,10 +382,27 @@ def build_task_intent(raw_args: Dict[str, Any]) -> TaskIntent:
     return TaskIntent.model_validate(data)
 
 
+def _build_intent_for_core(
+    core: Optional[SchedulerService],
+    raw_args: Dict[str, Any],
+) -> TaskIntent:
+    """Build TaskIntent, filling target_query={'reference': 'last'} on move_item if memory is valid."""
+    args = dict(raw_args or {})
+    if (
+        args.get("intent") == "move_item"
+        and not args.get("target_query")
+        and not str(args.get("title") or "").strip()
+        and core is not None
+        and core.target_resolver.has_valid_memory()
+    ):
+        args["target_query"] = {"reference": "last"}
+    return build_task_intent(args)
+
+
 def dry_run_smart_schedule(core: SchedulerService, raw_args: Dict[str, Any]) -> Optional[Decision]:
     """Evaluate a smart_schedule call without mutating state."""
     try:
-        intent = build_task_intent(raw_args)
+        intent = _build_intent_for_core(core, raw_args)
     except ValidationError:
         return None
     return core.handle_intent(intent, commit=False)
@@ -441,7 +466,7 @@ def run_smart_schedule(core: Optional[SchedulerService], raw_args: Dict[str, Any
     if core is None:
         return "Tính năng lịch thông minh chưa được bật."
     try:
-        intent = build_task_intent(raw_args)
+        intent = _build_intent_for_core(core, raw_args)
     except ValidationError as exc:
         err = exc.errors()[0]
         loc = ".".join(str(p) for p in err.get("loc") or ()) or "args"

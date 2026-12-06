@@ -1287,13 +1287,21 @@ class SchedulerService:
         from scheduler.suggest import suggest_slots
 
         if intent.target_query is None:
-            return Decision(
-                status="NEEDS_CLARIFICATION",
-                needs_confirmation=True,
-                message="Cần xác định mục lịch muốn dời.",
-            )
-
-        target = self.target_resolver.resolve(intent.target_query, now=now_dt)
+            if not self.target_resolver.has_valid_memory(now=now_dt):
+                return Decision(
+                    status="NEEDS_CLARIFICATION",
+                    needs_confirmation=True,
+                    message="Cần xác định mục lịch muốn dời.",
+                )
+            target = self.target_resolver.resolve(TargetQuery(reference="last"), now=now_dt)
+            if target.status != "found":
+                return Decision(
+                    status="NEEDS_CLARIFICATION",
+                    needs_confirmation=True,
+                    message="Cần xác định mục lịch muốn dời.",
+                )
+        else:
+            target = self.target_resolver.resolve(intent.target_query, now=now_dt)
         if target.status == "not_found":
             return Decision(
                 status="NOT_FOUND",
@@ -1802,46 +1810,84 @@ class SchedulerService:
         target_date, _ = self._resolve_date_or_today(intent.date, now_dt)
         day_start = datetime.combine(target_date, time(0, 0), tzinfo=tz).astimezone(timezone.utc)
         day_end = day_start + timedelta(days=1)
-        occs = expand_items(self.store, day_start, day_end, include_statuses=("SCHEDULED",))
+        occs = sorted(
+            expand_items(self.store, day_start, day_end, include_statuses=("SCHEDULED",)),
+            key=lambda occ: (occ.raw_start_utc, occ.item_id),
+        )
         resolved_out = ResolvedDateOutput(
             date=target_date.isoformat(),
             weekday=_WEEKDAY_VI[target_date.weekday()],
         )
+
+        upcoming_all = []
+        if intent.date is None:
+            seen_keys = {
+                (occ.item_id, occ.recurrence_id, occ.raw_start_utc) for occ in occs
+            }
+            raw_upcoming = expand_items(
+                self.store,
+                day_end,
+                day_end + timedelta(days=14),
+                include_statuses=("SCHEDULED",),
+            )
+            upcoming_all = sorted(
+                (
+                    occ
+                    for occ in raw_upcoming
+                    if (occ.item_id, occ.recurrence_id, occ.raw_start_utc) not in seen_keys
+                ),
+                key=lambda occ: (occ.raw_start_utc, occ.item_id),
+            )
+
+        # Remember only when the full un-truncated result resolves unambiguously to 1 item;
+        # otherwise clear any stale reference so ambiguous follow-ups don't target the wrong item.
+        total_items = occs + upcoming_all
+        distinct_ids = {occ.item_id for occ in total_items}
+        if len(total_items) == 1 and len(distinct_ids) == 1:
+            self.target_resolver.remember(item_id=total_items[0].item_id, now=now_dt)
+        else:
+            self.target_resolver.clear_memory()
+
+        listed_ranges: List[str] = []
+        today_lines: List[str] = []
+        for occ in occs:
+            rng = _format_range_local(occ.raw_start_utc, occ.raw_end_utc, tz)
+            listed_ranges.append(rng)
+            today_lines.append(f"{rng} {occ.title}")
+
+        upcoming_limit = 5
+        shown_upcoming = upcoming_all[:upcoming_limit]
+        extra_upcoming = max(0, len(upcoming_all) - len(shown_upcoming))
+        up_lines: List[str] = []
+        for occ in shown_upcoming:
+            loc_d = occ.raw_start_utc.astimezone(tz).date()
+            wd = _WEEKDAY_VI[loc_d.weekday()]
+            rng = _format_range_local(occ.raw_start_utc, occ.raw_end_utc, tz)
+            listed_ranges.append(rng)
+            up_lines.append(f"{wd} {loc_d:%d/%m/%Y} {rng} {occ.title}")
+
+        extra_suffix = f" (còn {extra_upcoming} mục khác)" if extra_upcoming else ""
         if not occs:
             msg = f"Không có lịch nào vào {resolved_out.weekday} {target_date:%d/%m/%Y}."
-            listed_ranges: List[str] = []
-            if intent.date is None:
-                upcoming = expand_items(
-                    self.store, day_end, day_end + timedelta(days=14),
-                    include_statuses=("SCHEDULED",),
-                )
-                if upcoming:
-                    up_lines = []
-                    for occ in upcoming[:5]:
-                        loc_d = occ.raw_start_utc.astimezone(tz).date()
-                        wd = _WEEKDAY_VI[loc_d.weekday()]
-                        rng = _format_range_local(occ.raw_start_utc, occ.raw_end_utc, tz)
-                        listed_ranges.append(rng)
-                        up_lines.append(
-                            f"{wd} {loc_d:%d/%m/%Y} {rng} {occ.title}"
-                        )
-                    msg += " Sắp tới: " + "; ".join(up_lines) + "."
-            return Decision(
-                status="OK",
-                resolved=resolved_out,
-                listed_ranges=listed_ranges,
-                message=msg,
+            if up_lines:
+                msg += " Sắp tới: " + "; ".join(up_lines) + extra_suffix + "."
+        elif up_lines:
+            msg = (
+                f"Hôm nay ({resolved_out.weekday} {target_date:%d/%m/%Y}): "
+                + "; ".join(today_lines)
+                + ". Sắp tới: "
+                + "; ".join(up_lines)
+                + extra_suffix
+                + "."
             )
-        listed_ranges = [_format_range_local(occ.raw_start_utc, occ.raw_end_utc, tz) for occ in occs]
-        lines = [
-            f"{rng} {occ.title}"
-            for rng, occ in zip(listed_ranges, occs)
-        ]
+        else:
+            msg = "; ".join(today_lines)
+
         return Decision(
             status="OK",
             resolved=resolved_out,
             listed_ranges=listed_ranges,
-            message="; ".join(lines),
+            message=msg,
         )
 
     def _handle_undo(self, intent: TaskIntent, *, commit: bool) -> Decision:
