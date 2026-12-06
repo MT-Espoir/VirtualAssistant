@@ -22,7 +22,7 @@ research) and answers by voice, with an avatar whose expression follows its mood
 > công cụ để thực thi, rồi trả lời bằng giọng nói — kèm một avatar nhân vật đổi biểu cảm
 > theo tâm trạng.
 
-![Tổng quan một lượt trò chuyện](assets/overview.svg)
+![Tổng quan hệ thống và ranh giới kết nối](assets/overview.svg)
 
 Khác với trợ lý dò từ khoá, hệ thống này dùng **LLM tự gọi công cụ** (tool-calling): bạn nói
 kiểu gì cũng được, model tự hiểu và chọn đúng việc cần làm với đúng tham số. Nói *"mở Chrome
@@ -30,9 +30,10 @@ rồi tăng âm lượng lên 60"* thì nó làm **cả hai việc**, không d�
 
 ---
 
-## Trợ lý làm được gì
+<details>
+<summary><b>Trợ lý làm được gì</b></summary>
 
-**🖥️ Điều khiển máy tính**
+**🖥️ Điều khiển máy tính** *(Đang phát triển)*
 Mở/đóng ứng dụng, liệt kê và chuyển cửa sổ, chỉnh âm lượng và độ sáng, xem RAM/CPU/ổ đĩa/pin.
 
 **🌐 Web & YouTube**
@@ -48,10 +49,7 @@ riêng nói chuyện với trợ lý.
 
 **📧 Email & Lịch Google**
 Đọc mail chưa đọc, xem lịch hôm nay, và **tự soạn nội dung mail** từ ý định của bạn (*"viết mail
-xin nghỉ phép gửi sếp"*) — lưu nháp hoặc gửi sau khi bạn xác nhận.
-
-**📇 Danh bạ**
-Nhớ email theo tên, nên lần sau chỉ cần nói *"gửi cho sếp"* thay vì đọc cả địa chỉ.
+xin nghỉ phép gửi sếp"*) — lưu nháp hoặc gửi sau khi bạn xác nhận. Nhớ email theo tên, nên lần sau chỉ cần nói *"gửi cho sếp"* thay vì đọc cả địa chỉ.
 
 **⏰ Nhắc việc & tự động**
 Phân biệt rõ *"nhắc tôi uống nước lúc 3h"* (chỉ nhắc) với *"22h30 mở YouTube"* (tự làm thật).
@@ -72,12 +70,13 @@ khi bị khen hay trêu. Càng dùng càng xưng hô thân hơn.
 Ngoài giọng máy sẵn có, trợ lý nói được bằng **giọng bạn tự clone từ ~3 giây thu âm**
 (VieNeu-TTS), không cần huấn luyện gì.
 
-**🖼️ Đọc màn hình** *(tắt mặc định)*
+**🖼️ Đọc màn hình** *(tắt mặc định - trong quá trình phát triển)*
 Chụp màn hình, tìm chữ bằng OCR, cuộn trang. Chỉ chạy khi bạn bật **và** đang dùng LLM trên máy.
 
----
+</details>
 
-## Alice — nhân vật trợ lý
+<details>
+<summary><b>Alice — nhân vật trợ lý</b></summary>
 
 | Rảnh | Đang nói | Đang nghĩ | Ngượng | Buồn |
 |:---:|:---:|:---:|:---:|:---:|
@@ -86,11 +85,12 @@ Chụp màn hình, tìm chữ bằng OCR, cuộn trang. Chỉ chạy khi bạn b
 Mặc định đánh thức bằng *"trợ lý"*; muốn gọi thẳng tên thì thêm `alice` vào `WAKE_WORDS`
 trong `src/.env`.
 
----
+</details>
 
-## Kiến trúc
+<details>
+<summary><b>Kiến trúc</b></summary>
 
-![Kiến trúc chi tiết](assets/architecture.svg)
+![Kiến trúc phân tầng và đóng gói tính năng](assets/architecture.svg)
 
 Mỗi lượt đi qua năm chặng. Ba điểm đáng chú ý trong thiết kế:
 
@@ -104,7 +104,35 @@ xác nhận **nằm trong code**, nên nghe nhầm hay model hiểu sai cũng kh
 bền vững (tên, sở thích) khỏi sự kiện có hạn (cuộc hẹn) — nhờ vậy nó không nhắc mãi một việc
 đã xong.
 
-### Cây thư mục
+<details>
+<summary><b>Vòng lặp an toàn &amp; Hợp đồng bằng chứng</b></summary>
+
+Mọi hành động rủi ro, dữ liệu sắp rời máy và nội dung từ bên ngoài đều được kiểm soát ở tầng code, thay vì chỉ trông chờ vào lời nhắc trong prompt:
+
+![Vòng lặp xử lý, chốt an toàn trong code và hợp đồng bằng chứng](assets/safety_core.svg)
+
+</details>
+
+<details>
+<summary><b>Luồng xử lý giọng nói (Half-Duplex)</b></summary>
+
+Giữ micro mở liên tục nhưng tách biệt pha nghe và pha nói để tránh tự nghe nhầm giọng chính mình, đồng thời chặn câu nhận dạng mờ trước khi thực thi:
+
+![Luồng xử lý giọng nói bán song công, từ đánh thức và chống vọng](assets/voice_pipeline.svg)
+
+</details>
+
+<details>
+<summary><b>Tìm địa điểm &amp; Nghiên cứu web đa nguồn</b></summary>
+
+Tách biệt tìm bản đồ thông thường với truy vấn mô tả mơ hồ; chỉ tổng hợp khi có sự đồng thuận từ nhiều nguồn độc lập thay vì để mô hình tự suy diễn:
+
+![Tìm địa điểm và nghiên cứu web đa nguồn có kiểm chứng](assets/places_research.svg)
+
+</details>
+
+<details>
+<summary><b>Cây thư mục</b></summary>
 
 Các phần chính (lược bớt vài thư mục cũ chưa dùng tới):
 
@@ -132,9 +160,12 @@ tests/                Hơn 1.900 test, không cần micro hay API key
 `features/` khai báo *model được thấy công cụ nào*, `actions/` là phần thật sự chạm vào máy —
 tách ra để thêm/bớt công cụ không phải đụng vào code hành động.
 
----
+</details>
 
-## Cài đặt
+</details>
+
+<details>
+<summary><b>Cài đặt</b></summary>
 
 **Cần có:** Python 3.9+ · Windows · micro (tuỳ chọn — không có thì gõ phím)
 
@@ -179,7 +210,10 @@ ANTHROPIC_API_KEY=<khoá của bạn>
 ```
 </details>
 
-## Chạy
+</details>
+
+<details>
+<summary><b>Chạy</b></summary>
 
 ```bash
 cd src && python app.py
@@ -206,9 +240,10 @@ trợ lý, hôm nay tôi có lịch gì
 trợ lý, vui tính hơn chút đi
 ```
 
----
+</details>
 
-## Cấu hình
+<details>
+<summary><b>Cấu hình</b></summary>
 
 Toàn bộ tham số nằm trong `src/utils/config.py`, ghi đè được bằng `src/.env`. Những mục hay dùng:
 
@@ -226,7 +261,7 @@ Toàn bộ tham số nằm trong `src/utils/config.py`, ghi đè được bằng
 | `SCREEN_CONTROL_ENABLED` | `false` | Đọc màn hình — chỉ chạy với LLM trên máy |
 | `MCP_ENABLED` | `false` | Bật Gmail & Lịch Google |
 | `BROWSER_BRIDGE_ENABLED` | `true` | Cầu nối Chrome; tắt nếu chưa cài tiện ích |
-| `CAMERA_ENABLED` | `true` | Dùng webcam cho hiện diện và cử chỉ; xem mục [Camera](#camera-tuỳ-chọn) |
+| `CAMERA_ENABLED` | `true` | Dùng webcam cho hiện diện và cử chỉ; xem mục **Camera (tuỳ chọn)** bên dưới |
 | `HABITS_ENABLED` | `true` | Đếm hành vi lặp lại để nhận ra thói quen |
 | `FAST_COMMANDS` | `true` | Lệnh quen chạy thẳng, không tốn lượt gọi LLM |
 | `BARGE_IN` | `true` | Cho phép nói chen ngang lúc trợ lý đang đọc |
@@ -276,9 +311,10 @@ sau đó tiếng đầu ra trong khoảng 1,4–1,5 giây. Đoạn thu mẫu là
 Vào `chrome://extensions` → bật Developer mode → *Load unpacked* → chọn thư mục
 `chrome_extension/`. Sau mỗi lần sửa tiện ích nhớ bấm **Reload**.
 
----
+</details>
 
-## Kiểm thử
+<details>
+<summary><b>Kiểm thử</b></summary>
 
 ```bash
 pip install -r requirements-dev.txt
@@ -298,9 +334,10 @@ lần gọi LLM:
 cd src && python -m evals.run_eval --gap=9
 ```
 
----
+</details>
 
-## IoT phòng ngủ
+<details>
+<summary><b>IoT (Đang phát triển - Chưa hoàn chỉnh)</b></summary>
 
 Gateway IoT chạy độc lập với cửa sổ Alice, kết nối broker tại `192.168.2.19:1883`.
 Alice nhận nhiệt độ, độ ẩm, danh sách thiết bị và cảnh báo nhiệt độ; webcam laptop
@@ -312,7 +349,10 @@ cho tới khi kiểm tra đường cảm biến, camera và IR trên phần cứ
 Broker Mosquitto portable nằm trong dự án; chạy `packaging/iot/start-broker.ps1`
 sau bước `setup-broker.ps1` để thử MQTT tại `192.168.2.19:1883`.
 
-## Camera *(tuỳ chọn)*
+</details>
+
+<details>
+<summary><b>Camera (tuỳ chọn)</b></summary>
 
 Alice có thể dùng webcam của máy làm "giác quan" phụ. Mọi xử lý chạy **trên máy bạn**; trợ lý không lưu ảnh và không gửi hình hay kết quả nhận diện cho LLM.
 
@@ -346,7 +386,12 @@ Biến cấu hình chính là `CAMERA_ENABLED` (mặc định `true`). Tốc đ�
 
 Thiết kế và ranh giới dữ liệu: [đặc tả](docs/camera_ai_spec.md), [kiến trúc](docs/camera_ai_architecture.md), [riêng tư/bảo mật](docs/camera_ai_security_privacy.md).
 
-## Bảo mật & riêng tư
+</details>
+
+<details>
+<summary><b>Bảo mật &amp; riêng tư</b></summary>
+
+![Ranh giới bảo mật, cảm biến cục bộ và cầu nối ngoại vi](assets/privacy_bridges.svg)
 
 - Cầu nối Chrome chỉ lắng nghe ở `127.0.0.1` và **chỉ nhận kết nối từ tiện ích**, website
   không giả mạo được.
@@ -363,7 +408,10 @@ Thiết kế và ranh giới dữ liệu: [đặc tả](docs/camera_ai_spec.md),
   loại khỏi repo.
 - Đọc màn hình **tự tắt** khi dùng LLM trực tuyến, để nội dung màn hình không rời máy.
 
-## Hạn chế đã biết
+</details>
+
+<details>
+<summary><b>Hạn chế đã biết</b></summary>
 
 - **Windows only** — điều khiển hệ thống dựa vào thư viện riêng của Windows.
 - **Chất lượng phụ thuộc model.** Model nhỏ chạy máy hay chọn sai hoặc quên gọi công cụ; hệ
@@ -377,3 +425,21 @@ Thiết kế và ranh giới dữ liệu: [đặc tả](docs/camera_ai_spec.md),
 
 Danh sách đầy đủ các lỗi và điểm nghẽn đã biết, kèm trạng thái đã sửa hay còn mở, nằm trong
 [báo cáo đánh giá kiến trúc](docs/architectural_audit_report.md).
+
+</details>
+
+<details>
+<summary><b>Tech Stack &amp; Acknowledgments</b></summary>
+
+### Core Dependencies
+- **[python-dateutil](https://github.com/dateutil/dateutil)** — RFC 5545 `RRULE` recurrence expansion.
+- **[Pydantic](https://github.com/pydantic/pydantic)** — Strict schema validation for the LLM-to-Core contract.
+
+### Architectural Inspirations
+This scheduling core is written from scratch as a local-first, deterministic module, drawing architectural inspiration from:
+- **[APScheduler](https://github.com/agronholm/apscheduler)** — Single next-wakeup timer pattern, misfire grace periods, and reminder coalescing.
+- **[recurring-ical-events](https://github.com/niccokunzmann/recurring-ical-events)** — Window-based lazy recurrence expansion, `EXDATE`, and `RECURRENCE-ID` single-occurrence overrides.
+- **[Cal.com](https://github.com/calcom/cal.com)** — Separation between recurring availability/routines and date-specific overrides.
+- **[portion](https://github.com/AlexandreDecamps/portion)** — Half-open interval algebra for deterministic conflict detection and free-slot subtraction.
+
+</details>

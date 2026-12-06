@@ -14,6 +14,7 @@ import json
 import time
 
 from agent.agent import Agent
+from agent.results import ActionResult
 
 
 class RecordingRegistry:
@@ -45,11 +46,11 @@ class RecordingRegistry:
     def get(self, name):
         return self._inner.get(name)          # để Agent đọc metadata tool (vd cờ destructive)
 
-    def gate(self, name, arguments, nhiem=False, user_text=None):
+    def gate(self, name, arguments, nhiem=False, user_text=None, voice_late=False):
         """Chuyển tiếp NGUYÊN VẸN, kể cả cờ vết nhiễm: eval phải thấy đúng cổng duyệt của
         bản thật, nếu không ca "xoá hết việc" sẽ chạy trong eval mà ngoài đời thì dừng lại hỏi."""
         return self._inner.gate(name, arguments, nhiem=nhiem,
-                                user_text=user_text)
+                                user_text=user_text, voice_late=voice_late)
 
     def tu_choi(self, name, arguments, nhiem=False, tu_dong=False):
         """Cùng lý do với `gate`: eval phải thấy đúng luật từ chối của bản thật."""
@@ -61,6 +62,12 @@ class RecordingRegistry:
         # Trả câu NHƯ THỂ thành công để model coi bước đã xong (giảm gọi lặp vô ích —
         # production tool trả xác nhận thật; stub "trống nghĩa" khiến model tưởng chưa xong).
         return f"Đã thực hiện {name} thành công."
+
+    def run_result(self, name, arguments, **options):
+        """Như `run()`; stub là kết quả legacy để Agent đối xử y như trước (không tag)."""
+        return ActionResult(self.run(name, arguments, **options), name=name,
+                            status="unknown", reason="legacy_unclassified", layer="local",
+                            legacy=True)
 
 
 class RecordingRouter:

@@ -48,6 +48,7 @@ def register(reg, ctx):
             "required": ["app_name"],
         },
         handler=lambda app_name: actions.open_application(app_name),
+        evidence_policy="dispatch_only",
         speakable=True,      # "Đã mở Chrome."
         habit=("app_name", "mở {}"),   # app mở đi mở lại = thói quen dùng máy
     ))
@@ -63,6 +64,7 @@ def register(reg, ctx):
             "required": ["app_name"],
         },
         handler=lambda app_name: actions.close_application(app_name),
+        evidence_policy="dispatch_only",
         destructive=True,      # đóng app có thể mất dữ liệu chưa lưu -> chốt xác nhận trong code
         confirm_message=lambda app_name=None: f"đóng ứng dụng {app_name}",
     ))
@@ -106,6 +108,7 @@ def register(reg, ctx):
         },
         handler=lambda level=None, change=None: actions.control_volume(level=level, change=change),
         speakable=True,      # câu xác nhận ngắn
+        evidence_policy="read_after_write",
     ))
 
     reg.register(Tool(
@@ -121,6 +124,7 @@ def register(reg, ctx):
         },
         handler=lambda level=None, change=None: actions.control_brightness(level=level, change=change),
         speakable=True,
+        evidence_policy="dispatch_only",
         # Tool DUY NHẤT hiện được phép chạy trên vòng nền tự động (hạ sáng khi pin yếu).
         # Đủ điều kiện vì hoàn tác được bằng một câu: "sáng lên". Xem `Tool.tu_dong`.
         tu_dong=True,

@@ -18,12 +18,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable, Dict, List
 
+from agent.results import EVIDENCE_POLICIES, ActionResult, RemoteError
 from utils.config import config
 from utils.logger import get_logger
 from utils.telemetry import measured
-from utils.privacy import diagnostic_event
 from utils.outbound import duoc_nguoi_dung_cung_cap, mo_ta_ra_ngoai
 from utils.text_norm import strip_accents
+from voice.recovery import voice_unsure
 
 logger = get_logger(__name__)
 
@@ -121,6 +122,15 @@ class Tool:
     # Hidden capabilities are created by code, never exposed in the LLM schema.
     prepare_confirmation: Callable[..., dict] = None
 
+    # Mức bằng chứng tool có thể đưa ra (`agent.results.EVIDENCE_POLICIES`). None = chưa
+    # migration: chuỗi trả về thành kết quả legacy, giữ nguyên hành vi cũ.
+    # Xem `docs/alice_result_contract_spec.md` §5.
+    evidence_policy: str = None
+
+    def __post_init__(self):
+        if self.evidence_policy is not None and self.evidence_policy not in EVIDENCE_POLICIES:
+            raise ValueError(f"evidence_policy không hợp lệ: {self.evidence_policy}")
+
     def spec(self) -> dict:
         """Định nghĩa tool gửi cho LLM (định dạng Anthropic tool-use)."""
         return {
@@ -167,12 +177,30 @@ class NeedsConfirmation(Exception):
     mới biết hỏi câu gì. Nhận thẳng dict `gate()` trả về (`**can_duyet`).
     """
 
-    def __init__(self, name, arguments, phrase, preview=None):
+    def __init__(self, name, arguments, phrase, preview=None, voice=None):
         super().__init__(f"Tool {name!r} cần xác nhận trước khi chạy")
         self.name = name
         self.arguments = arguments
         self.phrase = phrase
         self.preview = preview
+        self.voice = voice          # "unsure"/"late": hỏi vì lời giọng, không vì bản thân tool
+
+
+def _classify_output(tool, output) -> ActionResult:
+    """Output bình thường của handler -> ActionResult theo `evidence_policy` (spec §5, §9.2)."""
+    if isinstance(output, ActionResult):
+        if tool.evidence_policy == "dispatch_only" and output.status == "verified":
+            # Tool không có phép đọc lại thì không thể tự chứng nhận đã xác minh.
+            logger.warning("Hạ verified -> dispatched cho tool dispatch_only %s", tool.name)
+            lowered = output.with_render(output.render)
+            lowered.status, lowered.reason = "dispatched", "accepted_unverified"
+            return lowered
+        return output
+    text = str(output)
+    if tool.evidence_policy in ("read", "local_commit"):
+        return ActionResult(text, name=tool.name, status="verified", reason="ok", layer="local")
+    return ActionResult(text, name=tool.name, status="unknown", reason="legacy_unclassified",
+                        layer="local", legacy=True)
 
 
 class ToolRegistry:
@@ -199,7 +227,7 @@ class ToolRegistry:
         if self._debug_sink is None:
             return
         try:
-            category, message, data, level = diagnostic_event(category, message, data, level)
+            # Sink là panel debug (dev-only): nhận đủ đối số/kết quả, xem `emit_debug`.
             self._debug_sink(category, message, data or {}, level=level)
         except Exception:
             pass
@@ -268,7 +296,7 @@ class ToolRegistry:
         return None
 
     def gate(self, name: str, arguments: dict, nhiem: bool = False,
-             user_text: str = None) -> dict:
+             user_text: str = None, voice_late: bool = False) -> dict:
         """{name, arguments, phrase, preview} nếu lời gọi này CẦN duyệt; None nếu không.
 
         `nhiem=True` = ngữ cảnh lượt này ĐÃ chạm nội dung ngoài (web/email/OCR). Khi đó
@@ -319,20 +347,28 @@ class ToolRegistry:
             # còn đọc; hỏi luôn thì họ bấm "có" theo phản xạ).
             if preview is None:
                 preview = mo_ta_ra_ngoai(args)
+        # Lệnh giọng rủi ro cao (lưu bền, gửi ra ngoài, khó hoàn tác) mà STT chưa đủ chắc,
+        # hoặc kết quả model đến sau deadline của lượt giọng: hỏi xác nhận (R3.2, R3.4).
+        voice = None
+        if can_duyet or is_persistent or tool.exfil:
+            voice = "unsure" if voice_unsure(user_text) else "late" if voice_late else None
+        can_duyet = can_duyet or voice is not None
         if not can_duyet:
             return None
         if tool.prepare_confirmation is not None:
             try:
                 prepared = tool.prepare_confirmation(**args)
                 return {"name": name, "arguments": prepared["arguments"],
-                        "phrase": prepared["phrase"], "preview": prepared.get("preview")}
+                        "phrase": prepared["phrase"], "preview": prepared.get("preview"),
+                        "voice": voice}
             except Exception as exc:
                 raise ActionRefused(name, args, str(exc)) from exc
         try:
             phrase = tool.confirm_message(**args) if tool.confirm_message else name
         except Exception:                 # confirm_message lỗi -> vẫn hỏi, dùng tên tool
             phrase = name
-        return {"name": name, "arguments": args, "phrase": phrase, "preview": preview}
+        return {"name": name, "arguments": args, "phrase": phrase, "preview": preview,
+                "voice": voice}
 
     @measured("tool", "tool_call")
     def run(self, name: str, arguments: dict, confirmed: bool = False,
@@ -393,5 +429,38 @@ class ToolRegistry:
                  result=str(output), event_code='returned'),
             level="SUCCESS")
         return output
+
+    def run_result(self, name: str, arguments: dict, **options) -> ActionResult:
+        """Như `run()`, nhưng luôn trả `ActionResult` — chỗ DUY NHẤT phân loại kết quả.
+
+        Vẫn ném KeyError (tool không tồn tại) và NeedsConfirmation (cần hỏi người dùng):
+        hai thứ đó không phải kết quả của một lần chạy. Xem spec §7.
+        """
+        tool = self._tools[name]
+        started = time.monotonic()
+        result = self._classified(tool, name, arguments, options)
+        # Mốc monotonic và mức bằng chứng đã khai cho trace/outcome (R1.5). Handler tự đo
+        # chặt hơn (vd tới lúc read-back) thì giữ mốc của handler.
+        if not result.started_at:
+            result.started_at, result.ended_at = started, time.monotonic()
+        result.evidence_policy = tool.evidence_policy
+        return result
+
+    def _classified(self, tool, name, arguments, options):
+        try:
+            output = self.run(name, arguments, **options)
+        except NeedsConfirmation:
+            raise
+        except ActionRefused as exc:
+            return ActionResult(f"Không thực hiện: {str(exc.ly_do).rstrip('.')}.", name=name,
+                                status="refused", reason="policy_refused", layer="local")
+        except RemoteError as exc:
+            return ActionResult(f"Lỗi khi chạy: {exc}", name=name, status=exc.status,
+                                reason=exc.reason, layer=exc.layer,
+                                side_effect_possible=exc.status == "unknown")
+        except Exception as exc:
+            return ActionResult(f"Lỗi khi chạy: {exc}", name=name, status="failed",
+                                reason="handler_exception", layer="local")
+        return _classify_output(tool, output)
 
 # Bộ tool mặc định (điều khiển máy tính) dựng từ AssistantActions

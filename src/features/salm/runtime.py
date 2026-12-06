@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from agent.results import ActionResult, observation
 from features.salm.care_action import CareActionPolicy
 from features.salm.care_dnd import UserCareDnd
 from features.salm.care_language import (CARE_LANGUAGE_TIMEOUT_SECONDS,
@@ -26,6 +27,23 @@ from features.salm.storage import SalmStorage
 from features.salm.welcome import ReturnWelcomeTracker
 from features.salm.windows import PowerEventWatcher, WindowsActivityProbe
 from utils.logger import get_logger
+
+
+def _policy_result(text, name, status="verified", reason="ok", evidence=()):
+    """Kết quả của API miền SALM (spec R1 §6 E6): không giả làm tool call.
+
+    Store đã đạt `local_commit` nên commit không ném lỗi là `verified`.
+    """
+    result = ActionResult(text, name=name, status=status, reason=reason, layer="local",
+                          evidence=evidence)
+    result.evidence_policy = "local_commit"
+    return result
+
+
+def _policy_snapshots(before, after):
+    """Bằng chứng E6: ảnh chụp policy trước/sau khi store commit (D3), không read-back."""
+    return tuple(observation(kind, "local", value=value)
+                 for kind, value in (("policy_before", before), ("policy_after", after)))
 
 logger = get_logger(__name__)
 
@@ -584,57 +602,77 @@ class SalmRuntime:
         if action == "show":
             self._emit_care_style()
             return "Em đã mở phần phong cách nhắc nghỉ."
-        if action == "reset":
-            self.care_style.reset()
-            self._emit_care_style()
-            return style_confirmation({}, reset=True)
-        changes = command["changes"]
-        if not self.care_style.update(changes):
-            return None
+        name = f"salm.care_style.{action}"
+        try:
+            if action == "reset":
+                self.care_style.reset()
+            elif not self.care_style.update(command["changes"]):
+                return None
+        except Exception:
+            logger.warning("SALM không lưu được phong cách nhắc nghỉ", exc_info=True)
+            return _policy_result("Em chưa lưu được phong cách nhắc nghỉ, anh thử lại giúp em.",
+                                  name, "failed", "storage_error")
         self._emit_care_style()
-        return style_confirmation(changes)
+        if action == "reset":
+            return _policy_result(style_confirmation({}, reset=True), name)
+        return _policy_result(style_confirmation(command["changes"]), name)
 
     def try_late_night_command(self, text, now=None, at=None):
         """Áp policy nhắc khuya chỉ từ câu lệnh có phạm vi tường minh."""
         command = match_late_night_command(text)
         if command is None:
             return None
+        action = command["action"]
+        name = f"salm.late_night.{action}"
         if not self.late_night_enabled:
-            return "Tính năng nhắc khuya đang bị tắt trong cấu hình hệ thống."
+            return _policy_result("Tính năng nhắc khuya đang bị tắt trong cấu hình hệ thống.",
+                                  name, "refused", "policy_refused")
 
         now = time.monotonic() if now is None else float(now)
         at = at or datetime.now().astimezone()
-        action = command["action"]
         if action == "no_change":
             if command.get("reason") == "invalid_cutoff":
-                return "Tôi chưa đổi nhắc khuya. Giờ hợp lệ nằm từ 18:00 đến 03:30."
-            return "Tôi giữ nguyên cài đặt nhắc khuya."
+                text = "Tôi chưa đổi nhắc khuya. Giờ hợp lệ nằm từ 18:00 đến 03:30."
+            else:
+                text = "Tôi giữ nguyên cài đặt nhắc khuya."
+            return _policy_result(text, name, "not_attempted", "invalid_arguments")
         if action == "show":
             policy = self.late_night_policy.snapshot()
             if not policy.get("enabled"):
-                return "Nhắc khuya hiện đang tắt."
-            return ("Nhắc khuya đang bật sau "
-                    f"{format_clock(policy['cutoff_minute'])}.")
+                return _policy_result("Nhắc khuya hiện đang tắt.", name)
+            return _policy_result("Nhắc khuya đang bật sau "
+                                  f"{format_clock(policy['cutoff_minute'])}.", name)
         if action == "need_cutoff":
             return "Bạn muốn tôi bắt đầu nhắc khuya từ mấy giờ?"
         if action == "invalid_snooze":
-            return "Bạn có thể hoãn nhắc khuya từ 1 đến 180 phút."
+            return _policy_result("Bạn có thể hoãn nhắc khuya từ 1 đến 180 phút.", name,
+                                  "not_attempted", "invalid_arguments")
         if action in ("mute_tonight", "snooze"):
             if not self.late_night_policy.snapshot().get("enabled"):
                 return "Nhắc khuya hiện đang tắt."
-        if action == "enable":
-            policy = self.late_night_policy.configure(command["cutoff_minute"])
+        evidence = ()
+        if action in ("enable", "disable", "reset"):
+            before = self.late_night_policy.snapshot()
+            try:
+                if action == "enable":
+                    policy = self.late_night_policy.configure(command["cutoff_minute"])
+                    reply = ("Đã bật nhắc khuya sau "
+                             f"{format_clock(policy['cutoff_minute'])}.")
+                elif action == "disable":
+                    self.late_night_policy.disable()
+                    reply = "Đã tắt nhắc khuya."
+                else:
+                    self.late_night_policy.reset()
+                    reply = "Đã đặt lại và tắt nhắc khuya."
+            except Exception:
+                # Store ghi trước rồi mới đổi RAM, nên lỗi ở đây nghĩa là policy cũ vẫn
+                # nguyên — nói đúng điều đó thay vì để lỗi làm sập vòng nghe.
+                logger.warning("Không lưu được Late-night policy", exc_info=True)
+                return _policy_result("Tôi chưa lưu được cài đặt nhắc khuya, cài đặt cũ vẫn "
+                                      "giữ nguyên. Bạn thử lại giúp tôi.",
+                                      name, "failed", "storage_error")
             self.late_night.reset_runtime()
-            reply = ("Đã bật nhắc khuya sau "
-                     f"{format_clock(policy['cutoff_minute'])}.")
-        elif action == "disable":
-            self.late_night_policy.disable()
-            self.late_night.reset_runtime()
-            reply = "Đã tắt nhắc khuya."
-        elif action == "reset":
-            self.late_night_policy.reset()
-            self.late_night.reset_runtime()
-            reply = "Đã đặt lại và tắt nhắc khuya."
+            evidence = _policy_snapshots(before, self.late_night_policy.snapshot())
         elif action == "mute_tonight":
             self.late_night.mute_tonight(at)
             reply = "Được, tối nay tôi sẽ không nhắc khuya nữa."
@@ -657,7 +695,7 @@ class SalmRuntime:
         self.storage.append(record)
         self._debug("care", "Đã cập nhật Late-night Care", record,
                     level="SUCCESS")
-        return reply
+        return _policy_result(reply, name, evidence=evidence)
 
     def reset_care_style(self):
         if not self.care_style_enabled:

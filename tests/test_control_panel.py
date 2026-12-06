@@ -122,7 +122,7 @@ def test_dispatch_panel_does_not_need_llm_or_fast_commands(monkeypatch):
     monkeypatch.setattr(config, "FAST_COMMANDS", False)
     agent = MagicMock()
     bus = AssistantBus()
-    reply, _ = _dispatch(agent, "mở bảng điều khiển", bus)
+    reply, _, _ = _dispatch(agent, "mở bảng điều khiển", bus)
     assert "Đã mở" in reply
     agent.run.assert_not_called()
     assert bus.drain()[0].control["action"] == "show"

@@ -159,6 +159,8 @@ class Config:
     # CHỈ đọc từ biến môi trường (đặt trong src/.env, KHÔNG hard-code trong code).
     # Rỗng = bỏ kiểm token (chỉ nên vậy khi thử cục bộ); nên đặt token để an toàn.
     BROWSER_BRIDGE_TOKEN = _get("BROWSER_BRIDGE_TOKEN", "")
+    # Profile Chrome được phép điều khiển + tên gợi nhớ (R2.1); chỉ ID ẩn danh, local.
+    BROWSER_PROFILES_PATH = _get_path("BROWSER_PROFILES_PATH", "data/browser_profiles.json")
 
     # --- SALM: activity/app lifecycle + policy nghỉ 0B ---
     SALM_ENABLED = _get_bool("SALM_ENABLED", True)
@@ -359,6 +361,7 @@ class Config:
     # Rỗng = dùng file mặc định trong src/services/ (đã gitignore, dữ liệu cá nhân).
     TASKS_PATH = _get_path("TASKS_PATH")
     ROUTINES_PATH = _get_path("ROUTINES_PATH")
+    SCHEDULER_DB_PATH = _get_path("SCHEDULER_DB_PATH", "data/scheduler.db")
     # Sổ danh bạ cục bộ (tên -> email) để soạn/gửi mail theo tên. Rỗng = file mặc định.
     CONTACTS_PATH = _get_path("CONTACTS_PATH")
 
@@ -387,6 +390,12 @@ class Config:
     # Thời gian chờ tối đa (giây) mỗi lượt gọi model local. Model to (7B) chạy CPU có
     # thể lâu -> tăng nếu hay gặp 'Read timed out'; giảm nếu muốn bỏ sớm khi model treo.
     LLM_TIMEOUT = _get_int("LLM_TIMEOUT", 180)
+    # Trần chờ model mỗi vòng của lượt Agent (R3.5): quá trần thì nói đã xử lý lâu, bỏ kết
+    # quả đến muộn. Thấp hơn LLM_TIMEOUT (timeout HTTP) để lượt không treo hàng phút.
+    LLM_TURN_CAP_SECONDS = _get_float("LLM_TURN_CAP_SECONDS", 15.0)
+    # Deadline của lượt GIỌNG NÓI cho lệnh rủi ro cao (R3.4): model đề xuất tool lưu bền/
+    # gửi ra ngoài sau mốc này thì hỏi xác nhận lại thay vì chạy.
+    VOICE_DEADLINE_SECONDS = _get_float("VOICE_DEADLINE_SECONDS", 1.5)
 
     # --- Thời tiết (Open-Meteo) ---
     # Địa điểm mặc định khi người dùng hỏi "thời tiết hôm nay" mà không nói thành phố.
@@ -426,6 +435,10 @@ class Config:
     # Hạn dùng lấy theo LỚP BIẾN ĐỘNG CHẬM NHẤT: thẩm mỹ của một quán đổi theo năm.
     # Giờ mở cửa/điểm số KHÔNG nằm trong này — chúng tra từ bản đồ lúc bấm vào thẻ.
     RESEARCH_CACHE_TTL_DAYS = _get_int("RESEARCH_CACHE_TTL_DAYS", 90)
+    # Tìm kiếm URL cho lane research: Tầng 1 SearXNG local -> Tầng 2 Brave Search API.
+    SEARXNG_URL = _get("SEARXNG_URL", "http://127.0.0.1:8080")
+    BRAVE_API_KEY = _get("BRAVE_API_KEY", "")
+    RESEARCH_SEARCH_TIMEOUT = _get_float("RESEARCH_SEARCH_TIMEOUT", 4.0)
     # Ngữ cảnh vị trí THÔ được phép bơm vào prompt: province | district | none.
     # Mặc định 'none': tầng tool đã giải '@current' thành toạ độ nên LLM không cần biết.
     LOCATION_LLM_GRANULARITY = _get("LOCATION_LLM_GRANULARITY", "none")
@@ -450,6 +463,9 @@ class Config:
     # Rỗng = tắt hẳn outcome recording ở cả DB lẫn file.
     OUTCOMES_FILE = _get_path("OUTCOMES_FILE", "logs/outcomes.jsonl")
     OUTCOMES_MAX_BYTES = _get_int("OUTCOMES_MAX_BYTES", 1_000_000)
+    # Outcome hợp đồng R1 (R1.4): một dòng mỗi task trong SQLite, KHÔNG có câu người dùng
+    # hay câu trả lời, giữ 90 ngày. Đặt false để rollback; guard R0 vẫn giữ nguyên.
+    TASK_OUTCOMES_ENABLED = _get_bool("TASK_OUTCOMES_ENABLED", True)
 
     def use_router(self) -> bool:
         """Lượt này có chạy router không. Tính lúc gọi vì 'auto' phụ thuộc LLM_PROVIDER."""

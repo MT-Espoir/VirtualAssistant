@@ -71,7 +71,7 @@ def is_origin_allowed(origin):
 
 
 class BrowserBridge:
-    def __init__(self, host="127.0.0.1", port=8765, token="", timeout=8):
+    def __init__(self, host="127.0.0.1", port=8765, token="", timeout=8, profiles=None):
         self.host = host
         self.port = port
         self.token = token
@@ -84,7 +84,10 @@ class BrowserBridge:
         self._connection_id = None      # opaque local session; not a Chrome profile ID
         self._pending = {}             # request_id -> asyncio.Future
         self._pending_sources = {}     # every request is bound to its socket
-        self._selected_profile_id = None  # pinned for this bridge process, even offline
+        # Profile được phép điều khiển (R2.1): lấy từ kho đã lưu nếu có, sống qua restart.
+        # Chưa chọn thì profile hợp lệ đầu tiên được ghim và lưu lại.
+        self.profiles = profiles
+        self._selected_profile_id = profiles.selected if profiles is not None else None
         self._profile_id = None
         self._session_id = None
         self._seen_session_ids = set()
@@ -119,6 +122,39 @@ class BrowserBridge:
     @property
     def meeting_open(self):
         return self._meeting_open
+
+    @property
+    def selected_profile_label(self):
+        """Tên gợi nhớ của profile đã chọn (để nói với người dùng), hoặc None."""
+        if self.profiles is None or self._selected_profile_id is None:
+            return None
+        return self.profiles.alias(self._selected_profile_id)
+
+    def profiles_snapshot(self):
+        """Danh sách profile đã thấy cho bảng điều khiển; chỉ ID ẩn danh và tên tự đặt."""
+        known = self.profiles.profiles() if self.profiles is not None else {}
+        rows = [{"profile_id": pid, "alias": info.get("alias"), "last_seen": info["last_seen"],
+                 "selected": pid == self._selected_profile_id,
+                 "connected": pid == self.profile_id}
+                for pid, info in known.items()]
+        return sorted(rows, key=lambda row: (not row["selected"], row["last_seen"]),
+                      reverse=False)
+
+    def select_profile(self, profile_id):
+        """Người dùng chọn profile được điều khiển. Lưu trước; profile cũ đang nối bị ngắt
+        để không lệnh nào còn tới nó, profile mới tự nối lại ở lần thử kế tiếp."""
+        if self.profiles is None:
+            raise RuntimeError("Chưa có kho profile Chrome.")
+        self.profiles.select(profile_id)
+        self._selected_profile_id = profile_id
+        client = self._client
+        if client is not None and self._profile_id != profile_id and self.loop is not None:
+            asyncio.run_coroutine_threadsafe(client.close(), self.loop)
+
+    def set_profile_alias(self, profile_id, alias):
+        if self.profiles is None:
+            raise RuntimeError("Chưa có kho profile Chrome.")
+        self.profiles.set_alias(profile_id, alias)
 
     # ------------------------- vòng đời ------------------------- #
     def start(self) -> bool:
@@ -203,6 +239,10 @@ class BrowserBridge:
         identity = await self._handshake(ws)
         if identity is None:
             return
+        if self.profiles is not None:
+            # Chỉ profile đã xác thực token mới được ghi nhận, để bảng điều khiển liệt kê
+            # cả profile đang bị từ chối mà người dùng có thể muốn chọn.
+            self.profiles.seen(identity["profileId"])
         # No await between arbitration and installing the owner. Concurrent HELLOs
         # cannot both win; a later authenticated client never replaces the owner.
         if self._client is not None:
@@ -217,6 +257,11 @@ class BrowserBridge:
         if len(self._seen_session_ids) >= _MAX_ACCEPTED_SESSIONS:
             await self._reject(ws, "session_history_full")
             return
+        if self._selected_profile_id is None and self.profiles is not None:
+            try:
+                self.profiles.select(identity["profileId"])
+            except (OSError, ValueError) as e:
+                logger.warning("Không lưu được profile Chrome đã ghim: %s", e)
         self._selected_profile_id = identity["profileId"]
         self._seen_session_ids.add(identity["sessionId"])
         self._profile_id, self._session_id = identity["profileId"], identity["sessionId"]

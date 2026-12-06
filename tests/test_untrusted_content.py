@@ -127,6 +127,7 @@ NOI_BO = {
     "play_youtube", "take_screenshot", "scroll_screen",
     "open_place_result", "set_my_location",
     "schedule_reminder", "schedule_action", "list_reminders", "cancel_reminder",
+    "smart_schedule",
     "browser_open_or_reuse", "browser_media_control",
     "remember_about_user", "forget_about_user", "manage_user_memory",
     "add_task", "list_tasks", "complete_task", "remove_task",

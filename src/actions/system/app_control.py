@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 
+from agent.results import ActionResult, observation
 from utils.data_loader import DataLoader
 from utils.logger import get_logger
 
@@ -47,11 +48,23 @@ def resolve_app_command(name):
     return executables.get(canonical, canonical)
 
 
+def _app_result(text, name, status, reason, exit_code=None, app=None):
+    evidence = ()
+    if exit_code is not None:
+        evidence = (observation("process_exit", "local", target={"app": app},
+                                value={"exit_code": exit_code}),)
+    return ActionResult(text, name=name, status=status, reason=reason, layer="local",
+                        evidence=evidence)
+
+
 def open_application(app_name):
+    """Mở app -> `ActionResult`. `dispatch_only`: hệ điều hành nhận lệnh chạy, Alice chưa
+    thấy cửa sổ hiện ra, nên câu nói là "đang mở" chứ không phải "đã mở" (spec §5)."""
     exe = resolve_app_command(app_name)
     if not _is_safe_exe(exe):
         logger.warning("Từ chối mở app tên không hợp lệ: %r", app_name)
-        return f"Tên ứng dụng không hợp lệ: {app_name}."
+        return _app_result(f"Tên ứng dụng không hợp lệ: {app_name}.", "open_app",
+                           "not_attempted", "invalid_arguments")
     try:
         if os.name == 'nt':
             os.startfile(exe)
@@ -59,17 +72,21 @@ def open_application(app_name):
             subprocess.Popen(['open', '-a', exe])
         else:
             subprocess.Popen([exe])
-        return f"Đã mở {app_name}."
     except OSError as e:
         logger.error("Không mở được %s (exe=%s): %s", app_name, exe, e)
-        raise RuntimeError(f"Không mở được {app_name}.") from e
+        reason = "target_not_found" if isinstance(e, FileNotFoundError) else "handler_exception"
+        return _app_result(f"Không mở được {app_name}.", "open_app", "failed", reason)
+    return _app_result(f"Đang mở {app_name}.", "open_app", "dispatched", "accepted_unverified")
 
 
 def close_application(app_name):
+    """Đóng app nhẹ nhàng -> `ActionResult`. `dispatch_only`: taskkill không /f chỉ gửi
+    yêu cầu đóng; app có thể còn hỏi lưu tệp, nên mã 0 là `dispatched`, không `verified`."""
     exe = resolve_app_command(app_name)
     if not _is_safe_exe(exe):
         logger.warning("Từ chối đóng app tên không hợp lệ: %r", app_name)
-        return f"Tên ứng dụng không hợp lệ: {app_name}."
+        return _app_result(f"Tên ứng dụng không hợp lệ: {app_name}.", "close_app",
+                           "not_attempted", "invalid_arguments")
     try:
         if os.name == 'nt':
             # Truyền dạng ARGV (không qua shell) -> không thể tiêm lệnh; không /f để đóng
@@ -77,10 +94,14 @@ def close_application(app_name):
             code = subprocess.run(['taskkill', '/im', f'{exe}.exe'], check=False).returncode
         else:
             code = subprocess.call(['pkill', exe])
-        if code != 0:
-            # 128 (taskkill) / 1 (pkill): không có tiến trình nào khớp, hoặc bị từ chối.
-            raise RuntimeError(f"Không đóng được {app_name} (mã lỗi {code}).")
-        return f"Đã đóng {app_name}."
     except OSError as e:
         logger.error("Không đóng được %s: %s", app_name, e)
-        raise RuntimeError(f"Không đóng được {app_name}.") from e
+        return _app_result(f"Không đóng được {app_name}.", "close_app", "failed",
+                           "handler_exception")
+    if code == 0:
+        return _app_result(f"Đã yêu cầu {app_name} đóng lại.", "close_app", "dispatched",
+                           "accepted_unverified", code, exe)
+    # 128 (taskkill) / 1 (pkill): không có tiến trình nào khớp (spec §13).
+    reason = "target_not_found" if code in (128, 1) else "process_exit_nonzero"
+    return _app_result(f"Không đóng được {app_name} (mã lỗi {code}).", "close_app",
+                       "failed", reason, code, exe)

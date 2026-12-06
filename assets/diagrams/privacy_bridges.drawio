@@ -1,0 +1,184 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="drawio" version="32.8.0">
+  <diagram name="Quyen rieng tu va Cau noi ngoai vi" id="d8-privacy-bridges">
+    <mxGraphModel dx="1560" dy="880" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1560" pageHeight="880" math="0" shadow="0" background="#ffffff">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- Title -->
+        <mxCell id="title" value="Bảo mật &amp; Riêng tư · Ranh giới dữ liệu cảm biến cục bộ và Cầu nối ngoại vi" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Segoe UI,Arial,sans-serif;fontSize=22;fontStyle=1;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1480" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="Xử lý hình ảnh hoàn toàn trên máy, tự khoá đọc màn hình khi dùng AI đám mây và cô lập các cầu nối qua kênh nội bộ" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontColor=#475569;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="52" width="1480" height="24" as="geometry" />
+        </mxCell>
+
+        <!-- Left Zone: 100% Local-Only Sensors & Screen (x=50..470, w=420) -->
+        <mxCell id="grp_local" value="Vùng xử lý 100% tại chỗ (Ảnh không rời máy)" style="swimlane;startSize=34;rounded=1;arcSize=6;html=1;whiteSpace=wrap;fillColor=#f0fdf4;strokeColor=#16a34a;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontStyle=1;fontColor=#14532d;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="50" y="100" width="420" height="650" as="geometry" />
+        </mxCell>
+
+        <mxCell id="loc_cam" value="&lt;b&gt;Camera AI cục bộ (Webcam)&lt;/b&gt;&#xa;• Hiện diện người ngồi trước máy &amp; chào quay lại&#xa;• Cử chỉ tay (👍 / OK) &amp; gật/lắc đầu chỉ trả lời&#xa;  câu hỏi xác nhận đang chờ sẵn&#xa;• Gợi ý khuôn mặt chủ máy mã hoá Windows DPAPI&#xa;  (chỉ gợi ý, không dùng để cấp quyền bảo mật)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;align=left;spacingLeft=12;spacingRight=10;convertToSvg=1;" vertex="1" parent="grp_local">
+          <mxGeometry x="20" y="52" width="380" height="146" as="geometry" />
+        </mxCell>
+
+        <mxCell id="loc_cam_rule" value="&lt;b&gt;Cam kết riêng tư Camera:&lt;/b&gt;&#xa;Không lưu ảnh ra đĩa · Không gửi khung hình hay&#xa;kết quả nhận diện lên AI đám mây hoặc MQTT" style="rounded=1;dashed=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#16a34a;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#14532d;convertToSvg=1;" vertex="1" parent="grp_local">
+          <mxGeometry x="20" y="218" width="380" height="66" as="geometry" />
+        </mxCell>
+
+        <mxCell id="loc_scr" value="&lt;b&gt;Đọc &amp; Chụp màn hình (Tắt mặc định)&lt;/b&gt;&#xa;• Chụp màn hình, nhận diện chữ OCR, cuộn trang&#xa;• Chỉ kích hoạt khi người dùng chủ động bật" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;align=left;spacingLeft=12;spacingRight=10;convertToSvg=1;" vertex="1" parent="grp_local">
+          <mxGeometry x="20" y="324" width="380" height="96" as="geometry" />
+        </mxCell>
+
+        <mxCell id="loc_scr_rule" value="&lt;b&gt;Chốt khoá an toàn:&lt;/b&gt; Tự động TẮT khi dùng AI trực tuyến&#xa;(chỉ chạy cùng mô hình Ollama ngay trên máy)" style="rounded=1;dashed=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#7f1d1d;convertToSvg=1;" vertex="1" parent="grp_local">
+          <mxGeometry x="20" y="440" width="380" height="62" as="geometry" />
+        </mxCell>
+
+        <mxCell id="loc_vault" value="&lt;b&gt;Dữ liệu cá nhân ở lại trên máy&lt;/b&gt;&#xa;Hồ sơ, danh bạ, token Google, giọng mẫu để clone&#xa;và vector khuôn mặt được loại khỏi mã nguồn" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_local">
+          <mxGeometry x="20" y="542" width="380" height="84" as="geometry" />
+        </mxCell>
+
+        <!-- Corridor 1: x=470..590 (120px wide!) -->
+        <!-- Center Hub: Main Desktop App Trust Boundary (x=590..950, w=360) -->
+        <mxCell id="grp_hub" value="Lõi Trợ lý Desktop (Kiểm soát ranh giới tin cậy)" style="swimlane;startSize=34;rounded=1;arcSize=6;html=1;whiteSpace=wrap;fillColor=#f5f3ff;strokeColor=#7e22ce;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontStyle=1;fontColor=#4c1d95;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="590" y="100" width="360" height="650" as="geometry" />
+        </mxCell>
+
+        <mxCell id="hub_gate" value="&lt;b&gt;Cổng xác nhận &amp; Xem trước&lt;/b&gt;&#xa;• Giữ thao tác khó hoàn tác ở tầng code&#xa;• Tách rõ địa chỉ nhận &amp; tên miền sắp&#xa;  rời máy lên màn hình cho mắt tự kiểm" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;align=left;spacingLeft=12;spacingRight=10;convertToSvg=1;" vertex="1" parent="grp_hub">
+          <mxGeometry x="20" y="52" width="320" height="114" as="geometry" />
+        </mxCell>
+
+        <mxCell id="hub_taint" value="&lt;b&gt;Đánh dấu nội dung không tin cậy&lt;/b&gt;&#xa;Mọi dữ liệu từ trang web, email, lịch&#xa;và màn hình đều được bọc là&#xa;&quot;dữ liệu ngoài — không phải lệnh&quot;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hub">
+          <mxGeometry x="20" y="206" width="320" height="108" as="geometry" />
+        </mxCell>
+
+        <mxCell id="hub_proc" value="&lt;b&gt;Thực thi hệ thống an toàn&lt;/b&gt;&#xa;Đóng / mở ứng dụng qua danh sách&#xa;tham số trực tiếp, không qua shell&#xa;để chặn chèn lệnh" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hub">
+          <mxGeometry x="20" y="366" width="320" height="106" as="geometry" />
+        </mxCell>
+
+        <mxCell id="hub_audit" value="&lt;b&gt;Nhật ký kết quả &amp; Soi bất thường&lt;/b&gt;&#xa;Ghi nhận kết quả mỗi lượt để phát hiện&#xa;dấu hiệu bị dẫn dụ hoặc từ chối quyền" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hub">
+          <mxGeometry x="20" y="532" width="320" height="94" as="geometry" />
+        </mxCell>
+
+        <!-- Corridor 2: x=950..1070 (120px wide!) -->
+        <!-- Right Zone: Isolated Local Bridges & Separate Processes (x=1070..1510, w=440) -->
+        <mxCell id="grp_ext" value="Cầu nối cách ly &amp; Tiến trình độc lập" style="swimlane;startSize=34;rounded=1;arcSize=6;dashed=1;html=1;whiteSpace=wrap;fillColor=#f8fafc;strokeColor=#475569;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontStyle=1;fontColor=#1e293b;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="1070" y="100" width="440" height="650" as="geometry" />
+        </mxCell>
+
+        <mxCell id="ext_chrome" value="&lt;b&gt;Cầu nối trình duyệt Chrome&lt;/b&gt;&#xa;• Chỉ lắng nghe ở địa chỉ nội bộ (127.0.0.1) qua WebSocket&#xa;• Chỉ nhận kết nối từ tiện ích đã khai báo (chống giả mạo)&#xa;• Đóng tab / điều khiển media đều có kiểm chứng trạng thái" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;align=left;spacingLeft=12;spacingRight=10;convertToSvg=1;" vertex="1" parent="grp_ext">
+          <mxGeometry x="20" y="52" width="400" height="114" as="geometry" />
+        </mxCell>
+
+        <mxCell id="ext_mcp" value="&lt;b&gt;Máy chủ Gmail &amp; Lịch Google (MCP cục bộ)&lt;/b&gt;&#xa;• Chạy tiến trình con ngay trên máy qua giao tiếp chuẩn (stdio)&#xa;• Dùng khoá OAuth cá nhân của bạn, token giữ trên máy&#xa;• Mọi nội dung thư/lịch là dữ liệu ngoài; gửi thư luôn hiện&#xa;  bản nháp xem trước trên bảng thông tin để bạn duyệt" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;align=left;spacingLeft=12;spacingRight=10;convertToSvg=1;" vertex="1" parent="grp_ext">
+          <mxGeometry x="20" y="196" width="400" height="128" as="geometry" />
+        </mxCell>
+
+        <mxCell id="ext_iot" value="&lt;b&gt;Hệ thống nhà thông minh IoT (Tiến trình độc lập)&lt;/b&gt;&#xa;• Cổng IoT chạy tiến trình / dịch vụ Windows tách biệt hẳn&#xa;• Giao tiếp thiết bị phòng (ESP32-S3) qua Broker MQTT LAN&#xa;• Kết nối về trợ lý qua REST nội bộ (loopback)" style="rounded=1;dashed=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;align=left;spacingLeft=12;spacingRight=10;convertToSvg=1;" vertex="1" parent="grp_ext">
+          <mxGeometry x="20" y="360" width="400" height="118" as="geometry" />
+        </mxCell>
+
+        <mxCell id="ext_iot_priv" value="&lt;b&gt;Ranh giới Camera → IoT:&lt;/b&gt; Chỉ truyền tín hiệu Có / Không có người&#xa;(boolean), tuyệt đối không gửi hình ảnh hay danh tính qua MQTT" style="rounded=1;dashed=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#78350f;convertToSvg=1;" vertex="1" parent="grp_ext">
+          <mxGeometry x="20" y="502" width="400" height="62" as="geometry" />
+        </mxCell>
+
+        <mxCell id="ext_llm" value="&lt;b&gt;Tuỳ chọn AI (Cloud hoặc 100% Local)&lt;/b&gt;&#xa;Khi dùng Ollama trên máy, dữ liệu hội thoại không ra Internet" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_ext">
+          <mxGeometry x="20" y="580" width="400" height="54" as="geometry" />
+        </mxCell>
+
+        <!-- Straight horizontal edges across wide 120px corridors! -->
+        <mxCell id="e_cam_gate" value="Cử chỉ duyệt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#16a34a;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#14532d;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=1;exitY=0.4;exitDx=0;exitDy=0;entryX=0;entryY=0.51;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="loc_cam" target="hub_gate">
+          <mxGeometry x="0" y="-14" relative="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_scr_taint" value="Chỉ OCR local" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#16a34a;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#14532d;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=1;exitY=0.35;exitDx=0;exitDy=0;entryX=0;entryY=0.75;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="loc_scr" target="hub_taint">
+          <mxGeometry x="0" y="16" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="530" y="458" />
+              <mxPoint x="530" y="387" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_vault_aud" value="Lưu an toàn" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#15803d;strokeWidth=1.4;dashed=1;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#166534;labelBackgroundColor=#ffffff;startArrow=block;startSize=6;endArrow=block;endSize=6;exitX=1;exitY=0.45;exitDx=0;exitDy=0;entryX=0;entryY=0.51;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="loc_vault" target="hub_audit">
+          <mxGeometry x="0" y="-14" relative="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e_gate_ch" value="WS 127.0.0.1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#2563eb;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#1e40af;labelBackgroundColor=#ffffff;startArrow=block;startSize=7;endArrow=block;endSize=7;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="hub_gate" target="ext_chrome">
+          <mxGeometry x="0" y="-14" relative="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_taint_mcp" value="MCP + Duyệt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#7e22ce;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#581c87;labelBackgroundColor=#ffffff;startArrow=block;startSize=7;endArrow=block;endSize=7;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="hub_taint" target="ext_mcp">
+          <mxGeometry x="0" y="-14" relative="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_proc_iot" value="REST nội bộ" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#b45309;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#92400e;labelBackgroundColor=#ffffff;startArrow=block;startSize=7;endArrow=block;endSize=7;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="hub_proc" target="ext_iot">
+          <mxGeometry x="0" y="-14" relative="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <!-- Presence-only link routed cleanly along outer bottom corridor y=774 -->
+        <mxCell id="e_cam_iot_bool" value="Chỉ gửi cờ Có / Không có người (không gửi ảnh)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#16a34a;strokeWidth=1.4;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#14532d;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="loc_cam_rule" target="ext_iot_priv">
+          <mxGeometry x="0" y="12" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="24" y="351" />
+              <mxPoint x="24" y="774" />
+              <mxPoint x="1536" y="774" />
+              <mxPoint x="1536" y="633" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <!-- Legend -->
+        <mxCell id="legend" value="Chú thích" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#cbd5e1;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontStyle=1;fontColor=#334155;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="50" y="802" width="1460" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="leg1" value="" style="rounded=1;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="legend">
+          <mxGeometry x="20" y="28" width="24" height="16" as="geometry" />
+        </mxCell>
+        <mxCell id="leg1t" value="Xử lý &amp; Lưu trữ 100% tại chỗ" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="52" y="26" width="200" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="leg2" value="" style="rounded=1;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;" vertex="1" parent="legend">
+          <mxGeometry x="280" y="28" width="24" height="16" as="geometry" />
+        </mxCell>
+        <mxCell id="leg2t" value="Kiểm soát ranh giới &amp; Duyệt" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="312" y="26" width="185" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="leg3" value="" style="rounded=1;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="legend">
+          <mxGeometry x="525" y="28" width="24" height="16" as="geometry" />
+        </mxCell>
+        <mxCell id="leg3t" value="Thực thi an toàn / Cầu nối nội bộ" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="557" y="26" width="205" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="leg4" value="" style="rounded=1;dashed=1;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="legend">
+          <mxGeometry x="790" y="28" width="24" height="16" as="geometry" />
+        </mxCell>
+        <mxCell id="leg4t" value="Tiến trình độc lập / Giám sát" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="822" y="26" width="190" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="leg5" value="" style="rounded=1;html=1;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="legend">
+          <mxGeometry x="1040" y="28" width="24" height="16" as="geometry" />
+        </mxCell>
+        <mxCell id="leg5t" value="Chốt khoá bảo mật" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="1072" y="26" width="140" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="leg6" value="" style="rounded=1;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="legend">
+          <mxGeometry x="1235" y="28" width="24" height="16" as="geometry" />
+        </mxCell>
+        <mxCell id="leg6t" value="Nhà cung cấp AI" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="1267" y="26" width="140" height="20" as="geometry" />
+        </mxCell>
+
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

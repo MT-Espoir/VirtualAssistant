@@ -81,6 +81,11 @@ def test_specs_khop_anh_chup_truoc_refactor():
     byte với bản gốc thay vì "chạy thử thấy ổn". Đổi tức là đã lỡ tay đụng vào hành vi —
     hoặc thứ tự nạp feature vừa xê dịch.
 
+    CẬP NHẬT (2026-12-04): tích hợp Context-Aware Scheduling Core thêm `smart_schedule`
+    vào feature `schedule` (58 -> 59 tool) và rút gọn mô tả các tool trong `schedule`
+    và `task` để giữ tổng payload catalog trong ngân sách. Các nhóm tool đứng trước
+    và sau không đổi schema/thứ tự ngoài 2 feature này.
+
     CẬP NHẬT R0.3 (2026-10-13): chỉ mô tả `browser_close_tab` đổi để phản ánh câu hỏi
     tabId/domain và tập tab đã duyệt. Kiểm diff trước cập nhật: số tool, thứ tự và schema
     giữ nguyên; không thêm capability/ticket hoặc quyền xác nhận vào schema của model.

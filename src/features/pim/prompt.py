@@ -7,6 +7,12 @@ Hai hằng ở đây phục vụ hai lượt LLM khác nhau — xem chú thích 
 
 CASE_PIM = (
     'Yêu cầu về LỊCH, EMAIL hoặc DANH BẠ (qua công cụ MCP của Google + sổ danh bạ cục bộ).\n'
+    'XEM LỊCH TRÌNH (hôm nay / ngày cụ thể / sắp tới): nếu cả công cụ Google Calendar '
+    '(gws_calendar_today, gws_calendar_upcoming) VÀ công cụ lịch nội bộ (smart_schedule) đều '
+    'khả dụng, HÃY KIỂM TRA CẢ HAI nguồn để trả lời đầy đủ. Nếu Google Calendar báo lỗi '
+    '(chưa kết nối, hết hạn OAuth, timeout, remote_error...) hoặc trống, TUYỆT ĐỐI KHÔNG dừng '
+    'lại — vẫn phải gọi smart_schedule(intent="list_schedule", ...) để kiểm tra lịch nội bộ, '
+    'rồi báo kết quả nội bộ kèm ghi chú ngắn rằng Google Calendar hiện chưa lấy được.\n'
     'GIẢI TÊN NGƯỜI NHẬN: nếu người dùng nói TÊN thay vì địa chỉ email (vd "gửi cho sếp"), '
     'TRƯỚC KHI soạn/gửi hãy tra địa chỉ: gọi gws_contacts_search (Google Contacts) TRƯỚC; '
     'nếu không có kết quả thì gọi find_contact (sổ cục bộ). Không thấy ở cả hai -> HỎI LẠI '
@@ -37,4 +43,4 @@ CASE_PIM = (
 
 # Dòng mô tả case gửi cho BỘ PHÂN LOẠI (prompt ROUTER), khác `CASE_*` ở trên là
 # chỉ dẫn gửi cho lượt LÀM VIỆC. Hai vai trò khác nhau nên tách hẳn hai hằng.
-ROUTER_HINT = "- pim: LỊCH (Google Calendar — 'lịch hôm nay có gì'), EMAIL (đọc/tóm tắt/SOẠN/GỬI Gmail — 'có email mới không', 'gửi mail cho...', 'soạn mail...') và DANH BẠ/LIÊN HỆ (lưu/tra email theo tên — 'lưu liên hệ sếp là...', 'email của X là gì', 'danh bạ có ai'). LƯU Ý: 'lịch Google/sự kiện/email/liên hệ' = pim; còn 'nhắc tôi.../hẹn giờ' nội bộ = schedule"
+ROUTER_HINT = "- pim: LỊCH Google (gws_calendar_*), EMAIL (Gmail) và DANH BẠ. 'lịch Google/email/liên hệ' = pim; hẹn/lịch nội bộ = schedule; hỏi chung 'lịch hôm nay/sắp tới có gì' cần cả 2 nguồn = general"

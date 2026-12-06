@@ -147,6 +147,8 @@ COVERAGE_CASES = [
     # schedule / browser / screen
     {"id": "cov-cancel-reminder", "text": "huỷ lịch nhắc họp lúc 3 giờ chiều",
      "expect": ["cancel_reminder"], "case": "schedule"},
+    {"id": "cov-smart-schedule", "text": "dời lịch đi cà phê sang chiều thứ Sáu tuần sau",
+     "expect": ["smart_schedule"], "case": "schedule"},
     {"id": "cov-close-tab", "text": "đóng tab trình duyệt hiện tại",
      "expect": ["browser_close_tab"], "case": "browser"},
     {"id": "cov-reuse-tab", "text": "mở GitHub, nếu đã có tab thì dùng lại tab đó",

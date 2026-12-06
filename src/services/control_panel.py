@@ -16,6 +16,7 @@ FLAG_GROUPS = {
         "MCP_ENABLED": "Kết nối lịch và email qua MCP",
         "PROACTIVE_ENABLED": "Bản tin sáng và cảnh báo pin",
         "DATA_DATABASE_ENABLED": "Kho dữ liệu SQLite",
+        "TASK_OUTCOMES_ENABLED": "Ghi kết quả việc (không lưu lời nói)",
         "RESEARCH_CACHE_ENABLED": "Bộ nhớ đệm nghiên cứu",
         "DEBUG_PANEL_ENABLED": "Bảng chẩn đoán",
     },
@@ -92,7 +93,8 @@ def validate_threshold(value):
 
 
 class SystemControls:
-    def __init__(self, report, camera=None, store=controls, apply_live=None, iot=None):
+    def __init__(self, report, camera=None, store=controls, apply_live=None, iot=None,
+                 browser=None):
         from features.catalog import FEATURES
         from features.iot.settings import settings
         self.store, self.camera, self.apply_live = store, camera, apply_live
@@ -107,6 +109,7 @@ class SystemControls:
         self._session_debug = self.defaults["DEBUG_PANEL_ENABLED"]
         self.defaults["IOT_AUTO_ON_TEMPERATURE_C"] = settings.auto_on_temperature_c
         self.iot = iot
+        self.browser = browser
         self._gateway = None
         self._gateway_error = None
         self._gateway_lock = threading.Lock()
@@ -175,10 +178,27 @@ class SystemControls:
                     row["enabled"] = camera_diagnostics["emotion"]["enabled"]
         with self._gateway_lock:
             gateway, gateway_error = self._gateway, self._gateway_error
+        browser = None
+        if self.browser is not None and hasattr(self.browser, "profiles_snapshot"):
+            browser = {"profiles": self.browser.profiles_snapshot(),
+                       "status": self.browser.connection_status}
         return {"rows": rows, "threshold": values.get("IOT_AUTO_ON_TEMPERATURE_C", self.defaults["IOT_AUTO_ON_TEMPERATURE_C"]),
                 "restart_required": any(row["pending"] for row in rows), "camera": camera,
                 "camera_diagnostics": camera_diagnostics,
-                "gateway": gateway, "gateway_error": gateway_error}
+                "gateway": gateway, "gateway_error": gateway_error, "browser": browser}
+
+    def browser_select(self, profile_id):
+        """Người dùng chọn profile Chrome được điều khiển (R2.1)."""
+        if self.browser is None:
+            raise RuntimeError("Cầu nối Chrome đang tắt")
+        self.browser.select_profile(profile_id)
+        return self.snapshot()
+
+    def browser_alias(self, profile_id, alias):
+        if self.browser is None:
+            raise RuntimeError("Cầu nối Chrome đang tắt")
+        self.browser.set_profile_alias(profile_id, alias)
+        return self.snapshot()
 
     def set(self, key, enabled):
         known = key in {k for flags in FLAG_GROUPS.values() for k in flags} or key in {"feature." + f.name for f in self.features}

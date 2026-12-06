@@ -47,177 +47,179 @@ Embedding là dữ liệu nhạy cảm có thể liên kết danh tính, dù kh�
 
 Face Auth v1 hiện lưu ciphertext bằng DPAPI `CurrentUser`, ACL theo SID và không lưu ảnh enrol. Đây là bảo vệ local cho ứng dụng cá nhân, không phải ranh giới bảo mật trước process/malware chạy dưới cùng Windows user; mất khả năng giải mã thì yêu cầu enrol lại, không fallback plaintext. Khi thay runtime/installer/Windows profile, cần giữ kiểm tra compatibility như release gate. Microsoft mô tả `CurrentUser` gắn dữ liệu với cùng user; scope `LocalMachine` cho phép user khác trên máy giải mã. Xem [DPAPI .NET guide](https://learn.microsoft.com/en-us/dotnet/standard/security/how-to-use-data-protection), [DataProtectionScope](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.dataprotectionscope) và [CryptProtectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata).
 
-## 3. Trust boundaries và luồng được phép
+## 3. Ranh giới tin cậy và luồng được phép
 
 ```mermaid
 flowchart LR
-    W[Webcam hardware]
-    CAP[Capture + bounded in-memory frames]
-    V[Local vision workers]
-    UI[Local Alice UI / AssistantBus]
-    COORD[ReturnCoordinator in memory]
-    DESK[Existing desktop SALM ReturnEvent]
-    LOCAL[Local camera greeting]
-    CAM_POLICY[Camera text adapter + durable quota]
-    AUTH[Local enrollment/template store]
-    GW[127.0.0.1 IoT Gateway]
-    DESK_POLICY[Existing desktop welcome policy]
-    LLM[LLM providers]
-    NET[Network / cloud]
+    W[Phần cứng webcam]
+    CAP[Capture + frame giới hạn trong memory]
+    V[Vision worker local]
+    UI[UI Alice local / AssistantBus]
+    COORD[ReturnCoordinator trong memory]
+    DESK[SALM ReturnEvent desktop hiện có]
+    LOCAL[Lời chào camera local]
+    CAM_POLICY[Adapter text camera + quota bền]
+    AUTH[Kho enrollment/template local]
+    GW[IoT Gateway 127.0.0.1]
+    DESK_POLICY[Chính sách lời chào desktop hiện có]
+    LLM[Nhà cung cấp LLM]
+    NET[Mạng / cloud]
 
     W --> CAP --> V
-    V -->|typed local observations| UI
-    V -->|auth template only when opted in| AUTH
-    V -->|presence boolean + room + confidence| GW
-    V -->|future: near candidate only| COORD
+    V -->|observation local có kiểu| UI
+    V -->|template auth chỉ khi opt-in| AUTH
+    V -->|presence boolean + phòng + confidence| GW
+    V -->|tương lai: chỉ near candidate| COORD
     DESK --> COORD
-    COORD -->|camera local mode| LOCAL
-    COORD -->|camera llm mode| CAM_POLICY
-    CAM_POLICY -->|bounded generic greeting text| LLM
-    CAM_POLICY -->|denied or failed| LOCAL
-    COORD -->|desktop source| DESK_POLICY
-    DESK_POLICY -->|when configured| LLM
-    CAP -. no frame path .-> LLM
-    CAP -. no frame path .-> NET
-    V -. no embeddings, emotion or gestures .-> GW
+    COORD -->|mode camera local| LOCAL
+    COORD -->|mode camera llm| CAM_POLICY
+    CAM_POLICY -->|text lời chào chung có giới hạn| LLM
+    CAM_POLICY -->|bị từ chối hoặc lỗi| LOCAL
+    COORD -->|nguồn desktop| DESK_POLICY
+    DESK_POLICY -->|khi được cấu hình| LLM
+    CAP -. không có đường frame .-> LLM
+    CAP -. không có đường frame .-> NET
+    V -. không embedding, emotion hay gesture .-> GW
 ```
 
-Allowed application outbound paths: presence through authenticated loopback IoT API, and owner-approved generic text greeting requests through the budgeted camera welcome adapter. IoT presence remains volatile under TTL and is not forwarded to MQTT/LAN/cloud. Reject frames/base64, crops, embeddings, identity, emotion and gesture in the camera IoT schema. The LLM text adapter receives no camera frame, score, proximity band, pose, camera ID, episode metadata or log; it sends only greeting contract/persona/address/kind/style. Desktop Return retains its existing policy. A vision-language query remains a separate user-triggered consent scope. [Google's MediaPipe API terms](https://developers.google.com/edge/mediapipe/legal/tos) state that image/video input stays on device, but the packaged API may contact Google and send usage/performance metrics. Examples listed by Google include inference/session counts, hardware performance, app ID, general media type and host system/version. A network request may also expose IP metadata under Google's privacy policy. This does not describe sending webcam images or using them to train a model; zero-network operation has not been established for this wheel.
+Ứng dụng chỉ có hai đường ra ngoài được phép: presence qua IoT API loopback có xác thực, và yêu cầu viết lời chào text chung chung (đã được chủ máy duyệt) qua adapter camera welcome có quota. Presence IoT vẫn volatile theo TTL và không được chuyển tiếp tới MQTT/LAN/cloud. Schema IoT của camera từ chối frame/base64, crop, embedding, danh tính, emotion và gesture. Adapter text LLM không nhận frame camera, score, proximity band, pose, camera ID, metadata episode hay log; nó chỉ gửi greeting contract/persona/cách xưng hô/kind/style. Desktop Return giữ chính sách hiện có. Truy vấn vision-language vẫn là một phạm vi đồng ý riêng do người dùng chủ động kích hoạt.
 
-Multi-camera note: only an explicitly selected local workstation-facing source may serve Face Auth/Emotion/Hand/Head/Workstation Return. Room-observation or future IP/RTSP camera does not inherit those permissions. Network camera support would add stream credentials, LAN metadata and reconnect behavior; it needs a separate review before implementation. The current application supports one webcam source, not a camera registry or network stream.
+[Điều khoản API MediaPipe của Google](https://developers.google.com/edge/mediapipe/legal/tos) nêu rằng đầu vào ảnh/video ở lại trên thiết bị, nhưng API đóng gói có thể liên hệ Google và gửi số liệu sử dụng/hiệu năng. Ví dụ Google liệt kê gồm số lần inference/phiên, hiệu năng phần cứng, app ID, loại media chung và hệ thống/phiên bản host. Request mạng cũng có thể làm lộ metadata IP theo chính sách riêng tư của Google. Điều khoản này không mô tả việc gửi ảnh webcam hay dùng ảnh để huấn luyện model; nhưng chưa xác lập được rằng wheel này hoạt động hoàn toàn không dùng mạng.
 
-## 4. Threat scenarios and controls
+Ghi chú nhiều camera: chỉ nguồn local hướng vào bàn làm việc được chọn tường minh mới được dùng cho Face Auth/Emotion/Hand/Head/Workstation Return. Camera quan sát phòng hoặc camera IP/RTSP trong tương lai không thừa hưởng các quyền đó. Hỗ trợ camera mạng sẽ kéo theo thông tin đăng nhập stream, metadata LAN và hành vi kết nối lại; cần review riêng trước khi hiện thực. Ứng dụng hiện chỉ hỗ trợ một nguồn webcam, chưa có registry camera hay stream mạng.
 
-| Threat/scenario | Impact | Required control |
+## 4. Kịch bản đe doạ và biện pháp kiểm soát
+
+| Mối đe doạ/kịch bản | Tác động | Biện pháp bắt buộc |
 |---|---|---|
-| User unaware webcam is active | Privacy surprise | Persistent camera indicator, named capability state, pause/disable; debug panel alone is not the active indicator |
-| Debug preview accidentally persisted or sent to logs | Image exposure | No file path/write method in preview API; one in-memory frame; hide clears UI/service frame; tests inspect no artifacts/network payload |
-| IoT client or future model gets raw frame | Data leak / interface creep | Typed allowlisted schemas; frames never enter AssistantBus/LLM/IoT; schema validation at consumer boundary |
-| Face spoof using photo/video/replay | Wrong profile suggestion or false security claim | For profile suggestion, communicate the limitation and retain manual profile choice; before any protected use, require liveness/challenge, attack testing, attempt limits and fallback |
-| Incorrect match or low quality | Wrong profile/action | Evaluate matching quality and retain manual choice for convenience scope; before protected use, approve FAR/FRR thresholds and prohibit high-impact action based solely on face |
-| Stolen embedding store | Biometric linkage | Per-user encrypted storage, restrictive ACL, no raw template in logs, delete and key-rotation behavior |
-| Malicious/changed model package | Code/data exfiltration | Pin dependencies/model checksums, explicit install source/license, no startup download, inspect update process |
+| Người dùng không biết webcam đang bật | Bất ngờ về riêng tư | Chỉ báo camera thường trực, trạng thái capability có tên, có pause/disable; riêng panel debug không được coi là chỉ báo hoạt động |
+| Preview debug vô tình được lưu hoặc ghi vào log | Lộ ảnh | API preview không có đường dẫn file/phương thức ghi; chỉ giữ một frame trong memory; ẩn panel xóa frame ở UI/service; test kiểm tra không có artifact/payload mạng |
+| Client IoT hoặc model tương lai nhận raw frame | Rò rỉ dữ liệu / giao diện phình dần | Schema có kiểu theo allowlist; frame không bao giờ vào AssistantBus/LLM/IoT; validate schema tại ranh giới consumer |
+| Giả mạo khuôn mặt bằng ảnh/video/phát lại | Gợi ý hồ sơ sai hoặc tuyên bố an ninh sai | Với gợi ý hồ sơ: nói rõ giới hạn và giữ lựa chọn hồ sơ thủ công; trước mọi mục đích bảo vệ: yêu cầu liveness/challenge, kiểm thử tấn công, giới hạn số lần thử và fallback |
+| Khớp sai hoặc chất lượng thấp | Sai hồ sơ/hành động | Đánh giá chất lượng matching và giữ lựa chọn thủ công cho phạm vi tiện ích; trước mục đích bảo vệ: duyệt ngưỡng FAR/FRR và cấm hành động tác động lớn chỉ dựa vào khuôn mặt |
+| Kho embedding bị đánh cắp | Liên kết sinh trắc học | Lưu mã hóa theo user, ACL chặt, không có template thô trong log, có hành vi xóa và xoay khóa |
+| Gói model độc hại/bị thay đổi | Thực thi code/rò rỉ dữ liệu | Pin checksum dependency/model, nguồn cài và license tường minh, không tải lúc khởi động, kiểm tra quy trình cập nhật |
 | Gesture false trigger | Có thể xác nhận nhầm pending action | Một tay, pose rõ, temporal debounce, chống lặp, cooldown, pause camera; cần QA ảnh/video và người khác trong khung |
-| Provider crash/hang | App degraded or unsafe stale output | Process/thread health, inference timeout, expiry, restart backoff; stale result becomes unknown |
-| Stale presence after camera loss | IoT automation continues incorrectly | Local state becomes unknown/unavailable; under the current boolean API, send `false` only to revoke stale positive state/fail closed. Current auto-on accepts only fresh `present=true`; false or expired presence blocks it and triggers no absence-based action. Future absence-based rules require `present/absent/unknown` states |
-| Shared PC/multiple people | Wrong enrollment or unexpected capture | Enrollment tied to owner account; make identity features disableable; decide whether non-enrolled people are ignored |
-| Expression label misread as mental-state truth | Inappropriate intervention | Use “expression estimate,” never infer mental health/intent, no automated care intervention by default |
-| Person passes behind or beside workstation | Unwanted “welcome back” | Only selected workstation-facing source; prior camera near and sustained trustworthy absence episode, local near ROI + dwell + minimum sample count + quality; unknown on ambiguity; don't call the person owner |
-| Face-size proxy is described as real distance | False claim that someone is close/within a safe perimeter | Emit only calibrated relative `near/far/unknown`; never use it as meter measurement or security boundary |
-| Camera/label flapping creates repeated proactive LLM calls | Unexpected API cost and repeated speech | Samples/logs cannot call LLM; one greeting attempt per episode; mode llm uses durable start-of-call quota (900s, 3/hour, 12/24h), one model without retries, local fallback |
-| New camera silently gains workstation AI permissions | Face/gesture results come from the wrong room/source | Separate `device_kind` from `role`; per-camera explicit capability allowlist; unknown role denies interactive features |
-| Camera log flood fills queue or blocks capture | Voice/UI latency and RAM growth | Bound/coalesce `AssistantBus._debug_q` at producer bus, not only panel; per-module log cadence, aggregated counters; no I/O/API work on capture thread |
+| Provider crash/treo | App suy giảm hoặc output cũ không an toàn | Theo dõi sức khỏe process/thread, timeout inference, hết hạn, restart có backoff; kết quả cũ trở thành unknown |
+| Presence cũ sau khi mất camera | Tự động hóa IoT tiếp tục sai | Trạng thái local thành unknown/unavailable; với API boolean hiện tại, chỉ gửi `false` để thu hồi trạng thái dương cũ/fail closed. Auto-on hiện chỉ nhận `present=true` còn mới; false hoặc presence hết hạn sẽ chặn nó và không kích hoạt hành động nào dựa trên vắng mặt. Quy tắc dựa trên vắng mặt trong tương lai cần trạng thái `present/absent/unknown` |
+| Máy dùng chung/nhiều người | Đăng ký nhầm hoặc capture ngoài ý muốn | Enrollment gắn với tài khoản chủ máy; tính năng danh tính tắt được; quyết định có bỏ qua người chưa đăng ký hay không |
+| Nhãn biểu cảm bị hiểu thành sự thật về trạng thái tinh thần | Can thiệp không phù hợp | Dùng cụm "ước lượng biểu cảm", không bao giờ suy ra sức khỏe tinh thần/ý định, mặc định không có can thiệp chăm sóc tự động |
+| Có người đi ngang phía sau hoặc bên cạnh bàn | "Chào mừng trở lại" ngoài ý muốn | Chỉ nguồn hướng bàn làm việc được chọn; cần camera đã ghi near trước đó và một episode vắng mặt đáng tin kéo dài, ROI near local + dwell + số mẫu tối thiểu + chất lượng; mơ hồ thì unknown; không gọi người đó là chủ máy |
+| Proxy kích thước mặt bị mô tả thành khoảng cách thật | Tuyên bố sai rằng ai đó ở gần/trong vùng an toàn | Chỉ phát `near/far/unknown` tương đối đã hiệu chỉnh; không bao giờ dùng làm số đo mét hay ranh giới an ninh |
+| Camera/nhãn dao động tạo ra lời gọi LLM chủ động lặp lại | Chi phí API bất ngờ và nói lặp | Mẫu/log không thể gọi LLM; mỗi episode một lần thử chào; mode llm dùng quota bền tính từ lúc bắt đầu gọi (900 giây, 3/giờ, 12/24 giờ), một model không retry, có fallback local |
+| Camera mới âm thầm có quyền AI workstation | Kết quả face/gesture đến từ sai phòng/nguồn | Tách `device_kind` khỏi `role`; allowlist capability tường minh theo từng camera; role chưa biết thì từ chối tính năng tương tác |
+| Log camera tràn queue hoặc chặn capture | Trễ voice/UI và tăng RAM | Giới hạn/gộp `AssistantBus._debug_q` ngay ở bus producer, không chỉ ở panel; nhịp log theo module, bộ đếm tổng hợp; không làm I/O/API trên thread capture |
 
-## 5. Consent and lifecycle
+## 5. Đồng ý và vòng đời dữ liệu
 
 ### Camera presence
 
-Current application starts `CameraService` when `CAMERA_ENABLED` is true, which currently defaults true. Before broadening camera use, make active state visible outside debug mode and expose pause/disable. Disabling camera stops capture and invalidates presence; local consumers report unavailable/unknown. Since the current IoT API accepts only a boolean, send `false` only to revoke prior positive state/fail closed; this is not evidence that the room is empty. Current auto-on is gated only by fresh `present=true`, so false/expiry blocks it and no absence-based action runs. Any future absence-based rule must first upgrade the contract to `present/absent/unknown`. The gateway holds state in volatile memory with TTL and currently does not forward it to MQTT/LAN/cloud. Hiding the debug panel stops preview encoding and clears the preview frame, but does not stop the camera.
+Ứng dụng hiện khởi động `CameraService` khi `CAMERA_ENABLED` là true, và mặc định hiện là true. Trước khi mở rộng việc dùng camera, trạng thái hoạt động phải nhìn thấy được ngoài chế độ debug và có pause/disable. Tắt camera sẽ dừng capture và vô hiệu presence; các consumer local báo unavailable/unknown. Vì IoT API hiện chỉ nhận boolean, chỉ gửi `false` để thu hồi trạng thái dương trước đó/fail closed; đây không phải bằng chứng phòng trống. Auto-on hiện chỉ được mở bởi `present=true` còn mới, nên false/hết hạn sẽ chặn nó và không có hành động nào dựa trên vắng mặt được chạy. Mọi quy tắc dựa trên vắng mặt trong tương lai phải nâng hợp đồng lên `present/absent/unknown` trước. Gateway giữ trạng thái trong memory volatile có TTL và hiện không chuyển tiếp tới MQTT/LAN/cloud. Ẩn panel debug dừng mã hóa preview và xóa frame preview, nhưng không dừng camera.
 
 ### Face Auth
 
-1. User enables Face Auth separately from webcam/presence.
-2. Enrollment screen explains model/local storage/purpose and asks explicit confirmation.
-3. Capture only enrollment samples needed for quality; show cancellation and camera-active state.
-4. Derive template locally; delete source crops immediately.
-5. Store template protected per OS user. No multi-user cloud sync or app logs.
-6. Provide separate “disable Face Auth” and “delete enrollment” controls. Disable stops inference and clears current suggestion but retains the encrypted template so the owner can explicitly re-enable; delete removes the encrypted record. Explain this distinction in UI.
-7. `unknown`, provider failure, and low-quality samples never map to the enrolled profile; no qualifying face returns `not_matched`. Liveness is not part of v1 profile suggestion.
+1. Người dùng bật Face Auth tách biệt với webcam/presence.
+2. Màn hình enrollment giải thích model, lưu trữ local, mục đích và yêu cầu xác nhận rõ ràng.
+3. Chỉ capture đủ mẫu enrollment cần cho chất lượng; hiện nút hủy và trạng thái camera đang bật.
+4. Tạo template ngay trên máy; xóa crop nguồn ngay lập tức.
+5. Lưu template được bảo vệ theo user OS. Không đồng bộ cloud nhiều người dùng, không ghi vào log ứng dụng.
+6. Có hai điều khiển riêng "tắt Face Auth" và "xóa enrollment". Tắt sẽ dừng inference và xóa gợi ý hiện tại nhưng giữ template đã mã hóa để chủ máy có thể bật lại; xóa sẽ loại bỏ bản ghi đã mã hóa. UI phải giải thích sự khác biệt này.
+7. `unknown`, lỗi provider và mẫu chất lượng thấp không bao giờ được map vào hồ sơ đã đăng ký; không có khuôn mặt đạt điều kiện thì trả `not_matched`. Liveness không thuộc gợi ý hồ sơ v1.
 
-Enrollment must not happen from routine camera presence frames without a separate user action. Profile-match attempts are not stored as an identity timeline by default; this convenience flow does not verify identity or protect assets/actions.
+Enrollment không được xảy ra từ frame presence thông thường mà không có thao tác riêng của người dùng. Mặc định các lần thử khớp hồ sơ không được lưu thành dòng thời gian danh tính; luồng tiện ích này không xác minh danh tính và không bảo vệ tài sản hay hành động nào.
 
 ### Emotion / expression
 
-Separate opt-in, with any Emotion toggle, health and result display confined to the debug panel. The ordinary Alice UI, avatar, HUD, notifications and voice do not display or act on expression estimates. v1 emits a short-lived diagnostic estimate only in that panel; labels must indicate uncertainty and include `unknown` for insufficient quality. It does not personalize behavior. No training, persistent retention or export of expression history; a bounded in-memory debug log may exist for the current session. The result cannot automatically change DND, care prompts, climate, reminders or other safety/business rules. Closing the debug panel does not create another display path.
+Opt-in riêng; mọi công tắc, trạng thái sức khỏe và hiển thị kết quả Emotion chỉ nằm trong panel debug. UI Alice thông thường, avatar, HUD, thông báo và giọng nói không hiển thị hay hành động theo ước lượng biểu cảm. v1 chỉ phát một ước lượng chẩn đoán ngắn hạn trong panel đó; nhãn phải thể hiện độ không chắc chắn và có `unknown` khi chất lượng không đủ. Nó không cá nhân hóa hành vi. Không huấn luyện, không lưu lâu dài hay xuất lịch sử biểu cảm; có thể có log debug giới hạn trong memory cho phiên hiện tại. Kết quả không thể tự động đổi DND, lời nhắc chăm sóc, điều hòa, nhắc việc hay quy tắc an toàn/nghiệp vụ khác. Đóng panel debug không tạo ra đường hiển thị nào khác.
 
 ### Gesture
 
-Gesture processing runs by default whenever camera capture is active, including while Alice is minimized. Camera pause/stop ends inference. Frames and landmarks remain local and transient. Only thumbs-up and OK are accepted. Either pose confirms an action that was already pending before detection via the same `agent.confirm_pending("yes")` path as voice/UI; thumbs-up also updates in-memory persona mood as praise. A gesture cannot create a new command. This always-on policy means another visible hand or image/video could confirm a pending action; do not treat Face Auth suggestion as security proof. Review accidental triggers on the target webcam before relying on this input for consequential actions.
+Xử lý gesture mặc định chạy mỗi khi camera đang capture, kể cả khi Alice thu nhỏ. Pause/stop camera sẽ kết thúc inference. Frame và landmark ở lại trên máy và chỉ tồn tại tạm thời. Chỉ chấp nhận thumbs-up và OK. Cả hai pose xác nhận một hành động đã chờ sẵn trước khi phát hiện, qua cùng đường `agent.confirm_pending("yes")` như voice/UI; thumbs-up còn cập nhật mood persona trong memory như một lời khen. Gesture không thể tạo lệnh mới. Chính sách luôn bật này nghĩa là một bàn tay khác hoặc ảnh/video trong khung hình có thể xác nhận hành động đang chờ; đừng coi gợi ý Face Auth là bằng chứng an ninh. Cần review các lần kích hoạt nhầm trên webcam đích trước khi dựa vào kiểu nhập này cho hành động có hậu quả.
 
-### Proximity and Workstation Return (shadow code, activation future)
+### Proximity và Workstation Return (đã có code shadow, kích hoạt ở tương lai)
 
-Only workstation-facing local camera may estimate proximity. Result is a relative `near/far/unknown` band, tied to per-camera calibration; no physical meters or security distance. Reuse the presence detector bounding box; do not open a separate detector for this. Unknown calibration, stale frames, low quality, multiple faces, obstruction, lighting/pose instability yield `unknown`; unknown is never absence or far. Resolution/zoom/model changes can invalidate calibration automatically. Physical camera relocation cannot reliably be detected from metadata and requires manual recalibration or conservative drift handling. Calibration stores only thresholds/version/source metadata, not frames.
+Chỉ camera local hướng vào bàn làm việc mới được ước lượng proximity. Kết quả là vùng tương đối `near/far/unknown`, gắn với hiệu chỉnh của từng camera; không phải mét vật lý hay khoảng cách an ninh. Dùng lại bounding box của detector presence; không mở detector riêng cho việc này. Chưa hiệu chỉnh, frame cũ, chất lượng thấp, nhiều khuôn mặt, bị che, ánh sáng/tư thế không ổn định đều cho `unknown`; unknown không bao giờ được hiểu là vắng mặt hay far. Thay đổi độ phân giải/zoom/model có thể tự động vô hiệu hiệu chỉnh. Việc dời camera vật lý không phát hiện tin cậy được từ metadata nên cần hiệu chỉnh lại thủ công hoặc xử lý drift thận trọng. Hiệu chỉnh chỉ lưu ngưỡng/phiên bản/metadata nguồn, không lưu frame.
 
-`workstation_near_candidate` is local ephemeral evidence, not identity and not a greeting. To recognize sitting before keyboard input, a camera absence episode must observe prior `near`, sustained trustworthy `far` or healthy `no_face`, then new stable `near`; camera startup, pause, reconnect, blur and `unknown` do not count as absence. A `no_face` episode is weak evidence and needs healthy frame quality plus no recent desktop interaction. Camera alone does not identify an owner. ReturnCoordinator merges camera and desktop events by absence episode, uses lock/suspend as veto, and does not modify SALM presence, clock, care or IoT. If camera fails, current desktop-only SALM behavior continues. Candidate remains in RAM/debug only; existing desktop ReturnEvent continues to be persisted by SALM. This feature must not warn, alert, monitor strangers or trigger public-space security action; that is explicitly outside present scope.
+`workstation_near_candidate` là bằng chứng local tạm thời, không phải danh tính và không phải lời chào. Để nhận ra việc ngồi xuống trước khi có thao tác bàn phím, một episode vắng mặt của camera phải ghi nhận `near` trước đó, rồi `far` đáng tin kéo dài hoặc `no_face` với frame tốt, rồi `near` ổn định mới; khởi động camera, pause, kết nối lại, mờ và `unknown` không tính là vắng mặt. Episode `no_face` là bằng chứng yếu, cần chất lượng frame tốt và không có tương tác desktop gần đây. Riêng camera không xác định được chủ máy. ReturnCoordinator gộp sự kiện camera và desktop theo episode vắng mặt, dùng lock/suspend làm quyền phủ quyết, và không sửa presence, clock, care của SALM hay IoT. Nếu camera lỗi, hành vi SALM chỉ dựa trên desktop như hiện tại vẫn tiếp tục. Candidate chỉ nằm trong RAM/debug; ReturnEvent desktop hiện có vẫn được SALM lưu. Tính năng này không được cảnh báo, báo động, theo dõi người lạ hay kích hoạt hành động an ninh nơi công cộng; những việc đó nằm ngoài phạm vi hiện tại một cách tường minh.
 
-### Head gestures (shadow code, confirmation opt-in)
+### Cử chỉ đầu (đã có code shadow, xác nhận là opt-in)
 
-Head pose/landmarks remain local and transient. Only a fully classified nod/shake sequence can emit an allowlisted `yes`/`no` result, and only if a matching pending confirmation began before the head motion. A shared visual-confirmation arbiter checks head/hand results under the same pending-ID/pose-time/lock policy; conflicting yes/no in a short window are both discarded before side effects. The event is consumed once and discarded on pending mismatch/expiry. Blur, occlusion, ambiguous motion, no pending action, camera pause or unknown role do nothing. A head gesture never creates an Agent request, tool call or security alert. Gesture feature labels/status are diagnostics only in the CAMERA debug panel.
+Head pose/landmark ở lại trên máy và chỉ tồn tại tạm thời. Chỉ một chuỗi gật/lắc được phân loại đầy đủ mới phát ra kết quả `yes`/`no` trong allowlist, và chỉ khi có pending confirmation tương ứng bắt đầu trước chuyển động đầu. Một arbiter xác nhận thị giác dùng chung kiểm tra kết quả đầu/tay theo cùng chính sách pending-ID/thời điểm pose/lock; yes/no trái nhau trong cửa sổ ngắn đều bị bỏ trước khi có tác dụng phụ. Sự kiện chỉ được dùng một lần và bị bỏ khi pending không khớp hoặc hết hạn. Mờ, bị che, chuyển động mơ hồ, không có hành động đang chờ, camera pause hoặc role không rõ đều không làm gì. Cử chỉ đầu không bao giờ tạo request Agent, tool call hay cảnh báo an ninh. Nhãn/trạng thái tính năng gesture chỉ là chẩn đoán trong panel debug CAMERA.
 
-### Camera events and LLM budget (owner-approved integration)
+### Sự kiện camera và quota LLM (tích hợp đã được chủ máy duyệt)
 
-No sample, score/label change, debug log or model error calls LLM. An accepted camera Return episode may use mode `llm`, approved on 2026-09-28, to request generic greeting text through a separate client and durable SQLite quota. Commit the attempt before calling; include failure/timeout, never refund/retry, and keep quota across restart. Defaults: 900s minimum interval, 3 attempts/hour and 12/24h; configuration can only tighten these limits. Reject unavailable storage or clock rollback. One in flight and a 5s default deadline are independent controls. Send only the greeting contract, existing persona, sanitized address form, kind and style; never send observations, logs or episode/source metadata. Desktop ReturnEvent keeps its policy. This is a camera welcome call limit, not a financial cap for all Alice APIs. See [integration design](camera_llm_integration.md).
+Không mẫu, thay đổi score/nhãn, log debug hay lỗi model nào được gọi LLM. Một episode camera Return được chấp nhận có thể dùng mode `llm`, được duyệt ngày 2026-09-28, để yêu cầu text lời chào chung chung qua client riêng và quota SQLite bền. Ghi nhận lần thử trước khi gọi; tính cả lỗi/timeout, không bao giờ hoàn lại hay retry, và giữ quota qua restart. Mặc định: tối thiểu 900 giây giữa hai lần, 3 lần thử/giờ và 12 lần/24 giờ; cấu hình chỉ được siết chặt hơn các giới hạn này. Từ chối khi storage không khả dụng hoặc đồng hồ bị lùi. Chỉ một lời gọi chạy cùng lúc và deadline mặc định 5 giây là hai kiểm soát độc lập. Chỉ gửi greeting contract, persona hiện có, cách xưng hô đã làm sạch, kind và style; không bao giờ gửi observation, log hay metadata episode/nguồn. ReturnEvent desktop giữ chính sách của nó. Đây là giới hạn lời gọi camera welcome, không phải trần chi phí cho mọi API của Alice. Xem [thiết kế tích hợp](camera_llm_integration.md).
 
-## 6. Logging and diagnostics policy
+## 6. Chính sách log và chẩn đoán
 
-Permitted fields: camera/module state, camera index alias or local camera ID, role if configured, frame sequence, dimensions, sample/inference time, dropped frame count, detector/model identifier/version, counts, confidence band, event status/error code and timestamps. For future proximity/head diagnostics, log the allowlisted band/label/quality and event rejection reason, not underlying box coordinates, face-size trajectory or landmark values. Avoid raw device serial, stream address and credentials.
+Các trường được phép: trạng thái camera/module, alias index camera hoặc ID camera local, role nếu đã cấu hình, số thứ tự frame, kích thước, thời gian lấy mẫu/inference, số frame bị bỏ, định danh/phiên bản detector/model, bộ đếm, dải confidence, trạng thái sự kiện/mã lỗi và timestamp. Với chẩn đoán proximity/cử chỉ đầu trong tương lai, chỉ ghi band/nhãn/chất lượng trong allowlist và lý do từ chối sự kiện, không ghi tọa độ box, quỹ đạo kích thước mặt hay giá trị landmark bên dưới. Tránh ghi serial thiết bị thô, địa chỉ stream và thông tin đăng nhập.
 
-Never log: frame bytes, image paths, crops, embeddings, enrollment samples, subject name, exact auth score or free-form emotion narrative. If exact score is needed for developer debugging, require a separate local-only debug flag and redact it from persistent logs; default panel uses bounded/rounded details.
+Không bao giờ ghi log: bytes frame, đường dẫn ảnh, crop, embedding, mẫu enrollment, tên đối tượng, score auth chính xác hay mô tả cảm xúc tự do. Nếu cần score chính xác để debug khi phát triển, phải có cờ debug riêng chỉ chạy local và che nó khỏi log lâu dài; panel mặc định dùng chi tiết đã giới hạn/làm tròn.
 
-Debug panel `clear` clears visible log text. Hide preview clears image reference. Emotion result/state/error logs travel through the in-memory debug event queue to the debug panel, whose visible text is bounded; the producer `AssistantBus._debug_q` is now bounded to 1024 event with a dropped counter and priority for errors/state transitions. Camera diagnostics are never written to normal application log files, console, user-memory, activity history, MQTT, SALM, or the ordinary UI. Diagnostic logs are operational metadata, never API triggers. Desktop SALM `ReturnEvent` persistence is a separate existing path.
+`clear` trên panel debug xóa text log đang hiển thị. Ẩn preview xóa tham chiếu ảnh. Log kết quả/trạng thái/lỗi Emotion đi qua queue sự kiện debug trong memory tới panel debug, nơi text hiển thị có giới hạn; queue producer `AssistantBus._debug_q` hiện giới hạn 1024 event, có bộ đếm số bị bỏ và ưu tiên lỗi/chuyển trạng thái. Chẩn đoán camera không bao giờ được ghi vào file log ứng dụng thông thường, console, user-memory, lịch sử hoạt động, MQTT, SALM hay UI thông thường. Log chẩn đoán là metadata vận hành, không bao giờ kích hoạt API. Việc lưu `ReturnEvent` của SALM desktop là một đường riêng đã có.
 
-## 7. Model, dependency and licensing controls
+## 7. Kiểm soát model, dependency và license
 
-- Store a manifest for every model: origin, license URL/text, checksum, version, backend, purpose, data/input assumptions and runtime dependency set.
-- Keep optional vision dependencies out of core installation. Enable a capability only when dependencies and model manifest validate.
-- Do not auto-download model weights at app startup. A model installation step must show where weights came from and verify SHA-256.
-- Reassess bundled models when redistributing Alice. InsightFace code license and pretrained model rights differ; the upstream project documents public pretrained weights as non-commercial research unless separately licensed. EmotiEffLib code lists Apache-2.0; the exact model artifacts and dependencies still need to be recorded. MediaPipe repository lists Apache-2.0; check the selected `.task` model asset terms too.
-- Pin versions and test Python/runtime wheel support on the target Windows packaging environment.
+- Lưu manifest cho mọi model: nguồn gốc, URL/văn bản license, checksum, phiên bản, backend, mục đích, giả định dữ liệu/đầu vào và bộ dependency runtime.
+- Để dependency vision tùy chọn ngoài phần cài đặt lõi. Chỉ bật một capability khi dependency và manifest model đều hợp lệ.
+- Không tự tải weights model khi app khởi động. Bước cài model phải cho thấy weights lấy từ đâu và kiểm SHA-256.
+- Đánh giá lại các model đóng gói khi phân phối lại Alice. License code của InsightFace khác với quyền dùng model pretrained; dự án upstream ghi weights pretrained công khai chỉ dùng cho nghiên cứu phi thương mại trừ khi có license riêng. Code EmotiEffLib ghi Apache-2.0; vẫn cần ghi lại chính xác artifact model và dependency. Repository MediaPipe ghi Apache-2.0; cũng cần kiểm tra điều khoản của asset model `.task` được chọn.
+- Pin phiên bản và kiểm tra hỗ trợ wheel Python/runtime trên môi trường đóng gói Windows đích.
 
-## 8. Release gates
+## 8. Cổng phát hành
 
 ### Bảo trì profile-match v1 và trước mọi phạm vi sử dụng rộng hơn
 
-- [ ] Purpose and allowed actions defined; no OS login/high-impact control in v1.
-- [ ] Model and weight license approved for intended distribution/use.
-- [ ] Template storage protection and delete semantics implemented.
-- [ ] Matching-quality evaluation method, declared convenience-only purpose, limitation wording and manual fallback documented.
-- [ ] Camera indicator and pause control work outside debug mode.
-- [ ] Verify no raw image or unprotected template reaches logs, network, MQTT, LLM or ordinary files; a protected per-user local template store is the sole permitted persistence.
-- [ ] Confirm the DPAPI `CurrentUser` wrapper works with the app's Python/runtime/installer; failure to decrypt must fail closed and require re-enrollment.
+- [ ] Đã định nghĩa mục đích và hành động được phép; v1 không dùng cho đăng nhập OS hay điều khiển tác động lớn.
+- [ ] License model và weights đã được duyệt cho mục đích phân phối/sử dụng dự kiến.
+- [ ] Đã hiện thực bảo vệ lưu trữ template và ngữ nghĩa xóa.
+- [ ] Đã ghi lại phương pháp đánh giá chất lượng matching, mục đích chỉ để tiện lợi, câu chữ nêu giới hạn và fallback thủ công.
+- [ ] Chỉ báo camera và điều khiển pause hoạt động ngoài chế độ debug.
+- [ ] Xác minh không có ảnh thô hay template không bảo vệ nào tới log, mạng, MQTT, LLM hoặc file thông thường; kho template local theo user có bảo vệ là nơi lưu duy nhất được phép.
+- [ ] Xác nhận lớp bọc DPAPI `CurrentUser` chạy được với Python/runtime/installer của app; giải mã thất bại phải fail closed và yêu cầu đăng ký lại.
 
-Before any future use that protects assets/actions, additionally require a liveness/spoof threat model, tested challenge/attack handling, and approved FAR/FRR thresholds with test population/method. That use requires a separate approved scope.
+Trước mọi mục đích tương lai có bảo vệ tài sản/hành động, cần thêm threat model liveness/spoof, xử lý challenge/tấn công đã được kiểm thử, và ngưỡng FAR/FRR được duyệt kèm quần thể và phương pháp kiểm thử. Mục đích đó cần một phạm vi được duyệt riêng.
 
-### Before expression ships
+### Trước khi phát hành expression
 
-- [ ] Separate opt-in; any toggle, status and result display are confined to the debug panel, with wording that says expression estimate.
-- [ ] No Emotion result reaches `AssistantBus.emotion`, avatar, HUD, notification, voice, application logs, agent, memory or IoT.
-- [ ] Output is not used for health/mental-state claims or automatic care decisions.
-- [ ] No persistent timeline/export; debug log is bounded to the current session, and disable stops inference and discards the current estimate.
+- [ ] Opt-in riêng; mọi công tắc, trạng thái và hiển thị kết quả chỉ nằm trong panel debug, với câu chữ ghi rõ là ước lượng biểu cảm.
+- [ ] Không kết quả Emotion nào tới `AssistantBus.emotion`, avatar, HUD, thông báo, giọng nói, log ứng dụng, agent, memory hay IoT.
+- [ ] Output không được dùng cho tuyên bố về sức khỏe/trạng thái tinh thần hay quyết định chăm sóc tự động.
+- [ ] Không có timeline hay xuất dữ liệu lâu dài; log debug giới hạn trong phiên hiện tại, và tắt sẽ dừng inference và bỏ ước lượng hiện tại.
 
-### Before gesture ships
+### Trước khi phát hành gesture
 
-- [ ] Debug panel shows gesture health; camera pause/stop halts inference.
-- [ ] Two-pose mapping, hold/release/cooldown and multi-hand rejection are checked on the target webcam.
-- [ ] Confirmation only consumes a pre-existing pending action through `agent.confirm_pending`; no new command or direct IoT/tool path exists.
+- [ ] Panel debug hiện sức khỏe gesture; pause/stop camera dừng inference.
+- [ ] Ánh xạ hai pose, giữ/thả/cooldown và từ chối nhiều tay đã được kiểm tra trên webcam đích.
+- [ ] Xác nhận chỉ dùng một hành động đang chờ có sẵn qua `agent.confirm_pending`; không có lệnh mới hay đường IoT/tool trực tiếp.
 
-### Before proximity/Workstation Return ships
+### Trước khi phát hành proximity/Workstation Return
 
-- [ ] Semantic camera role is explicit; `device_kind` may be `unknown` until hardware enumeration exists. Only selected local `workstation_facing` camera can produce candidate; IoT room ID is not a camera role.
-- [ ] Calibration is per source; format/model/zoom change invalidates automatically, physical relocation requires manual recalibration or drift suspicion; no image is retained; invalid calibration returns `unknown`.
-- [ ] `near/far/unknown` is described as relative proximity, not distance in metres or a security boundary.
-- [ ] Shadow-mode cases include seated owner, person passing, far/partial face, multiple faces, poor light, blur, camera moved, camera pause, reading without input, foreground video while absent, SALM unknown/away/suspended and desktop-only fallback.
-- [ ] Camera absence episode rejects startup/unknown/reconnect as absence, requires minimum valid samples plus dwell, and is merged with desktop ReturnEvent by episode ID; no camera-only greeting while locked/suspended.
-- [ ] There are no security alerts, stranger warnings or public-space security actions.
-- [ ] Camera-triggered greeting routes through local mode or the separate budgeted llm adapter; quota is committed before call, counts failures/timeouts, survives restart, and no retries or observation payload escape occur.
-- [ ] Repeated sample/log flapping cannot increase API count; load test confirms bounded queue and capture/UI/voice remain responsive.
+- [ ] Role ngữ nghĩa của camera là tường minh; `device_kind` có thể là `unknown` cho tới khi có liệt kê phần cứng. Chỉ camera local `workstation_facing` được chọn mới tạo candidate; ID phòng IoT không phải role camera.
+- [ ] Hiệu chỉnh theo từng nguồn; đổi format/model/zoom tự động vô hiệu, dời camera vật lý cần hiệu chỉnh lại thủ công hoặc bị nghi drift; không giữ ảnh; hiệu chỉnh không hợp lệ trả `unknown`.
+- [ ] `near/far/unknown` được mô tả là độ gần tương đối, không phải khoảng cách tính bằng mét hay ranh giới an ninh.
+- [ ] Các ca shadow-mode gồm chủ máy ngồi, người đi ngang, mặt xa/một phần, nhiều khuôn mặt, ánh sáng kém, mờ, camera bị dời, camera pause, đọc mà không nhập liệu, video foreground khi vắng mặt, SALM unknown/away/suspended và fallback chỉ dùng desktop.
+- [ ] Episode vắng mặt camera không coi startup/unknown/reconnect là vắng mặt, yêu cầu số mẫu hợp lệ tối thiểu cộng dwell, và được gộp với ReturnEvent desktop theo episode ID; không có lời chào chỉ từ camera khi máy đang lock/suspend.
+- [ ] Không có cảnh báo an ninh, cảnh báo người lạ hay hành động an ninh nơi công cộng.
+- [ ] Lời chào do camera kích hoạt đi qua mode local hoặc adapter llm riêng có quota; quota được ghi trước khi gọi, tính cả lỗi/timeout, giữ qua restart, và không có retry hay payload observation nào lọt ra.
+- [ ] Mẫu/log dao động lặp lại không làm tăng số lời gọi API; load test xác nhận queue có giới hạn và capture/UI/voice vẫn phản hồi.
 
-### Before head gestures or additional gestures ship
+### Trước khi phát hành cử chỉ đầu hoặc thêm gesture
 
-- [ ] Shadow mode first; test pose sequence, blur/occlusion, neutral variation, view angle, multiple faces, pending action expiry/mismatch and camera role changes.
-- [ ] Accepted event requires pending-confirmation ID that predates pose start and is atomically consumed once.
-- [ ] Head/hand use one arbiter; opposing yes/no in the conflict window is rejected before any tool side effect.
-- [ ] No head/hand sample or debug log calls LLM or creates a new Agent request.
-- [ ] Every added hand gesture has explicit owner-approved definition, effect mapping, false-positive policy and rollback flag.
+- [ ] Chạy shadow mode trước; kiểm thử chuỗi pose, mờ/bị che, biến thể trung tính, góc nhìn, nhiều khuôn mặt, pending action hết hạn/không khớp và thay đổi role camera.
+- [ ] Sự kiện được chấp nhận phải có pending-confirmation ID có trước thời điểm bắt đầu pose và được dùng nguyên tử đúng một lần.
+- [ ] Đầu và tay dùng chung một arbiter; yes/no trái nhau trong cửa sổ xung đột bị từ chối trước mọi tác dụng phụ của tool.
+- [ ] Không mẫu đầu/tay hay log debug nào gọi LLM hoặc tạo request Agent mới.
+- [ ] Mỗi hand gesture thêm vào phải có định nghĩa được chủ máy duyệt tường minh, ánh xạ tác dụng, chính sách false-positive và cờ rollback.
 
-## 9. Open security/privacy decisions
+## 9. Các quyết định bảo mật/riêng tư còn mở
 
-Owner decisions recorded: personal/non-commercial installation; one host profile in Face Auth v1; template persistence accepted and implemented with DPAPI `CurrentUser` plus SID ACL. Face Auth v1 only displays a suggestion; the owner profile remains active regardless of matching result. Multiple enrolled profiles and identity/security features belong to Face Auth v2 and need a separate spec. The owner has tested the currently implemented camera AI capabilities; this is not a liveness/security certification. The existing camera indicator/pause controls and camera preview debug panel are part of the current baseline.
+Quyết định đã ghi nhận của chủ máy: cài đặt cá nhân/phi thương mại; một hồ sơ host trong Face Auth v1; chấp nhận lưu template và đã hiện thực bằng DPAPI `CurrentUser` cùng ACL theo SID. Face Auth v1 chỉ hiển thị gợi ý; hồ sơ chủ máy vẫn hoạt động bất kể kết quả khớp. Nhiều hồ sơ đăng ký và tính năng danh tính/an ninh thuộc Face Auth v2 và cần đặc tả riêng. Chủ máy đã thử các capability camera AI đang hiện thực; đây không phải chứng nhận liveness hay an ninh. Chỉ báo camera, điều khiển pause hiện có và panel debug preview camera là một phần của baseline hiện tại.
 
-Owner approved camera return LLM wording and hand/head pending confirmation on 2026-09-28 after reporting successful camera trials. The initial activation and quota design are recorded in [integration design](camera_llm_integration.md); no paid API/webcam integration trial was run in that editing session. Remaining future decisions: stricter false-greeting targets, recalibration/drift UX, next hand gesture mapping, and multiple camera sources. Public-space security alerting remains out of scope. See [the feature spec](camera_ai_spec.md).
+Ngày 2026-09-28, sau khi báo các lần thử camera thành công, chủ máy đã duyệt câu chữ lời chào LLM khi quay lại và việc xác nhận pending bằng tay/đầu. Thiết kế kích hoạt ban đầu và quota được ghi trong [thiết kế tích hợp](camera_llm_integration.md); phiên chỉnh sửa đó không chạy thử tích hợp API trả phí/webcam. Các quyết định tương lai còn lại: mục tiêu chặt hơn cho lời chào sai, UX hiệu chỉnh lại/drift, ánh xạ hand gesture tiếp theo, và nhiều nguồn camera. Cảnh báo an ninh nơi công cộng vẫn nằm ngoài phạm vi. Xem [đặc tả tính năng](camera_ai_spec.md).
 
-## 10. References
+## 10. Tài liệu tham khảo
 
-- [InsightFace license/model policy](https://github.com/deepinsight/insightface/blob/master/README.md) · [model zoo](https://github.com/deepinsight/insightface/blob/master/python-package/docs/model_zoo.md)
-- [EmotiEffLib license and backend notes](https://github.com/sb-ai-lab/EmotiEffLib)
-- [MediaPipe Hand Landmarker guide](https://developers.google.cn/edge/mediapipe/solutions/vision/hand_landmarker)
+- [Chính sách license/model của InsightFace](https://github.com/deepinsight/insightface/blob/master/README.md) · [model zoo](https://github.com/deepinsight/insightface/blob/master/python-package/docs/model_zoo.md)
+- [License và ghi chú backend của EmotiEffLib](https://github.com/sb-ai-lab/EmotiEffLib)
+- [Hướng dẫn MediaPipe Hand Landmarker](https://developers.google.cn/edge/mediapipe/solutions/vision/hand_landmarker)

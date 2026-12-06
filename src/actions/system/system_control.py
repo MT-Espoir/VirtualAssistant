@@ -1,9 +1,14 @@
 import os
 import threading
 
+from agent.results import ActionResult
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Dung sai read-back âm lượng (spec R1 §5, D4): code đặt round(level)/100, đọc
+# round(scalar*100), và Windows có thể lượng tử hóa scalar.
+VOLUME_TOLERANCE = 1
 
 
 def _co_initialize():
@@ -22,15 +27,24 @@ def _co_initialize():
         pass
 
 
+def _system_result(text, name, status, reason):
+    return ActionResult(text, name=name, status=status, reason=reason, layer="local",
+                        side_effect_possible=status == "unknown")
+
+
 def control_volume(level=None, change=None):
-    """Điều chỉnh âm lượng hệ thống (Windows).
+    """Điều chỉnh âm lượng hệ thống (Windows) -> `ActionResult`.
+
+    `read_after_write`: đặt xong đọc lại ngay (lệnh COM đồng bộ, vài ms, trong ngân sách
+    150 ms của fast path), khớp trong VOLUME_TOLERANCE mới là `verified`.
 
     Args:
         level: Mức âm lượng tuyệt đối (0-100).
-        change: Thay đổi tương đối (vd 10 hoặc -15).
+        change: Thay đổi tương đối (vd 10 hoặc -15); đích tính từ giá trị đọc ngay trước.
     """
     if os.name != 'nt':
-        return "Chỉ hỗ trợ điều khiển âm lượng trên Windows."
+        return _system_result("Chỉ hỗ trợ điều khiển âm lượng trên Windows.", "set_volume",
+                              "failed", "dependency_unavailable")
     _co_initialize()
     try:
         # pycaw mới (>=2025): GetSpeakers() trả AudioDevice có sẵn .EndpointVolume
@@ -38,20 +52,24 @@ def control_volume(level=None, change=None):
         from pycaw.pycaw import AudioUtilities
         endpoint = AudioUtilities.GetSpeakers().EndpointVolume
 
-        if level is not None:
-            lv = max(0, min(100, int(round(level))))
-            endpoint.SetMasterVolumeLevelScalar(lv / 100.0, None)
-            return f"Đã đặt âm lượng {lv}%."
-        if change is not None:
-            current = endpoint.GetMasterVolumeLevelScalar() * 100
-            lv = max(0, min(100, int(round(current + change))))
-            endpoint.SetMasterVolumeLevelScalar(lv / 100.0, None)
-            return f"Đã chỉnh âm lượng về {lv}%."
+        def read():
+            return int(round(endpoint.GetMasterVolumeLevelScalar() * 100))
 
-        current = int(round(endpoint.GetMasterVolumeLevelScalar() * 100))
-        return f"Âm lượng hiện tại {current}%."
+        if level is None and change is None:
+            return _system_result(f"Âm lượng hiện tại {read()}%.", "set_volume",
+                                  "verified", "ok")
+        base = level if level is not None else endpoint.GetMasterVolumeLevelScalar() * 100 + change
+        lv = max(0, min(100, int(round(base))))
+        endpoint.SetMasterVolumeLevelScalar(lv / 100.0, None)
+        actual = read()
     except Exception as e:
-        return f"Không điều khiển được âm lượng: {e}"
+        return _system_result(f"Không điều khiển được âm lượng: {e}", "set_volume",
+                              "failed", "handler_exception")
+    if abs(actual - lv) > VOLUME_TOLERANCE:
+        return _system_result(f"Tôi đã gửi lệnh đặt âm lượng {lv}% nhưng đọc lại thấy "
+                              f"{actual}%.", "set_volume", "unknown", "unexpected_response")
+    verb = "Đã đặt âm lượng" if level is not None else "Đã chỉnh âm lượng về"
+    return _system_result(f"{verb} {lv}%.", "set_volume", "verified", "ok")
 
 
 def read_brightness():
@@ -73,27 +91,28 @@ def read_brightness():
 
 
 def control_brightness(level=None, change=None):
-    """Điều chỉnh độ sáng màn hình (Windows)."""
+    """Điều chỉnh độ sáng màn hình (Windows) -> `ActionResult`.
+
+    `dispatch_only` (D4): không đọc lại sau khi đặt, nên câu chỉ nói đã gửi lệnh.
+    """
     if os.name != 'nt':
-        return "Chỉ hỗ trợ điều khiển độ sáng trên Windows."
+        return _system_result("Chỉ hỗ trợ điều khiển độ sáng trên Windows.",
+                              "set_brightness", "failed", "dependency_unavailable")
     _co_initialize()
     try:
         import screen_brightness_control as sbc
 
-        if level is not None:
-            lv = max(0, min(100, int(round(level))))
-            sbc.set_brightness(lv)
-            return f"Đã đặt độ sáng {lv}%."
-        if change is not None:
-            current = sbc.get_brightness()[0]
-            lv = max(0, min(100, int(round(current + change))))
-            sbc.set_brightness(lv)
-            return f"Đã chỉnh độ sáng về {lv}%."
-
-        current = sbc.get_brightness()[0]
-        return f"Độ sáng hiện tại {current}%."
+        if level is None and change is None:
+            return _system_result(f"Độ sáng hiện tại {sbc.get_brightness()[0]}%.",
+                                  "set_brightness", "verified", "ok")
+        base = level if level is not None else sbc.get_brightness()[0] + change
+        lv = max(0, min(100, int(round(base))))
+        sbc.set_brightness(lv)
     except Exception as e:
-        return f"Không điều khiển được độ sáng: {e}"
+        return _system_result(f"Không điều khiển được độ sáng: {e}", "set_brightness",
+                              "failed", "handler_exception")
+    return _system_result(f"Đã gửi lệnh chỉnh độ sáng về {lv}%.", "set_brightness",
+                          "dispatched", "accepted_unverified")
 
 # --------------------------------- nguồn máy ---------------------------------------- #
 #

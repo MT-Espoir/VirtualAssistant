@@ -66,7 +66,7 @@ def test_persistence_reload():
 
 def test_fire_due_calls_notify_and_removes():
     notified = []
-    sched = ReminderScheduler(notify=lambda m, k: notified.append((m, k)), store_path=_temp_store())
+    sched = ReminderScheduler(notify=lambda m, k, **_: notified.append((m, k)), store_path=_temp_store())
     sched.add("việc quá hạn", datetime.now() - timedelta(seconds=1))
     sched._fire_due()
     assert notified == [("việc quá hạn", "remind")]   # kind mặc định remind
@@ -75,14 +75,14 @@ def test_fire_due_calls_notify_and_removes():
 
 def test_fire_due_passes_kind_do():
     notified = []
-    sched = ReminderScheduler(notify=lambda m, k: notified.append((m, k)), store_path=_temp_store())
+    sched = ReminderScheduler(notify=lambda m, k, **_: notified.append((m, k)), store_path=_temp_store())
     sched.add("mở youtube", datetime.now() - timedelta(seconds=1), kind="do")
     sched._fire_due()
     assert notified == [("mở youtube", "do")]          # hành động theo lịch -> kind 'do'
 
 
 def _failing_notify(calls):
-    def notify(message, kind):
+    def notify(message, kind, **_):
         calls.append((message, kind))
         raise RuntimeError("speaker unavailable")
     return notify

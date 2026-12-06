@@ -123,3 +123,30 @@ def test_cut_audio_with_wake_word_still_requests_repeat(monkeypatch):
                for event in debug)
     agent.run.assert_not_called()
     recorder.discard_buffered.assert_called_once()
+
+
+def test_background_speech_does_not_cancel_a_pending_confirmation(monkeypatch):
+    """Smoke R0.3 ca 2: tiếng video vừa mở lọt vào cửa sổ nối lời không được hủy ngầm lời
+    hỏi xác nhận rồi làm model xem trước lại với tập tab mới."""
+    import app
+    from types import SimpleNamespace
+
+    inputs = ["Alice đóng tab youtube", "video hôm nay chúng ta sẽ nói về", "có", None]
+    monkeypatch.setattr(app, "_next_input", lambda _voice_io, _bus: inputs.pop(0))
+    monkeypatch.setattr(app.config, "REQUIRE_WAKE_WORD", True)
+    monkeypatch.setattr(app.config, "WAKE_WORDS", "alice")
+    monkeypatch.setattr(app.config, "FOLLOW_UP_SECONDS", 60.0)
+    monkeypatch.setattr(app.config, "BARGE_IN", False)
+    recorder = MagicMock()
+    recorder.speech_started_at = None
+    agent = MagicMock()
+    agent.pending = agent.persona = None
+    seen = []
+
+    def run(text, **_kw):
+        seen.append(text)
+        agent.pending = {"name": "browser_close_tab"} if len(seen) == 1 else None
+        return SimpleNamespace(text="Bạn có chắc không?", emotion=None, task=None)
+    agent.run.side_effect = run
+    app._assistant_loop(agent, AssistantBus(), None, (recorder, MagicMock()))
+    assert seen == ["đóng tab youtube", "có"]

@@ -11,10 +11,12 @@ import sys
 import re
 import threading
 import time
+from pathlib import Path
 
 from agent.agent import Agent
 from agent.actions_facade import AssistantActions
-from agent.tools import NeedsConfirmation, ActionRefused
+from agent.results import ActionResult, Task
+from agent.tools import NeedsConfirmation
 from features.contract import FeatureContext
 from features.activity_insights import ActivityInsightsService
 from features.camera.service import CameraService
@@ -24,17 +26,20 @@ from features.camera.visual_confirmation import VisualConfirmationArbiter
 from features.camera.welcome import CameraReturnWelcome, build_camera_welcome_client
 from features.iot.alerts import VoiceAlertPoller
 from features.iot.client import IoTClient
+from features.browser.tools import FAST_MEDIA_READBACK_S
 from features.iot.fast import describe_ac_result, describe_automation_result
 from features.registry import build_registry
 from features.places.service import PlacesService
 from features.salm import InterventionGate, ProactiveDispatcher, SalmRuntime
 from features.salm.app_identity import display_app_name
+from features.salm.care_style import match_care_style_command
+from features.salm.late_night import match_late_night_command
 from features.salm.intervention import Intervention
 from features.salm.welcome import (STARTUP_GREETING_TEXT, WelcomeDialogue,
                                    welcome_fallback)
 from services.location import LocationStore
 from memory.habits import HabitLog
-from memory.outcomes import OutcomeLog
+from memory.outcomes import OutcomeLog, TaskOutcomeSink
 from utils.privacy import runtime_learning_bindings
 from memory.profile import UserProfile
 from persistence import LocalDatabase
@@ -50,16 +55,21 @@ from llm.client import build_default_llm_client
 from utils.events import AssistantBus
 from voice.wake_word import (in_follow_up_window, match_wake_word, parse_wake_words,
                              wake_words_not_in)
-from voice.recovery import VoiceUtterance, assess_voice_utterance
+from voice.recovery import VoiceUtterance, assess_voice_utterance, voice_unsure, with_text
+from agent.agent import CONFIRMATION_TTL_S
 from features import fast as feature_fast
 from voice.fast_commands import (explicit_ui_target, match_avatar_command,
                                  match_hud_command, match_mode_command,
                                  match_confirmation, match_persona_command,
                                  match_routine_command)
 from services.scheduler import ReminderScheduler
+from scheduler.alice_bridge import ScheduleHudController
+from scheduler.reminders import ReminderEngine
+from scheduler.service import SchedulerService
+from scheduler.store import SchedulerStore
 from services.control_panel import SystemControls
 from utils.control_settings import controls
-from voice.fast_commands import match_control_panel_command
+from voice.fast_commands import match_control_panel_command, match_schedule_hud_command
 from ui.avatar import AvatarWindow
 from ui.avatar_face import guess_emotion
 from utils.config import config
@@ -121,6 +131,24 @@ class _VoiceTurnCoordinator:
             self._cancelled.add(token)
         if callback is not None:
             callback()
+
+def _make_task_sink(database):
+    """Sink outcome hợp đồng R1 (R1.4), hoặc None khi tắt / không có SQLite.
+
+    Lần đầu bật thì backup database trước (spec §9.1). Backup lỗi thì KHÔNG bật sink: thà
+    thiếu số đo còn hơn ghi đè lên dữ liệu không có đường lui.
+    """
+    if database is None or not config.TASK_OUTCOMES_ENABLED:
+        return None
+    marker = Path(f"{database.path}.pre-task-outcomes.bak")
+    if not marker.exists():
+        try:
+            database.backup(marker)
+        except Exception as e:
+            logger.warning("Không backup được database; chưa bật outcome task: %s", e)
+            return None
+    return TaskOutcomeSink(database)
+
 
 def _build_release_agent(**options):
     options.update(runtime_learning_bindings())
@@ -363,18 +391,31 @@ _AGENT_LOCK = threading.Lock()
 
 
 @measured("unknown", "response_ready")
-def _dispatch(agent, text, bus, fast_match=None, proactive=False):
-    """Xử lý MỘT câu lệnh -> (response, emotion). KHÔNG tự nói (người gọi lo phần NÓI).
+def _dispatch(agent, text, bus, fast_match=None, proactive=False, parent_task_id=None,
+              schedule_hud=None):
+    """Xử lý MỘT câu lệnh -> (response, emotion, task). KHÔNG tự nói (người gọi lo phần NÓI).
 
     Cùng đường với lượt thường: fast-path giao diện/cuộn/chụp, hoặc agent. Tách ra để
-    routine + lịch 'do' tái dùng ĐÚNG pipeline này.
+    routine + lịch 'do' tái dùng ĐÚNG pipeline này. `task` là kết quả có cấu trúc
+    (spec R1 §6); None với lệnh chỉ đổi giao diện (E4), vốn không có action nào.
+    Task fast path và task lỗi được ghi outcome ở đây; lượt Agent tự ghi khi đóng task.
+    `parent_task_id`: câu này là một bước của routine/lịch.
     """
     bus.emit_debug("agent", f"Xử lý yêu cầu: {text}", {"proactive": proactive})
     control_action = match_control_panel_command(text)
     if control_action is not None and not proactive:
         annotate(channel="fast_local")
         bus.emit_control(control_action)
-        return ("Đã mở bảng điều khiển." if control_action == "show" else "Đã đóng bảng điều khiển."), "neutral"
+        return ("Đã mở bảng điều khiển." if control_action == "show"
+                else "Đã đóng bảng điều khiển."), "neutral", None
+    sched_hud_cmd = match_schedule_hud_command(text)
+    if sched_hud_cmd is not None and not proactive and schedule_hud is not None:
+        annotate(channel="fast_local")
+        if sched_hud_cmd["action"] == "hide":
+            schedule_hud.hide_hud()
+            return "Đã đóng bảng lịch.", "neutral", None
+        schedule_hud.open_hud(view=sched_hud_cmd.get("view", "today"))
+        return "Đã mở bảng lịch lên màn hình.", "neutral", None
     # Scheduled action vẫn được thực thi trong DND, nhưng không được lộ trạng thái UI
     # trước gate. Phần thông báo kết quả sẽ đi qua ProactiveDispatcher sau đó.
     if not proactive:
@@ -408,7 +449,12 @@ def _dispatch(agent, text, bus, fast_match=None, proactive=False):
                           "iot" if fast[0] in {"control_room_ac", "configure_climate_automation"} else "fast_local"))
         noi = _run_fast(agent, fast)
         if noi is not None:                     # None = tool cần duyệt -> để agent đi hỏi
-            return noi, "happy"
+            # Lỗi thì đừng tỏ ra vui: cảm xúc cũng là một cách báo kết quả.
+            task = _record_task(agent, Task("fast", [noi], parent_task_id=parent_task_id))
+            if getattr(noi, "follow_up", None) is not None:
+                threading.Thread(target=_follow_up_action, args=(agent, task, noi),
+                                 daemon=True, name="action-follow-up").start()
+            return noi.render, _result_emotion(noi), task
     if ui_cmd is not None:
         annotate(channel="fast_local")
         bus.emit_ui(**ui_cmd)
@@ -416,48 +462,143 @@ def _dispatch(agent, text, bus, fast_match=None, proactive=False):
                        dict(ui_cmd, resolved_by=ui_resolution),
                        level="SUCCESS")
         print(f"⚡ (giao diện, không qua LLM) {ui_cmd}")
-        return _ui_ack(ui_cmd), "happy"
+        return _ui_ack(ui_cmd), "happy", None
     try:
         annotate(channel="agent")
         with _AGENT_LOCK:                       # chống 2 agent.run song song
-            reply = agent.run(text)
-        return reply.text, reply.emotion
+            reply = agent.run(text, parent_task_id=parent_task_id)
+        return reply.text, reply.emotion, reply.task
     except Exception as e:
         annotate(outcome="failed", error_type=type(e).__name__)
         logger.error("Lỗi khi chạy agent: %s", e)
-        return "Xin lỗi, có lỗi khi xử lý yêu cầu.", "sad"
+        text = "Xin lỗi, có lỗi khi xử lý yêu cầu."
+        failed = ActionResult(text, name="agent.run", status="failed",
+                              reason="handler_exception", layer="local")
+        return text, "sad", _record_task(
+            agent, Task("agent", [failed], parent_task_id=parent_task_id))
+
+
+def _routine_tail(name, root, steps):
+    """Câu kết routine theo `aggregate` của task gốc (spec R1 §6 E7), không theo số
+    exception: bước trả lỗi bình thường cũng là bước chưa thành công (K3)."""
+    status, reason = root.status, root.reason
+    if status in ("verified", "answered") or reason == "legacy_unclassified":
+        return f"Đã chạy xong routine {name}.", "happy"
+    if status == "dispatched":
+        return (f"Đã chạy routine {name}; có bước mới gửi lệnh, chưa kiểm tra được "
+                f"kết quả."), "neutral"
+    if status == "failed" and not root.legacy:
+        # Có bước legacy thì không biết nó thành công hay không -> không nói "không bước nào".
+        return f"Routine {name} không có bước nào thành công.", "sad"
+    # Nêu đúng bước nào (spec §13: "tail nêu bước 2"), không chỉ đếm.
+    chua_dat = [str(t.routine_step) for t in steps
+                if t.status not in ("verified", "dispatched", "answered")
+                and t.reason != "legacy_unclassified"]
+    return (f"Đã chạy routine {name}, nhưng bước {', '.join(chua_dat)} chưa thành công "
+            f"hoặc chưa rõ kết quả."), "sad"
 
 
 def _run_routine(agent, routines, name, bus, synth, voice_io, fast_match=None):
     """Chạy một routine: lặp từng bước qua _dispatch, ĐỌC kết quả mỗi bước. Bước lỗi -> tiếp
-    tục (đếm lỗi). Bỏ qua bước 'chạy routine ...' để chống đệ quy (v1)."""
+    tục. Bỏ qua bước 'chạy routine ...' để chống đệ quy (v1).
+
+    Trả trạng thái tạm dừng (xem `_routine_steps`) hoặc None khi đã chạy hết.
+    """
     r = routines.get(name)
     if r is None:
         _say(synth, bus, f"Chưa có routine tên {name}.", "sad")
-        return
-    errors = 0
-    for step in r["steps"]:
-        if match_routine_command(step):        # chống đệ quy: không cho routine gọi routine
-            continue
+        return None
+    todo = [s for s in r["steps"] if not match_routine_command(s)]  # chống đệ quy
+    return _routine_steps(agent, r["name"], Task("routine"), [], todo,
+                          bus, synth, voice_io, fast_match)
+
+
+def _routine_steps(agent, name, root, steps, todo, bus, synth, voice_io, fast_match,
+                   first_step=1):
+    """Chạy các bước `todo` của routine `name`, gom task con vào `steps`.
+
+    `first_step`: số thứ tự (đếm từ 1) của bước đầu trong `todo`, để câu kết nêu đúng bước.
+
+    Bước cần xác nhận -> DỪNG và trả trạng thái tạm dừng: chạy tiếp thì bước sau sẽ bị
+    hiểu là câu trả lời và làm lời hỏi bị hủy ngầm. Vòng nghe giữ trạng thái này và gọi
+    `_resume_routine` sau lượt người dùng trả lời (spec R1 §6 E7).
+    """
+    for i, step in enumerate(todo):
         try:
-            response, emotion = _dispatch(agent, step, bus, fast_match)
+            response, emotion, task = _dispatch(agent, step, bus, fast_match,
+                                                parent_task_id=root.task_id)
         except Exception as e:                 # phòng fast-path ném lỗi -> không vỡ cả routine
             logger.error("Bước routine lỗi (%s): %s", step, e)
-            errors += 1
-            continue
-        _say(synth, bus, response, emotion or guess_emotion(response))
-        if voice_io:
-            _flush_mic_after_speaking(voice_io[0])
-    tail = f"Đã chạy xong routine {r['name']}."
-    if errors:
-        tail += f" Có {errors} bước gặp lỗi."
-    _say(synth, bus, tail, "happy")
+            task = Task("routine", [ActionResult(
+                "", name="routine.step", status="failed", reason="handler_exception",
+                layer="local")])
+            response = None
+        if task is not None:
+            task.parent_task_id = root.task_id
+            task.routine_step = first_step + i
+            steps.append(task)
+        if response:
+            _say(synth, bus, response, emotion or guess_emotion(response))
+            if voice_io:
+                _flush_mic_after_speaking(voice_io[0])
+        if agent.pending is not None:
+            rest = todo[i + 1:]
+            if rest:
+                _say(synth, bus, f"Routine {name} tạm dừng ở đây để chờ bạn trả lời; "
+                                 f"còn {len(rest)} bước sau.", "neutral")
+            return {"name": name, "root": root, "steps": steps, "todo": rest,
+                    "waiting": task, "next_step": first_step + i + 1}
+    _finish_routine(agent, root, steps)
+    _say(synth, bus, *_routine_tail(name, root, steps))
+    return None
+
+
+def _finish_routine(agent, root, steps, cancelled_reason=None):
+    """Chốt task gốc của routine và ghi outcome. Gom action lúc kết thúc chứ không lúc
+    chạy: bước đã duyệt được nối action về sau, ở lượt người dùng trả lời."""
+    root.actions = [a for t in steps for a in t.actions]
+    if cancelled_reason is not None:
+        root.cancel(cancelled_reason)
+    _record_task(agent, root)
+
+
+def _resume_routine(agent, paused, turn_task, bus, synth, voice_io, fast_match=None):
+    """Sau lượt trả lời lời hỏi của routine: chạy tiếp, dừng, hoặc bỏ. Trả trạng thái mới.
+
+    Chỉ chạy tiếp khi chính lượt này giải quyết lời hỏi (`turn_task` là task đang chờ).
+    Người dùng nói sang chuyện khác -> task chờ `cancelled`, routine bỏ lặng lẽ. Duyệt
+    bằng nút panel rồi mới nói việc khác -> cũng bỏ, để bước còn lại không tự chạy sau
+    một câu không liên quan.
+    """
+    if agent.pending is not None:
+        return paused
+    waiting = paused["waiting"]
+    if turn_task is not waiting:
+        logger.info("Routine %s bỏ dở: lời hỏi không được trả lời ở lượt này", paused["name"])
+        _finish_routine(agent, paused["root"], paused["steps"], "superseded_by_new_request")
+        return None
+    if waiting.status == "declined":
+        # "Không" ở một bước: bước đó declined, các bước sau `not_attempted` với cùng mã
+        # `user_declined`, nên task gốc là `partial/user_declined` (spec §6 E7, §13).
+        tail = f"Routine {paused['name']} dừng theo ý bạn."
+        if paused["todo"]:
+            tail += f" {len(paused['todo'])} bước sau chưa chạy."
+        skipped = Task("routine", [ActionResult("", name="routine.step", status="not_attempted",
+                                                reason="user_declined", layer="local")
+                                   for _ in paused["todo"]],
+                       parent_task_id=paused["root"].task_id)
+        _finish_routine(agent, paused["root"], paused["steps"] + [skipped])
+        _say(synth, bus, tail, "neutral")
+        return None
+    return _routine_steps(agent, paused["name"], paused["root"], paused["steps"],
+                          paused["todo"], bus, synth, voice_io, fast_match,
+                          first_step=paused["next_step"])
 
 
 def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                     intervention_gate=None, voice_turn=None, salm_care_response=None,
                     salm_style_command=None, salm_late_night_command=None, camera=None,
-                    stop_event=None, input_reader=None):
+                    stop_event=None, input_reader=None, schedule_hud=None):
     """Vòng xử lý (thread nền): nghe/gõ -> agent -> phát trạng thái cho avatar + nói.
 
     Chu trình half-duplex nghiêm ngặt cho từng lượt: NGHE -> NGHĨ -> NÓI (chặn) ->
@@ -490,6 +631,8 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
     bus.emit(state="idle", emotion="neutral", text=hint)
 
     pending = None          # câu lệnh có sẵn từ barge-in -> bỏ qua bước NGHE ở đầu vòng
+    paused_routine = None   # routine dừng ở bước chờ xác nhận (xem `_resume_routine`)
+    voice_pending = None    # lệnh giọng SALM/IoT chờ xác nhận (xem `_voice_command_gate`)
     # Chế độ làm việc: TẠM tắt wake word (ra lệnh trực tiếp, không cần gọi tên). Chỉ có
     # nghĩa khi wake word đang được dùng (gate_wake). Đổi bằng giọng nói, không lưu file.
     work_mode = False
@@ -532,7 +675,7 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                 # wake-word gate (hoặc thuộc một ngoại lệ chủ đích như work/follow-up/
                 # confirmation). Nếu không, tiếng nền dài chạm max duration sẽ vô tình tạo
                 # một đường vòng qua wake word.
-                awaiting_confirm = (agent.pending is not None
+                awaiting_confirm = ((agent.pending is not None or voice_pending is not None)
                                     and match_confirmation(raw) is not None)
                 assessment = assess_voice_utterance(
                     raw, allow_short_confirmation=awaiting_confirm)
@@ -556,8 +699,14 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                 # Mốc BẮT ĐẦU nói, không phải lúc nhận dạng xong: một câu dài (hoặc STT
                 # chậm) không được ăn mất cửa sổ nối lời của chính nó.
                 onset = voice_io[0].speech_started_at if voice_io else None
-                follow_up = in_follow_up_window(answered_at, onset or time.monotonic(),
-                                                follow_up_s)
+                # Đang chờ xác nhận thì cửa sổ nối lời KHÔNG áp cho câu khác 'có'/'không':
+                # câu hỏi xác nhận vừa đọc xong nên cửa sổ luôn đang mở, và tiếng video vừa
+                # bật hay tiếng nói chuyện bên cạnh sẽ lọt vào như một "yêu cầu mới", hủy
+                # ngầm lời hỏi rồi khiến model xem trước lại với tập đích mới (smoke R0.3).
+                follow_up = (in_follow_up_window(answered_at, onset or time.monotonic(),
+                                                 follow_up_s)
+                             and ((agent.pending is None and voice_pending is None)
+                                  or awaiting_confirm))
 
                 # Ba đường được miễn từ khoá: chế độ làm việc, câu 'có/không' đang chờ xác
                 # nhận, và cửa sổ nối lời ngay sau câu trả lời trước.
@@ -570,9 +719,11 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                         bus.emit(state="idle")
                         continue
                     if not remainder:               # chỉ gọi tên, chưa có yêu cầu cụ thể
-                        answered_at = _reply_and_idle(synth, bus, voice_io, "Dạ, bạn cần gì?")
+                        answered_at = _reply_and_idle(
+                            synth, bus, voice_io,
+                            "Vâng, tôi đang lắng nghe. Xin cho biết chỉ dẫn ạ.")
                         continue
-                    text = remainder
+                    text = with_text(raw, remainder)   # giữ confidence/alternatives STT
                 else:
                     if follow_up and not work_mode:      # follow_up chỉ bật khi có gác cổng
                         print("↩ (nối lời — trong cửa sổ sau câu trả lời, khỏi gọi tên)")
@@ -595,13 +746,13 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
             # It runs only after the same wake-word and STT certainty gates as normal input.
             camera_off, remaining_request = extract_camera_off_command(text, wake_words)
             if camera_off:
-                try:
-                    camera_reply = turn_off_webcam(camera)
-                except Exception as exc:
+                camera_reply = turn_off_webcam(camera)
+                _record_reply(agent, "camera", camera_reply)
+                if camera_reply.is_error:
                     bus.emit_debug("camera", "Không thể tắt webcam bằng giọng nói", {
-                        "error": type(exc).__name__}, level="ERROR")
-                    camera_reply = "Tôi chưa tắt được webcam. Bạn thử lại giúp tôi."
-                answered_at = _reply_and_idle(synth, bus, voice_io, camera_reply, "neutral")
+                        "reason": camera_reply.reason}, level="ERROR")
+                answered_at = _reply_and_idle(synth, bus, voice_io, camera_reply,
+                                              _result_emotion(camera_reply, "neutral"))
                 if not remaining_request:
                     continue
                 bus.emit_debug("camera", "Đã xử lý vế tắt webcam trong câu ghép", {
@@ -622,13 +773,42 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                     answered_at = _reply_and_idle(synth, bus, voice_io, msg)
                     continue
 
+            # Lệnh giọng SALM/IoT đang chờ xác nhận: "có" chạy đúng câu đã hỏi (dạng chữ,
+            # nên không bị hỏi lại), "không" bỏ, câu khác thì bỏ chờ và xử lý như yêu cầu mới.
+            if voice_pending is not None:
+                asked, voice_pending = voice_pending, None
+                decision = match_confirmation(text)
+                if decision == "no":
+                    _record_task(agent, Task("voice", [ActionResult(
+                        "", name="voice.confirm", status="declined", reason="user_declined",
+                        layer="local")]))
+                    answered_at = _reply_and_idle(synth, bus, voice_io,
+                                                  "Rõ, tôi đã hủy thao tác này ạ.", "neutral")
+                    continue
+                if decision == "yes":
+                    if time.monotonic() - asked["asked_at"] > CONFIRMATION_TTL_S:
+                        answered_at = _reply_and_idle(
+                            synth, bus, voice_io, "Lời hỏi lúc nãy đã quá 60 giây nên tôi "
+                            "chưa thực hiện tác vụ nào. Xin vui lòng yêu cầu lại giúp tôi ạ.", "neutral")
+                        continue
+                    text = asked["text"]
+            gate = _voice_command_gate(text, agent, fast_match)
+            if gate is not None:
+                kind, prompt = gate
+                if kind == "confirm":
+                    voice_pending = {"text": str(text), "asked_at": time.monotonic()}
+                annotate(channel="voice", outcome="awaiting_confirmation")
+                answered_at = _reply_and_idle(synth, bus, voice_io, prompt, "neutral")
+                continue
+
             # SALM-2 chỉ nhận lệnh chỉnh phong cách SAU wake-word gate. Ngoại lệ duy nhất
             # là response window của check-in, đã được runtime xử lý ở try_care_response.
             if salm_style_command is not None:
                 style_reply = salm_style_command(text)
                 if style_reply:
+                    _record_reply(agent, "salm", style_reply)
                     answered_at = _reply_and_idle(
-                        synth, bus, voice_io, style_reply, "happy")
+                        synth, bus, voice_io, style_reply, _result_emotion(style_reply))
                     continue
 
             # Late-night Care là policy tường minh, cùng đi qua wake-word gate như các lệnh
@@ -636,9 +816,10 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
             if salm_late_night_command is not None:
                 late_reply = salm_late_night_command(text)
                 if late_reply:
+                    _record_reply(agent, "salm", late_reply)
                     annotate(channel="fast_local")
                     answered_at = _reply_and_idle(
-                        synth, bus, voice_io, late_reply, "happy")
+                        synth, bus, voice_io, late_reply, _result_emotion(late_reply))
                     continue
 
             # 1c) CHỈNH TÍNH CÁCH bằng lời (học tường minh): "vui tính hơn", "nghiêm túc hơn",
@@ -663,13 +844,15 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                     if not controls.get("feature.task", True):
                         answered_at = _reply_and_idle(synth, bus, voice_io, "Routine đang tắt trong bảng điều khiển.")
                         continue
-                    _run_routine(agent, routines, rname, bus, synth, voice_io, fast_match)
+                    paused_routine = _run_routine(agent, routines, rname, bus, synth,
+                                                  voice_io, fast_match)
                     answered_at = time.monotonic()
                     bus.emit(state="idle")
                     continue
 
             # 2) NGHĨ — qua _dispatch (fast-path giao diện/cuộn/chụp, hoặc agent)
-            response, emotion = _dispatch(agent, text, bus, fast_match)
+            response, emotion, turn_task = _dispatch(agent, text, bus, fast_match,
+                                                schedule_hud=schedule_hud)
 
             # 3) NÓI — có barge-in (vừa nói vừa nghe wake word) hoặc chặn như cũ
             print(f"Trợ lý: {response}\n")
@@ -682,6 +865,9 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
             # Chỉ sau khi nói/ngắt xong mới dọn mic + mở lại vòng nghe (chống vọng âm).
             if voice_io:
                 _flush_mic_after_speaking(voice_io[0])
+            if paused_routine is not None:
+                paused_routine = _resume_routine(agent, paused_routine, turn_task, bus,
+                                                 synth, voice_io, fast_match)
             answered_at = time.monotonic()      # mở cửa sổ nối lời cho lượt kế
             bus.emit(state="idle")
 
@@ -700,9 +886,11 @@ def _make_browser_bridge():
         return None
     try:
         from services.browser_bridge import BrowserBridge
+        from services.browser_profiles import BrowserProfileStore
         bridge = BrowserBridge(host=config.BROWSER_BRIDGE_HOST,
                                port=config.BROWSER_BRIDGE_PORT,
-                               token=config.BROWSER_BRIDGE_TOKEN)
+                               token=config.BROWSER_BRIDGE_TOKEN,
+                               profiles=BrowserProfileStore(config.BROWSER_PROFILES_PATH or None))
         if bridge.start():
             print(f"🌐 Cầu nối Chrome bật ở ws://{config.BROWSER_BRIDGE_HOST}:"
                   f"{config.BROWSER_BRIDGE_PORT} (chờ extension).")
@@ -733,9 +921,115 @@ def _ui_ack(ui):
     return "Đã cập nhật giao diện."
 
 
+# Nói câu sửa khi hậu kiểm nền thấy kết quả mâu thuẫn với điều vừa nói. `main()` nối vào
+# ProactiveDispatcher để đi qua cùng cổng DND với mọi lời chủ động khác (spec §12).
+_correction_sink = None
+
+
+def _set_correction_sink(say):
+    global _correction_sink
+    _correction_sink = say
+
+
+def _follow_up_action(agent, task, action):
+    """Hậu kiểm nền của một action fast path: cập nhật status/bằng chứng rồi ghi lại task.
+
+    `verified` muộn hoặc vẫn chưa rõ: chỉ cập nhật, không nói lại. Mâu thuẫn (video vẫn
+    phát sau lệnh tạm dừng): một câu sửa ngắn qua cổng chủ động.
+    """
+    try:
+        status, reason, correction, evidence = action.follow_up()
+    except Exception as e:
+        logger.warning("Hậu kiểm nền lỗi: %s", e)
+        return
+    action.status, action.reason = status, reason
+    action.evidence = tuple(action.evidence) + tuple(evidence)
+    action.side_effect_possible = status != "verified"
+    action.ended_at = time.monotonic()
+    logger.info("Hậu kiểm %s -> %s/%s", action.name, status, reason)
+    _record_task(agent, task)
+    if correction and _correction_sink is not None:
+        _correction_sink(correction)
+
+
+def _risky_intent(text, agent, fast_match):
+    """Ý định rủi ro cao của một câu theo matcher tất định (SALM, IoT), hoặc None.
+
+    Ý định gồm cả tham số, để hai cách nghe cùng hành động nhưng khác giờ/phòng/mức vẫn là
+    hai ý định khác nhau; còn nhiều cách viết cùng một hệ quả thì trùng nhau (R3.1).
+    """
+    late = match_late_night_command(text)
+    if late and late["action"] not in ("no_change", "show", "need_cutoff"):
+        return ("late_night", late["action"], late.get("cutoff_minute"), late.get("minutes"))
+    style = match_care_style_command(text)
+    if style and style["action"] != "show":
+        return ("care_style", style["action"],
+                tuple(sorted((style.get("changes") or {}).items())))
+    fast = fast_match(text) if (fast_match and config.FAST_COMMANDS) else None
+    registry = getattr(agent, "registry", None)
+    if fast and registry is not None and registry.has(fast[0]) and registry.get(fast[0]).persistent:
+        return ("fast", fast[0], tuple(sorted((fast[1] or {}).items())))
+    return None
+
+
+def _voice_command_gate(text, agent, fast_match):
+    """Cổng lệnh giọng rủi ro cao đi đường tất định (R3.2, chính sách nền tảng §5.2).
+
+    Trả None (cho chạy), ("repeat", câu) khi các bản STT dẫn tới hành động/tham số khác
+    nhau, hoặc ("confirm", câu) khi confidence < 0.70 hoặc thiếu điểm. Gõ phím không qua
+    cổng này. Bản STT không khớp lệnh nào không bị tính là một cách hiểu khác.
+    """
+    if not isinstance(text, VoiceUtterance):
+        return None
+    primary = _risky_intent(text, agent, fast_match)
+    if primary is None:
+        return None
+    others = {_risky_intent(alt, agent, fast_match) for alt in text.alternatives if alt}
+    if any(intent is not None and intent != primary for intent in others):
+        return ("repeat", "Tôi chưa chắc bạn muốn chỉnh thế nào. Bạn nói lại rõ giúp tôi nhé.")
+    if voice_unsure(text):
+        return ("confirm", f"Tôi chưa chắc đã nghe đúng: “{text}”. Bạn muốn tôi làm vậy "
+                           "không? Nói 'có' hoặc 'không'.")
+    return None
+
+
+def _record_task(agent, task):
+    """Ghi outcome một task qua sink của agent (R1.4); không có sink thì bỏ qua. Trả task."""
+    sink = getattr(agent, "task_sink", None)
+    if sink is not None and task is not None:
+        sink.record(task)
+    return task
+
+
+def _record_reply(agent, entry_point, reply):
+    """Câu trả lời của API miền (SALM, webcam) là ActionResult -> ghi một task."""
+    if isinstance(reply, ActionResult):
+        _record_task(agent, Task(entry_point, [reply]))
+
+
+def _run_from_panel(agent, name, arguments):
+    """Callback panel đi cùng adapter với lượt Agent (spec R1 §6 E10) -> Task|None."""
+    if not agent.registry.has(name):        # feature đang tắt: panel bỏ qua lặng lẽ
+        return None
+    result = agent.registry.run_result(name, arguments)
+    if result.is_error:
+        logger.warning("Panel %s(%s) -> %s/%s", name, arguments, result.status, result.reason)
+    return _record_task(agent, Task("panel", [result]))
+
+
+def _result_emotion(reply, ok="happy"):
+    """Cảm xúc khi đọc một kết quả: lỗi thì đừng tỏ ra vui. Chuỗi thường giữ `ok`."""
+    return "sad" if getattr(reply, "is_error", False) else ok
+
+
+# Trạng thái action có trong từ vựng outcome của telemetry (`utils/telemetry.OUTCOMES`).
+_TELEMETRY_STATUSES = frozenset({"verified", "dispatched", "unknown", "failed", "refused"})
+
+
 @measured("tool", "fast_handler")
 def _run_fast(agent, fast):
-    """Chạy thẳng một tool (fast-path), không qua LLM. Trả câu kết quả để nói.
+    """Chạy thẳng một tool (fast-path), không qua LLM. Trả `ActionResult` mà câu của nó
+    là lời để nói (spec R1 §6 E3).
 
     Trả None nếu tool cần người dùng duyệt: fast-path không có chỗ để hỏi, nên nhường lượt
     cho đường LLM — ở đó agent hoãn hành động và hỏi đúng luồng xác nhận. Không luật nào
@@ -743,24 +1037,28 @@ def _run_fast(agent, fast):
     tình huống này thành thật; chặn ở đây thì nó không bao giờ thành lỗ hổng.
     """
     tool_name, tool_args = fast
+    if tool_name == "browser_media_control":
+        # Fast path chỉ chờ read-back 150 ms; phần còn lại hậu kiểm ở nền (spec §12, D7).
+        tool_args = dict(tool_args, _readback_s=FAST_MEDIA_READBACK_S)
     try:
-        out = str(agent.registry.run(tool_name, tool_args))
+        out = agent.registry.run_result(tool_name, tool_args)
     except NeedsConfirmation:
         annotate(outcome="awaiting_confirmation")
         logger.info("Fast-path %s cần xác nhận -> nhường cho đường LLM.", tool_name)
         return None
-    except ActionRefused as exc:
-        annotate(outcome="refused")
-        return exc.ly_do
-    except Exception as e:
-        annotate(outcome="failed", error_type=type(e).__name__)
-        logger.error("Lỗi chạy nhanh %s: %s", tool_name, e)
-        return "Xin lỗi, có lỗi khi thực hiện."
-    print(f"⚡ (chạy nhanh, không qua LLM) {tool_name} → {out}")
+    if not out.legacy and out.status in _TELEMETRY_STATUSES:
+        annotate(outcome=out.status)
+    print(f"⚡ (chạy nhanh, không qua LLM) {tool_name} → {out.status}/{out.reason}")
+    if out.reason == "handler_exception":
+        # Chuỗi exception là chi tiết nội bộ, không đọc thành tiếng cho người dùng.
+        logger.error("Lỗi chạy nhanh %s: %s", tool_name, out.render)
+        return out.with_render("Xin lỗi, có lỗi khi thực hiện.")
+    if out.status == "refused":
+        return out
     if tool_name == "control_room_ac":
-        return describe_ac_result(out, tool_args)
+        return out.with_render(describe_ac_result(out, tool_args))
     if tool_name == "configure_climate_automation":
-        return describe_automation_result(out)
+        return out.with_render(describe_automation_result(out))
     return out
 
 
@@ -798,7 +1096,7 @@ def _frame_reminder(message):
     return f"Đến giờ rồi, bạn nhờ tôi nhắc: {msg}."
 
 
-def _compose_brief(profile, tasks):
+def _compose_brief(profile, tasks, scheduler_core=None):
     """Soạn nội dung bản tin sáng: chào + thời tiết + việc hôm nay. (Không qua agent/LLM.)"""
     parts = ["Chào buổi sáng!"]
     try:
@@ -807,10 +1105,16 @@ def _compose_brief(profile, tasks):
         parts.append(get_weather(loc))
     except Exception as e:
         logger.warning("Bản tin sáng: không lấy được thời tiết: %s", e)
-    items = tasks.list() if tasks else []
-    if items:
-        parts.append(f"Hôm nay bạn có {len(items)} việc cần làm: "
-                     + "; ".join(t["text"] for t in items) + ".")
+    if isinstance(scheduler_core, SchedulerService):
+        task_titles = [
+            it.title for it in scheduler_core.list_items(kind="TASK")
+            if it.status in ("UNSCHEDULED", "SCHEDULED")
+        ]
+    else:
+        task_titles = [t["text"] for t in (tasks.list() if tasks else [])]
+    if task_titles:
+        parts.append(f"Hôm nay bạn có {len(task_titles)} việc cần làm: "
+                     + "; ".join(task_titles) + ".")
     else:
         parts.append("Hôm nay bạn chưa có việc nào cần làm.")
     return " ".join(parts)
@@ -903,18 +1207,75 @@ def _start_with_greeting(dispatcher, synth, bus, on_complete,
     return accepted
 
 
-def _run_scheduled(bus, synth, agent, dispatcher, message, kind, fast_match=None):
+def _finish_schedule(agent, root, step):
+    """Task gốc của một lệnh lịch 'do' mang action của bước con (spec §6 E8)."""
+    root.actions = list(step.actions) if step is not None else []
+    logger.info("Lịch 'do' -> %s/%s", root.status, root.reason)
+    _record_task(agent, root)
+
+
+def _stale_reminder(agent, bus, message):
+    """Lời nhắc bị chặn quá hạn: chỉ hiện chữ (D6), outcome `cancelled/suppressed_by_dnd`."""
+    bus.emit(text=f"Lời nhắc đã lỡ trong lúc không làm phiền: {message}", proactive=True)
+    task = Task("schedule", [ActionResult("", name="schedule.remind", status="not_attempted",
+                                          reason="suppressed_by_dnd", layer="local")])
+    task.cancel("suppressed_by_dnd")
+    _record_task(agent, task)
+
+
+def _fire_core_reminder(dispatcher, synth, bus, scheduler_service, reminder, item,
+                        closing_event=None, schedule_hud=None):
+    """Phát nhắc nhở từ ReminderEngine qua InterventionGate; trả False nếu bị gate chặn."""
+    scheduler_service.target_resolver.remember(item_id=item.id, reminder_id=reminder.id)
+    if schedule_hud is not None:
+        schedule_hud.refresh_if_open()
+    if closing_event is not None and closing_event.is_set():
+        return False
+    if _global_proactive_blocked(dispatcher):
+        return False
+    print(f"\n🔔 Nhắc: {item.title}")
+    return bool(_submit_proactive_speech(
+        dispatcher, synth, bus, _frame_reminder(item.title), "happy", "scheduled_reminder"))
+
+
+def _handle_missed_core_reminders(dispatcher, synth, bus, scheduler_service,
+                                  summary_text, missed_reminders=None,
+                                  closing_event=None, schedule_hud=None):
+    """Báo tóm tắt nhắc nhở đã lỡ (quá misfire_grace_min) lên bus + giọng nói."""
+    if missed_reminders:
+        last_rem = missed_reminders[-1]
+        scheduler_service.target_resolver.remember(
+            item_id=last_rem.item_id, reminder_id=last_rem.id)
+    if schedule_hud is not None:
+        schedule_hud.refresh_if_open()
+    if closing_event is not None and closing_event.is_set():
+        return
+    bus.emit(text=summary_text, proactive=True)
+    _submit_proactive_speech(
+        dispatcher, synth, bus, summary_text, "neutral", "missed_reminders_summary")
+
+
+def _run_scheduled(bus, synth, agent, dispatcher, message, kind, fast_match=None,
+                   task_id=None):
     """Callback khi một mục lịch tới hạn. kind='do' -> THỰC THI lệnh qua _dispatch (có khoá
-    trong _dispatch chống chạy song song vòng lặp chính); 'remind' -> chỉ đọc lời nhắc."""
+    trong _dispatch chống chạy song song vòng lặp chính); 'remind' -> chỉ đọc lời nhắc.
+
+    Trả False khi lời nhắc bị gate chặn để scheduler hoãn lại (spec R1 §6 E8). Lệnh 'do'
+    luôn trả None: lệnh đã chạy, hoãn là chạy lại side effect.
+    """
     if kind == "do":
         print(f"\n⏰ Thực thi theo lịch: {message}")
-        response, emotion = _dispatch(agent, message, bus, fast_match, proactive=True)
+        root = Task("schedule", task_id=task_id)       # id cấp lúc hẹn, qua được restart
+        response, emotion, task = _dispatch(agent, message, bus, fast_match, proactive=True,
+                                            parent_task_id=root.task_id)
+        _finish_schedule(agent, root, task)
         _submit_proactive_speech(dispatcher, synth, bus, response,
                                  emotion or guess_emotion(response), "scheduled_result")
-    else:
-        print(f"\n🔔 Nhắc: {message}")
-        _submit_proactive_speech(dispatcher, synth, bus, _frame_reminder(message),
-                                 "happy", "scheduled_reminder")
+        return None
+    print(f"\n🔔 Nhắc: {message}")
+    # Lời nhắc là lời nói, không phải action (spec §6 E9): không ghi outcome khi phát.
+    return bool(_submit_proactive_speech(dispatcher, synth, bus, _frame_reminder(message),
+                                         "happy", "scheduled_reminder"))
 
 
 def main():
@@ -1013,6 +1374,26 @@ def main():
     proactive_dispatcher.start()
 
     scheduler = ReminderScheduler()      # notify + start() đặt SAU khi có agent (lịch 'do' cần agent)
+    scheduler_store = None
+    reminder_engine = None
+    scheduler_service = None
+    if config.SCHEDULER_DB_PATH:
+        try:
+            scheduler_store = SchedulerStore(config.SCHEDULER_DB_PATH)
+            scheduler_store.migrate_legacy_json(
+                tasks_path=(config.TASKS_PATH or None),
+                reminders_path=scheduler.store_path,
+            )
+            reminder_engine = ReminderEngine(scheduler_store)
+            scheduler_service = SchedulerService(
+                scheduler_store, reminder_engine=reminder_engine
+            )
+            logger.info("Context-Aware Scheduling Core sẵn sàng: %s", config.SCHEDULER_DB_PATH)
+        except Exception as e:
+            logger.warning("Không khởi tạo được Scheduling Core; dùng lịch cũ: %s", e)
+            scheduler_store = None
+            reminder_engine = None
+            scheduler_service = None
 
     browser = _make_browser_bridge()
     screen = _make_screen_controller()
@@ -1224,11 +1605,15 @@ def main():
 
     # Toàn bộ tool đến từ danh mục feature — xem `features/catalog.py`.
     actions = AssistantActions()
+    schedule_hud = ScheduleHudController(
+        scheduler_service, legacy_scheduler=scheduler, mcp=mcp, bus=bus
+    )
     feature_ctx = FeatureContext(actions=actions, activity_insights=activity_insights,
                                  bus=bus, browser=browser, camera=camera, iot=iot_client,
                                  contacts=contacts, habits=habits, location=location, mcp=mcp,
                                  places=places, profile=profile, routines=routines,
-                                 scheduler=scheduler, screen=screen, tasks=tasks)
+                                 scheduler=scheduler, scheduler_core=scheduler_service,
+                                 schedule_hud=schedule_hud, screen=screen, tasks=tasks)
     registry, report = build_registry(feature_ctx)
     registry.set_feature_gate(lambda group: (
         controls.get("feature." + group, True) and
@@ -1281,11 +1666,30 @@ def main():
                   skip_respond_for_speakable=config.SKIP_RESPOND_FOR_SPEAKABLE,
                   # Hành động chờ xác nhận mà có nội dung đáng NHÌN (thân thư email) ->
                   # trưng lên panel thay vì bắt tai nghe TTS đọc cả lá thư.
-                  on_pending=bus.emit_draft)
+                  on_pending=bus.emit_draft,
+                  task_sink=_make_task_sink(database))
 
     # Giờ đã có agent -> nối callback lịch (remind đọc / do thực thi) rồi chạy scheduler.
-    scheduler.notify = lambda msg, kind="remind": _run_scheduled(
-        bus, synth, agent, proactive_dispatcher, msg, kind, fast_match)
+    scheduler.notify = lambda msg, kind="remind", task_id=None: _run_scheduled(
+        bus, synth, agent, proactive_dispatcher, msg, kind, fast_match, task_id=task_id)
+    _set_correction_sink(lambda text: _submit_proactive_speech(
+        proactive_dispatcher, synth, bus, text, "neutral", "action_correction"))
+    # Lời nhắc lỡ trong lúc không làm phiền: chỉ hiện chữ, không đọc thành tiếng (D6).
+    scheduler.on_stale = lambda msg: _stale_reminder(agent, bus, msg)
+    if reminder_engine is not None and scheduler_service is not None:
+        reminder_engine.on_fire = (
+            lambda rem, item: _fire_core_reminder(
+                proactive_dispatcher, synth, bus, scheduler_service, rem, item,
+                closing_event=app_closing, schedule_hud=schedule_hud,
+            )
+        )
+        reminder_engine.on_missed_summary = (
+            lambda summary_text, missed_rems=None: _handle_missed_core_reminders(
+                proactive_dispatcher, synth, bus, scheduler_service,
+                summary_text, missed_rems, closing_event=app_closing,
+                schedule_hud=schedule_hud,
+            )
+        )
 
     # Chủ động: bản tin sáng + theo dõi pin (vòng nền).
     monitor = None
@@ -1298,8 +1702,8 @@ def main():
         def _on_brief():
             print("\n☀️ Bản tin sáng")
             _submit_proactive_speech(proactive_dispatcher, synth, bus,
-                                     _compose_brief(profile, tasks), "happy",
-                                     "morning_brief")
+                                     _compose_brief(profile, tasks, scheduler_core=scheduler_service),
+                                     "happy", "morning_brief")
 
         def _on_battery(pct):
             # Quản trị pin: BÁO rồi LÀM. Hạ sáng là việc duy nhất trợ lý được tự làm ở đây
@@ -1309,12 +1713,15 @@ def main():
                 cau = f"Pin còn khoảng {int(pct)} phần trăm, bạn nên cắm sạc nhé."
                 muc = muc_sang_khi_pin_yeu(read_brightness())
                 if muc is not None:
-                    try:
-                        agent.registry.run("set_brightness", {"level": muc}, tu_dong=True)
+                    # Task `entry_point=proactive` (spec R1 §6 E9). Lỗi không chỉ bị nuốt:
+                    # câu báo pin không được nói "đã hạ sáng" khi lệnh không đi.
+                    ket_qua = agent.registry.run_result("set_brightness", {"level": muc},
+                                                        tu_dong=True)
+                    task = _record_task(agent, Task("proactive", [ket_qua]))
+                    logger.info("Hạ sáng khi pin yếu -> %s/%s", task.status, task.reason)
+                    if not ket_qua.is_error:
                         cau += (f" Tôi hạ độ sáng xuống {muc} phần trăm cho đỡ tốn, "
                                 "muốn sáng lại thì bảo tôi.")
-                    except Exception as e:  # không hạ được thì vẫn phải báo pin
-                        logger.warning("Không hạ được độ sáng khi pin yếu: %s", e)
                 _say(synth, bus, cau, "sad", proactive=True)
                 bus.emit(state="idle", proactive=True)
 
@@ -1335,28 +1742,21 @@ def main():
                                     (salm.try_style_command if salm is not None else None),
                                     (salm.try_late_night_command
                                      if salm is not None else None)),
-                              kwargs={"camera": camera, "stop_event": app_closing},
+                              kwargs={"camera": camera, "stop_event": app_closing,
+                                      "schedule_hud": schedule_hud},
                               daemon=True)
 
     # Persona bật -> tâm trạng dẫn khuôn mặt: tắt tự reset về neutral (emotion_hold_ms=0).
     # Bấm một thẻ trên panel = gọi đúng tool `open_place_result`, không dựng đường mở
     # thứ hai. Panel chỉ là bề mặt hiển thị, luật nằm ở tool.
     def _open_place_from_panel(index):
-        try:
-            agent.registry.run("open_place_result", {"index": index})
-        except Exception as e:
-            print(f"(không mở được chỗ số {index}: {e})")
+        _run_from_panel(agent, "open_place_result", {"index": index})
 
     # Bấm một thư trên panel danh sách = đúng tool `show_email`, để bấm và nói ("mở thư thứ
     # hai") đi chung một đường. Tool không có (chưa bật MCP) thì bỏ qua lặng lẽ — panel
     # thư cũng không bao giờ hiện ra trong trường hợp đó.
     def _open_mail_from_panel(index):
-        if not agent.registry.has("show_email"):
-            return
-        try:
-            agent.registry.run("show_email", {"index": index})
-        except Exception as e:
-            print(f"(không mở được thư số {index}: {e})")
+        _run_from_panel(agent, "show_email", {"index": index})
 
     # Bấm Gửi/Huỷ trên panel nháp = ĐÚNG đường xác nhận bằng giọng (agent.confirm_pending),
     # không dựng đường gửi thứ hai. Chạy trên main thread Tk nên phải lấy _AGENT_LOCK để
@@ -1493,8 +1893,11 @@ def main():
             camera.set_emotion_enabled(enabled)
         elif key == "feature.schedule":
             (scheduler.start if enabled else scheduler.stop)()
+            if reminder_engine is not None:
+                (reminder_engine.start_thread if enabled else reminder_engine.stop_thread)()
 
-    system_controls = SystemControls(report, camera, apply_live=_apply_control, iot=iot_client)
+    system_controls = SystemControls(report, camera, apply_live=_apply_control, iot=iot_client,
+                                     browser=browser)
     restart_requested = threading.Event()
 
     def _restart_from_control():
@@ -1508,7 +1911,10 @@ def main():
 
     def _care_style_from_panel(action):
         if action == "reset" and salm is not None:
-            salm.reset_care_style()
+            try:
+                salm.reset_care_style()
+            except Exception as e:      # store ghi trước rồi mới đổi: lỗi = giữ kiểu cũ
+                logger.error("Không đặt lại được phong cách nhắc nghỉ: %s", e)
 
     def _activity_from_panel(request):
         if activity_insights is None:
@@ -1555,6 +1961,8 @@ def main():
                        on_open_mail=_open_mail_from_panel,
                        on_care_style_action=_care_style_from_panel,
                        on_activity_action=_activity_from_panel,
+                       on_schedule_action=schedule_hud.handle_action,
+                       on_schedule_visibility=schedule_hud.set_visible,
                        debug_panel=debug_enabled, camera_service=camera,
                        system_controls=system_controls, on_restart=_restart_from_control)
     camera.set_face_enabled(config.CAMERA_FACE_ENABLED)
@@ -1576,6 +1984,8 @@ def main():
         try:
             if controls.get("feature.schedule", True):
                 scheduler.start()
+                if reminder_engine is not None:
+                    reminder_engine.start_thread()
         except Exception:
             logger.warning("Không khởi động được scheduler", exc_info=True)
         if iot_voice_alerts is not None:
@@ -1604,6 +2014,8 @@ def main():
         except Exception as e:
             logger.warning("Không củng cố được trí nhớ lúc đóng phiên: %s", e)
         scheduler.stop()
+        if reminder_engine is not None:
+            reminder_engine.stop_thread()
         system_controls.stop()
         if iot_voice_alerts is not None:
             iot_voice_alerts.stop()

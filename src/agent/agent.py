@@ -14,14 +14,17 @@ Agent tách thẻ, trả AgentReply(text sạch, emotion).
 Phụ thuộc tiêm vào (llm, registry) nên test được với LLM giả.
 """
 
+import contextvars
 import re
 import json
+import threading
 import time
 from dataclasses import dataclass
 
 from agent import untrusted
 from llm.client import LLMClient, Message, ToolResult
 from agent.surface import AllTools
+from agent.results import ActionResult, Task
 from agent.tools import ActionRefused, NeedsConfirmation, ToolRegistry
 from features.iot.fast import match_ac_off_timer, describe_ac_result
 from memory.short_term import ShortTermMemory
@@ -30,10 +33,17 @@ from memory.consolidation import (EXTRACT_SYSTEM, parse_extracted_facts,
 from agent.persona import (score_fluster, score_user_valence, parse_trait_nudges,
                            PERSONA_TUNE_SYSTEM)
 from voice.fast_commands import match_confirmation
+from voice.recovery import VoiceUtterance
 from utils.config import config
 from utils.logger import get_logger
 from utils.telemetry import measured
 from memory.timefmt import format_now
+from scheduler.alice_bridge import (
+    fallback_for_turn_decisions,
+    turn_decision_scope,
+    verify_turn_response_times,
+)
+from scheduler.llm_contract import format_14day_calendar_prompt
 
 logger = get_logger(__name__)
 
@@ -48,11 +58,35 @@ _EMO_RE = re.compile(r"#\s*emotion\s*:\s*(happy|neutral|sad|cry)\b", re.IGNORECA
 _CJK_RE = re.compile(r"[　-〿぀-ヿ㐀-䶿一-鿿"
                      r"가-힯＀-￯]+")
 
+_SCHEDULE_TOOL_NAMES = frozenset({
+    "schedule_reminder",
+    "schedule_action",
+    "list_reminders",
+    "cancel_reminder",
+    "smart_schedule",
+})
+
 
 @dataclass
 class AgentReply:
     text: str
     emotion: str = None      # do LLM gắn; None nếu không có -> UI tự đoán
+    task: Task = None        # kết quả có cấu trúc của lượt (spec R1 §3.3); None = không có
+
+
+# Lời hỏi xác nhận hết hiệu lực sau chừng này (R3.3, chốt 2026-11-12): "có" muộn hơn không
+# còn duyệt hành động cũ, người dùng phải yêu cầu lại.
+CONFIRMATION_TTL_S = 60.0
+_EXPIRED_TEXT = "Lời hỏi lúc nãy đã quá 60 giây nên tôi chưa thực hiện tác vụ nào. Xin vui lòng yêu cầu lại giúp tôi ạ."
+_SLOW_TEXT = "Xin lỗi, tôi xử lý hơi lâu nên chưa thực hiện thao tác nào. Xin vui lòng nhắc lại yêu cầu giúp tôi ạ."
+# Model chậm bị bỏ chờ vẫn có thể còn chạy; quá chừng này lượt bỏ dở thì không mở thêm.
+_MAX_ABANDONED_LLM = 2
+
+
+def _refused(name, ly_do):
+    """Action bị cổng chính sách chặn trước khi chạy (spec §3.1 `refused`)."""
+    return ActionResult(f"Không thực hiện: {str(ly_do).rstrip('.')}.", name=name, status="refused",
+                        reason="policy_refused", layer="local")
 
 
 def _split_emotion(text):
@@ -100,7 +134,7 @@ class Agent:
                  extractor=None, persona=None, mood=None, habits=None,
                  auto_tune: bool = False, persona_tuner=None,
                  skip_respond_for_speakable: bool = False, on_pending=None,
-                 outcomes=None):
+                 outcomes=None, task_sink=None):
         self.llm = llm
         self.registry = registry
         self.system = system
@@ -118,7 +152,13 @@ class Agent:
         # OutcomeLog: nhật ký KẾT QUẢ mỗi lượt (memory/outcomes.py). None = không ghi.
         # Agent chỉ đưa dict; nó không biết file hay JSONL là gì.
         self.outcomes = outcomes
+        # TaskOutcomeSink: một dòng mỗi task, không transcript (R1.4). None = không ghi.
+        # Entry point khác trong app.py ghi task của chúng qua chính thuộc tính này.
+        self.task_sink = task_sink
         self._luot = None            # sổ theo dõi của lượt đang chạy (None = chưa mở)
+        # Task của lượt đang chạy; sống cùng `_luot`, kể cả qua lượt xác nhận (spec §6 E2).
+        self._task = None
+        self._abandoned_llm = []     # thread model bị bỏ chờ (R3.5), dọn khi đã xong
         # VET NHIỄM: còn bao nhiêu lượt nữa thì ngữ cảnh vẫn coi là đã chạm nội dung ngoài.
         #
         # KHÔNG phải một lượt: kết quả tool thô chỉ sống trong lượt hiện tại, nhưng CÂU
@@ -161,7 +201,7 @@ class Agent:
     # Nhân cách/tâm trạng đặt sau BASE+CASE vì nó đổi theo tâm trạng nên phá cache. Nếu
     # giọng/thái độ tệ đi, đưa nó lên đầu lại — chỉ mất cache mỗi khi tâm trạng đổi, vẫn
     # giữ được phần lớn lợi ích.
-    def _compose_system(self, base_system, user_text):
+    def _compose_system(self, base_system, user_text, include_calendar=False):
         """Ghép system prompt: khối ổn định trước, khối biến động sau. Trả chuỗi."""
         parts = [base_system]                       # BASE + CASE — ổn định giữa các lượt cùng case
 
@@ -203,30 +243,41 @@ class Agent:
             if thoi_quen:
                 parts.append(thoi_quen)
 
+        if include_calendar:
+            try:
+                parts.append(format_14day_calendar_prompt())
+            except Exception as e:
+                logger.warning("Không tạo được lịch 14 ngày: %s", e)
+
         return "\n\n".join(p for p in parts if p)
 
     @measured("agent", "agent_run")
-    def run(self, user_text: str) -> AgentReply:
-        """Chạy một lượt qua vòng lặp tool-calling, có nhớ ngữ cảnh trước đó."""
+    def run(self, user_text: str, parent_task_id=None) -> AgentReply:
+        """Chạy một lượt qua vòng lặp tool-calling, có nhớ ngữ cảnh trước đó.
+
+        `parent_task_id`: lượt này là một bước của routine/lịch (spec R1 §3.3).
+        """
         try:
-            return self._run(user_text)
+            return self._run(user_text, parent_task_id)
         except Exception as e:
             # Lượt ném ra ngoài (app.py bắt và nói "có lỗi khi xử lý"). Ghi lại RỒI ném
             # tiếp — nhật ký không được nuốt lỗi, nó chỉ quan sát.
             self._chot_luot("hong", f"{type(e).__name__}: {e}")
             raise
 
-    def _run(self, user_text: str) -> AgentReply:
+    def _run(self, user_text: str, parent_task_id=None) -> AgentReply:
         # Nếu lượt trước đã hỏi xác nhận một hành động khó hoàn tác: giải quyết trước.
+        superseded_pending = False
         if self.pending is not None:
             reply = self._resolve_pending(user_text)
             if reply is not None:
                 return reply
             # None = câu này KHÔNG phải xác nhận -> đã huỷ chờ, xử lý như yêu cầu mới.
+            superseded_pending = True
 
         # Mở sổ theo dõi kết quả cho lượt này (xem memory/outcomes.py). Đặt SAU khối
         # trên vì lượt xác nhận thuộc về bản ghi của lượt trước, không mở bản ghi mới.
-        self._bat_dau_luot(user_text)
+        self._bat_dau_luot(user_text, parent_task_id)
         if self._nhiem > 0:                      # ngữ cảnh nhiễm phai dần theo cửa sổ STM
             self._nhiem -= 1
 
@@ -234,7 +285,19 @@ class Agent:
         system, tools = self.surface.select(user_text, self.registry)
         tools = [spec for spec in tools if not self.registry.has(spec["name"]) or self.registry.is_enabled(spec["name"])]
 
-        system = self._compose_system(system, user_text)
+        include_calendar = any(
+            (self.registry.has(spec["name"])
+             and getattr(self.registry.get(spec["name"]), "group", None) == "schedule")
+            or spec["name"] in _SCHEDULE_TOOL_NAMES
+            for spec in tools
+        )
+        system = self._compose_system(system, user_text, include_calendar=include_calendar)
+        if superseded_pending:
+            system += (
+                "\n\n[Trạng thái lượt này: Lời hỏi xác nhận trước đó đã tự động hủy vì người "
+                "dùng vừa nêu thông tin hoặc yêu cầu mới. Hãy xử lý trực tiếp câu hiện tại như "
+                "một yêu cầu độc lập (gọi công cụ nếu cần).]"
+            )
 
         messages = list(self.stm.messages()) + [Message(role="user", text=user_text)]
 
@@ -245,127 +308,141 @@ class Agent:
         from features.iot.fast import match_ac_automation, describe_automation_result
         ac_rule_requested = match_ac_automation(user_text) is not None
         ac_rule_result = None
-        for iteration in range(self.max_iterations):
-            llm_started = time.perf_counter()
-            turn = self.llm.generate(system=system, messages=messages, tools=tools)
-            self._debug_llm_turn(
-                turn, iteration + 1,
-                duration_ms=(time.perf_counter() - llm_started) * 1000)
-            if self._luot is not None:
-                self._luot["so_vong"] = iteration + 1
-            messages.append(Message(role="assistant", text=turn.text,
-                                    tool_calls=turn.tool_calls))
+        turn_started = time.monotonic()
+        is_voice = isinstance(user_text, VoiceUtterance)
+        with turn_decision_scope() as turn_decisions:
+            for iteration in range(self.max_iterations):
+                llm_started = time.perf_counter()
+                turn = self._generate(system=system, messages=messages, tools=tools)
+                if turn is None:
+                    # Model quá trần thời gian: không chờ thêm, kết quả đến sau bị bỏ (R3.5).
+                    final_text = _SLOW_TEXT
+                    break
+                voice_late = is_voice and time.monotonic() - turn_started > config.VOICE_DEADLINE_SECONDS
+                self._debug_llm_turn(
+                    turn, iteration + 1,
+                    duration_ms=(time.perf_counter() - llm_started) * 1000)
+                if self._luot is not None:
+                    self._luot["so_vong"] = iteration + 1
+                messages.append(Message(role="assistant", text=turn.text,
+                                        tool_calls=turn.tool_calls))
 
-            # Model tự quyết khi nào XONG: khi không còn gọi tool nữa -> câu cuối là
-            # câu trả lời. Không đoán "đã xong" hộ model (đoán sai làm rớt các bước
-            # sau: 'mở A, B, C' mà không có từ nối vẫn phải chạy đủ). Đổi lại mỗi lệnh
-            # tốn thêm 1 lượt LLM soạn lời — chấp nhận để đúng & dễ đoán.
-            if not turn.wants_tools:
-                final_text = (turn.text if not ac_timer_requested or ac_timer_saved else
-                              "Tôi chưa đặt được lịch tắt máy lạnh. Bạn kiểm tra kết nối thiết bị rồi thử lại.")
+                # Model tự quyết khi nào XONG: khi không còn gọi tool nữa -> câu cuối là
+                # câu trả lời. Không đoán "đã xong" hộ model (đoán sai làm rớt các bước
+                # sau: 'mở A, B, C' mà không có từ nối vẫn phải chạy đủ). Đổi lại mỗi lệnh
+                # tốn thêm 1 lượt LLM soạn lời — chấp nhận để đúng & dễ đoán.
+                if not turn.wants_tools:
+                    final_text = (turn.text if not ac_timer_requested or ac_timer_saved else
+                                  "Tôi chưa đặt được lịch tắt máy lạnh. Bạn kiểm tra kết nối thiết bị rồi thử lại.")
+                    if ac_rule_requested:
+                        final_text = describe_automation_result(ac_rule_result)
+                    break
+
+                # Chặn hành động khó hoàn tác: nếu model định gọi tool destructive, KHÔNG
+                # chạy ngay — hoãn lại + hỏi người dùng, chỉ thực thi khi họ đáp "có" ở lượt
+                # sau. Chốt trong CODE nên STT/model nghe nhầm cũng không lỡ tay.
+                # Từ chối xét TRƯỚC cả bước soi destructive: cái này không có đường đi
+                # tiếp, nên không cần dựng câu hỏi xác nhận làm gì.
+                tu_choi = self._find_refused(turn.tool_calls)
+                if tu_choi is not None:
+                    debug_tool = getattr(self.registry, "debug_event", None)
+                    if debug_tool is not None:
+                        debug_tool(
+                            f"Model yêu cầu {tu_choi['name']} nhưng bị từ chối",
+                            {"name": tu_choi["name"], "reason": tu_choi["ly_do"]},
+                            level="WARNING")
+                    self._ghi_nhan_tool(tu_choi["name"], f"{tu_choi['name']}: bị từ chối")
+                    self._them_ket_qua(_refused(tu_choi["name"], tu_choi["ly_do"]))
+                    final_text = f"Xin lỗi, {tu_choi['ly_do']}."
+                    break
+
+                # A single explicit duration must survive model omissions and confirmation.
+                ac_request = match_ac_off_timer(user_text)
+                if ac_request:
+                    for call in turn.tool_calls:
+                        if call.name == "control_room_ac":
+                            call.arguments.update(ac_request[1])
+                try:
+                    deferred = self._find_destructive(turn.tool_calls, user_text, voice_late)
+                except ActionRefused as exc:
+                    self._ghi_nhan_tool(exc.name)
+                    self._ghi_nhan_loi(f"{exc.name}: {exc.ly_do}")
+                    self._them_ket_qua(_refused(exc.name, exc.ly_do))
+                    final_text = f"Tôi chưa thực hiện: {exc.ly_do}"
+                    break
+                if deferred is not None:
+                    debug_tool = getattr(self.registry, "debug_event", None)
+                    if debug_tool is not None:
+                        debug_tool(
+                            f"Model yêu cầu {deferred['name']} — đang chờ người dùng duyệt",
+                            {"name": deferred["name"],
+                             "arguments": deferred.get("arguments") or {},
+                             "phrase": deferred.get("phrase")},
+                            level="WARNING")
+                    # KHÔNG chốt sổ ở đây: kết quả của lượt này chưa biết, nó nằm ở câu trả
+                    # lời của người dùng lượt sau (tu_choi / bo_giua_chung / xong). Sổ được
+                    # mang theo cùng `self.pending` và do `_resolve_pending` chốt.
+                    #
+                    # Nhưng GHI TÊN TOOL ngay bây giờ, dù nó chưa chạy: chữ ký một thất bại là
+                    # (case, tool, ket_qua), nên thiếu tên thì mọi bản ghi `tu_choi` giống hệt
+                    # nhau và không học được gì. Tool bị từ chối vẫn là tool model đã CHỌN.
+                    self._ghi_nhan_tool(deferred["name"])
+                    deferred["_camera_gesture_ready_at"] = time.monotonic()
+                    deferred["_asked_at"] = time.monotonic()
+                    self.pending = deferred
+                    shown = self._show_pending(deferred.get("preview"))
+                    # Có gì để NHÌN thì đừng bắt người dùng nghe lại — mắt đọc một lá thư
+                    # nhanh hơn tai nghe TTS đọc nó rất nhiều, và soát lỗi được.
+                    look = " Xin vui lòng kiểm tra bản nháp trên màn hình giúp tôi ạ." if shown else ""
+                    why = {"unsure": "Tôi chưa chắc đã nghe đúng. ",
+                           "late": "Tôi xử lý hơi lâu nên xin phép hỏi lại cho chắc chắn. "}.get(
+                               deferred.get("voice"), "")
+                    final_text = (f"{why}Cậu chủ có chắc chắn muốn {deferred['phrase']} không?{look} "
+                                  f"Xin nói 'có' để tôi tiến hành, hoặc 'không' để bỏ qua ạ.")
+                    break
+
+                results = [self._run_tool(c, user_text=user_text) for c in turn.tool_calls]
                 if ac_rule_requested:
-                    final_text = describe_automation_result(ac_rule_result)
-                break
+                    for call, result in zip(turn.tool_calls, results):
+                        if call.name == "configure_climate_automation" and not getattr(result, "is_error", False):
+                            ac_rule_result = result.content
+                if ac_timer_requested:
+                    for call, result in zip(turn.tool_calls, results):
+                        if call.name != "control_room_ac" or getattr(result, "is_error", False):
+                            continue
+                        try:
+                            saved = json.loads(result.content or "{}")
+                        except (TypeError, ValueError):
+                            continue
+                        if saved.get("status") in ("scheduled", "queued_for_mqtt", "published_to_broker",
+                                                  "received", "ir_sent", "node_result_ok_uncorrelated") and saved.get("run_until"):
+                            ac_timer_saved = True
 
-            # Chặn hành động khó hoàn tác: nếu model định gọi tool destructive, KHÔNG
-            # chạy ngay — hoãn lại + hỏi người dùng, chỉ thực thi khi họ đáp "có" ở lượt
-            # sau. Chốt trong CODE nên STT/model nghe nhầm cũng không lỡ tay.
-            # Từ chối xét TRƯỚC cả bước soi destructive: cái này không có đường đi
-            # tiếp, nên không cần dựng câu hỏi xác nhận làm gì.
-            tu_choi = self._find_refused(turn.tool_calls)
-            if tu_choi is not None:
-                debug_tool = getattr(self.registry, "debug_event", None)
-                if debug_tool is not None:
-                    debug_tool(
-                        f"Model yêu cầu {tu_choi['name']} nhưng bị từ chối",
-                        {"name": tu_choi["name"], "reason": tu_choi["ly_do"]},
-                        level="WARNING")
-                self._ghi_nhan_tool(tu_choi["name"], f"{tu_choi['name']}: bị từ chối")
-                final_text = f"Xin lỗi, {tu_choi['ly_do']}."
-                break
+                # Bề mặt tool được quyền MỞ THÊM tool giữa lượt (`IndexedTools` mở một nhóm).
+                # `getattr` chứ không phải method bắt buộc: `AllTools` và `Router` không có
+                # `expand`, và thêm một method rỗng vào hai lớp không bao giờ dùng tới nó là
+                # đúng thứ YAGNI cấm. Xem `docs/indexed_tools_spec.md` §3.
+                them = getattr(self.surface, "expand", None)
+                if them is not None:
+                    for call in turn.tool_calls:
+                        moi = them(call.name, call.arguments or {}, self.registry)
+                        if moi:
+                            # NỐI VÀO CUỐI, không chèn giữa và không sắp xếp lại: tool nằm
+                            # trong tiền tố gửi lên LLM, mà đổi tiền tố là mất KV cache —
+                            # 16–20 giây mỗi lượt trên Ollama (`test_prefix_stability.py`).
+                            tools = tools + moi
 
-            # A single explicit duration must survive model omissions and confirmation.
-            ac_request = match_ac_off_timer(user_text)
-            if ac_request:
-                for call in turn.tool_calls:
-                    if call.name == "control_room_ac":
-                        call.arguments.update(ac_request[1])
-            try:
-                deferred = self._find_destructive(turn.tool_calls, user_text)
-            except ActionRefused as exc:
-                self._ghi_nhan_tool(exc.name)
-                self._ghi_nhan_loi(f"{exc.name}: {exc.ly_do}")
-                final_text = f"Tôi chưa thực hiện: {exc.ly_do}"
-                break
-            if deferred is not None:
-                debug_tool = getattr(self.registry, "debug_event", None)
-                if debug_tool is not None:
-                    debug_tool(
-                        f"Model yêu cầu {deferred['name']} — đang chờ người dùng duyệt",
-                        {"name": deferred["name"],
-                         "arguments": deferred.get("arguments") or {},
-                         "phrase": deferred.get("phrase")},
-                        level="WARNING")
-                # KHÔNG chốt sổ ở đây: kết quả của lượt này chưa biết, nó nằm ở câu trả
-                # lời của người dùng lượt sau (tu_choi / bo_giua_chung / xong). Sổ được
-                # mang theo cùng `self.pending` và do `_resolve_pending` chốt.
-                #
-                # Nhưng GHI TÊN TOOL ngay bây giờ, dù nó chưa chạy: chữ ký một thất bại là
-                # (case, tool, ket_qua), nên thiếu tên thì mọi bản ghi `tu_choi` giống hệt
-                # nhau và không học được gì. Tool bị từ chối vẫn là tool model đã CHỌN.
-                self._ghi_nhan_tool(deferred["name"])
-                deferred["_camera_gesture_ready_at"] = time.monotonic()
-                self.pending = deferred
-                shown = self._show_pending(deferred.get("preview"))
-                # Có gì để NHÌN thì đừng bắt người dùng nghe lại — mắt đọc một lá thư
-                # nhanh hơn tai nghe TTS đọc nó rất nhiều, và soát lỗi được.
-                look = " Bạn xem bản nháp trên màn hình giúp tôi." if shown else ""
-                final_text = (f"Bạn có chắc muốn {deferred['phrase']} không?{look} "
-                              f"Nói 'có' để tôi làm, 'không' để bỏ qua.")
-                break
+                # Kết quả tool đã là câu hoàn chỉnh -> đọc thẳng, khỏi tốn 1 lượt LLM soạn lời.
+                shortcut = self._speakable_shortcut(iteration, turn.tool_calls, results)
+                if shortcut is not None:
+                    final_text, spoke_tool_output = shortcut, True
+                    break
 
-            results = [self._run_tool(c, user_text=user_text) for c in turn.tool_calls]
-            if ac_rule_requested:
-                for call, result in zip(turn.tool_calls, results):
-                    if call.name == "configure_climate_automation" and not getattr(result, "is_error", False):
-                        ac_rule_result = result.content
-            if ac_timer_requested:
-                for call, result in zip(turn.tool_calls, results):
-                    if call.name != "control_room_ac" or getattr(result, "is_error", False):
-                        continue
-                    try:
-                        saved = json.loads(result.content or "{}")
-                    except (TypeError, ValueError):
-                        continue
-                    if saved.get("status") in ("scheduled", "queued_for_mqtt", "published_to_broker",
-                                              "received", "ir_sent", "node_result_ok_uncorrelated") and saved.get("run_until"):
-                        ac_timer_saved = True
-
-            # Bề mặt tool được quyền MỞ THÊM tool giữa lượt (`IndexedTools` mở một nhóm).
-            # `getattr` chứ không phải method bắt buộc: `AllTools` và `Router` không có
-            # `expand`, và thêm một method rỗng vào hai lớp không bao giờ dùng tới nó là
-            # đúng thứ YAGNI cấm. Xem `docs/indexed_tools_spec.md` §3.
-            them = getattr(self.surface, "expand", None)
-            if them is not None:
-                for call in turn.tool_calls:
-                    moi = them(call.name, call.arguments or {}, self.registry)
-                    if moi:
-                        # NỐI VÀO CUỐI, không chèn giữa và không sắp xếp lại: tool nằm
-                        # trong tiền tố gửi lên LLM, mà đổi tiền tố là mất KV cache —
-                        # 16–20 giây mỗi lượt trên Ollama (`test_prefix_stability.py`).
-                        tools = tools + moi
-
-            # Kết quả tool đã là câu hoàn chỉnh -> đọc thẳng, khỏi tốn 1 lượt LLM soạn lời.
-            shortcut = self._speakable_shortcut(iteration, turn.tool_calls, results)
-            if shortcut is not None:
-                final_text, spoke_tool_output = shortcut, True
-                break
-
-            messages.append(Message(role="user", tool_results=results))
-        else:
-            logger.warning("Agent đạt giới hạn %d vòng công cụ", self.max_iterations)
-            final_text = "Xin lỗi, yêu cầu quá phức tạp nên tôi chưa hoàn tất được."
-            self._danh_dau_ket("het_vong")
+                messages.append(Message(role="user", tool_results=results))
+            else:
+                logger.warning("Agent đạt giới hạn %d vòng công cụ", self.max_iterations)
+                final_text = "Xin lỗi, yêu cầu quá phức tạp nên tôi chưa hoàn tất được."
+                self._danh_dau_ket("het_vong")
 
         text, emotion = _split_emotion(final_text)
         text = _clean_text(text)
@@ -377,9 +454,15 @@ class Agent:
             except Exception as e:   # hỏng chỗ này cùng lắm là đọc ra '@ten', không được làm câm trợ lý
                 logger.warning("Không thay được tham chiếu tên: %s", e)
 
+        if turn_decisions and self.pending is None and not spoke_tool_output:
+            if not verify_turn_response_times(text, turn_decisions):
+                logger.warning("LLM nêu mốc giờ ngoài Decision — dùng fallback tất định (§10.3)")
+                text = fallback_for_turn_decisions(turn_decisions)
+
         # Chốt sổ Ở ĐÂY chứ không phải lúc thoát vòng lặp: câu trả lời chỉ sạch sau
         # `_clean_text`, mà bộ dò lỗ hổng năng lực cần đọc đúng câu người dùng đã nghe.
         # `self.pending` còn đó = đang hoãn để hỏi -> sổ mang sang lượt sau, chưa chốt.
+        task = self._task                 # còn chờ xác nhận thì task chưa đóng, vẫn trả về
         if self.pending is None:
             self._chot_luot(dap=text)
 
@@ -399,7 +482,7 @@ class Agent:
             self.persona.record_interaction()      # thân thiết tăng dần theo tương tác
 
         self._remember(user_text, text)
-        return AgentReply(text=text, emotion=emotion)
+        return AgentReply(text=text, emotion=emotion, task=task)
 
     def _debug_llm_turn(self, turn, iteration, duration_ms):
         """Expose the provider-neutral raw turn before emotion/text cleanup."""
@@ -587,10 +670,16 @@ class Agent:
         return turn.text
 
     # ------------------------- nhật ký kết quả ------------------------- #
-    def _bat_dau_luot(self, user_text):
+    def _bat_dau_luot(self, user_text, parent_task_id=None):
         """Mở sổ theo dõi cho một lượt. Xem `memory/outcomes.py` cho ý nghĩa các trường."""
         self._luot = {"cau": user_text, "dap": "", "tool": [], "nhom": [], "so_vong": 0,
                       "nguon_ngoai": False, "loi": "", "ket": None}
+        self._task = Task("agent", parent_task_id=parent_task_id)
+
+    def _them_ket_qua(self, result):
+        """Nối kết quả một action vào task đang mở. Không có task (đã đóng) -> bỏ qua."""
+        if self._task is not None:
+            self._task.add(result)
 
     def _danh_dau_ket(self, ket_qua):
         """Ghi trước loại kết quả, để lát nữa chốt sổ cùng lúc với câu trả lời."""
@@ -606,10 +695,15 @@ class Agent:
         Gọi nhiều lần cho một lượt là vô hại: lần đầu đóng sổ, các lần sau không làm gì.
         Cần tính chất đó vì `run()` bọc ngoài bằng except để bắt ca `hong`.
         """
-        so = self._luot
+        so, task = self._luot, self._task
         self._luot = None
+        self._task = None
         if so is None:
             return
+        if self.task_sink is not None:
+            self.task_sink.record(task, tools=so["tool"], groups=so["nhom"],
+                                  nguon_ngoai=so["nguon_ngoai"],
+                                  memory_retrieval=so.get("memory_retrieval"))
         if ket_qua is None:
             ket_qua = so["ket"] or ("loi_tool" if so["loi"] else "xong")
         if self.outcomes is None:
@@ -652,7 +746,7 @@ class Agent:
                 return {"name": call.name, "ly_do": ly_do}
         return None
 
-    def _find_destructive(self, tool_calls, user_text=None):
+    def _find_destructive(self, tool_calls, user_text=None, voice_late=False):
         """Trả {name, arguments, phrase, preview} cho lời gọi CẦN DUYỆT đầu tiên, hoặc None.
 
         Chính sách "lời gọi nào cần duyệt" nằm ở `ToolRegistry.gate` — hàm này chỉ soi CẢ
@@ -663,7 +757,7 @@ class Agent:
         for call in tool_calls:
             can_duyet = self.registry.gate(call.name, call.arguments or {},
                                            nhiem=self._nhiem > 0,
-                                           user_text=user_text)
+                                           user_text=user_text, voice_late=voice_late)
             if can_duyet is not None:
                 return can_duyet
         return None
@@ -691,12 +785,64 @@ class Agent:
         """
         if self.pending is None:
             return None
+        if self._expire_pending():
+            return _EXPIRED_TEXT
         act = self.pending
         self.pending = None
         self._show_pending(None)              # xong việc -> dẹp panel
         if decision != "yes":
-            return "Được, tôi bỏ qua nhé."
+            return self._decline(act["name"], "Được, tôi bỏ qua nhé.")
         return self._run_tool_direct(act["name"], act["arguments"])
+
+    def _decline(self, name, text):
+        """Người dùng nói "không" ở cổng xác nhận: action `declined`, cùng task (D1)."""
+        self._them_ket_qua(ActionResult(text, name=name, status="declined",
+                                        reason="user_declined", layer="local"))
+        self._chot_luot("tu_choi", "nguoi_dung_noi_khong", dap=text)
+        return text
+
+    def _expire_pending(self):
+        """Hủy lời hỏi đã quá CONFIRMATION_TTL_S (R3.3). Trả True nếu vừa hủy."""
+        asked = (self.pending or {}).get("_asked_at")
+        if asked is None or time.monotonic() - asked <= CONFIRMATION_TTL_S:
+            return False
+        self.pending = None
+        self._show_pending(None)
+        if self._task is not None:
+            self._task.cancel("confirmation_expired")
+        self._chot_luot("bo_giua_chung", "loi_hoi_het_han")
+        return True
+
+    def _generate(self, **request):
+        """Gọi model với trần `LLM_TURN_CAP_SECONDS`; quá trần trả None và bỏ kết quả muộn.
+
+        Thread bị bỏ chờ không bị giết (không có cách dừng request HTTP an toàn), nên đếm
+        số thread còn chạy; quá `_MAX_ABANDONED_LLM` thì không mở request mới (R3.5).
+        """
+        self._abandoned_llm = [t for t in self._abandoned_llm if t.is_alive()]
+        if len(self._abandoned_llm) >= _MAX_ABANDONED_LLM:
+            logger.warning("Model còn %d lượt chậm chưa xong; không mở request mới",
+                           len(self._abandoned_llm))
+            return None
+        box = {}
+        context = contextvars.copy_context()
+
+        def call():
+            try:
+                box["turn"] = context.run(self.llm.generate, **request)
+            except BaseException as exc:          # chuyển lỗi về lượt chính
+                box["error"] = exc
+
+        worker = threading.Thread(target=call, daemon=True, name="llm-turn")
+        worker.start()
+        worker.join(config.LLM_TURN_CAP_SECONDS)
+        if worker.is_alive():
+            self._abandoned_llm.append(worker)
+            logger.warning("Model quá %.0f s; bỏ chờ lượt này", config.LLM_TURN_CAP_SECONDS)
+            return None
+        if "error" in box:
+            raise box["error"]
+        return box["turn"]
 
     def _resolve_pending(self, user_text):
         """Xử lý câu trả lời cho hành động đang chờ xác nhận.
@@ -705,25 +851,32 @@ class Agent:
         coi câu này là yêu cầu mới).
         """
         decision = match_confirmation(user_text)
+        if self._expire_pending():
+            if decision is None:              # câu mới: xử lý như yêu cầu mới
+                return None
+            self._remember(user_text, _EXPIRED_TEXT)
+            return AgentReply(text=_EXPIRED_TEXT, emotion="neutral")
         if decision is None:
             self.pending = None
             self._show_pending(None)          # bỏ chờ -> panel không được để lại lơ lửng
+            if self._task is not None:
+                self._task.cancel("superseded_by_new_request")
             self._chot_luot("bo_giua_chung", "nguoi_dung_noi_sang_chuyen_khac")
             return None
 
         act = self.pending
         self.pending = None
         self._show_pending(None)
+        task = self._task                     # lượt xác nhận tiếp tục task của lượt hỏi
         if decision == "no":
-            text = "Được, tôi không làm nữa."
-            self._chot_luot("tu_choi", "nguoi_dung_noi_khong", dap=text)
+            text = self._decline(act["name"], "Được, tôi không làm nữa.")
             self._remember(user_text, text)
-            return AgentReply(text=text, emotion="neutral")
+            return AgentReply(text=text, emotion="neutral", task=task)
 
         # decision == "yes" -> thực thi hành động đã hoãn (bỏ qua LLM cho chắc chắn).
         result = self._run_tool_direct(act["name"], act["arguments"])
         self._remember(user_text, result)
-        return AgentReply(text=result, emotion="happy")
+        return AgentReply(text=result, emotion="happy", task=task)
 
     def _run_tool_direct(self, name, arguments):
         """Chạy thẳng một tool theo tên, trả chuỗi kết quả (dùng khi đã được xác nhận).
@@ -731,22 +884,22 @@ class Agent:
         `confirmed=True` là chỗ DUY NHẤT mở cổng của registry, và chỉ tới được đây sau khi
         người dùng đã nói "có" hoặc bấm nút — xem `_resolve_pending` / `confirm_pending`.
         """
-        try:
-            output = str(self.registry.run(name, arguments, confirmed=True))
-            logger.info("🔧 (đã xác nhận) tool %s(%s) → %s", name, arguments, output[:150])
-            if name == "control_room_ac":
-                output = describe_ac_result(output, arguments)
+        result = self.registry.run_result(name, arguments, confirmed=True)
+        logger.info("🔧 (đã xác nhận) tool %s(%s) → %s/%s", name, arguments,
+                    result.status, result.reason)
+        self._them_ket_qua(result)
+        output = result.render
+        if name == "control_room_ac":
+            output = describe_ac_result(output, arguments)
+        # Chỉ ghi LỖI, không ghi lại tên: tên đã vào sổ từ lúc hoãn để hỏi, và đường
+        # duy nhất tới đây là qua cổng duyệt đó. Cùng tiêu chí lỗi với `_run_tool` để
+        # đường đã duyệt không chốt "xong" khi thiết bị báo lỗi (K9).
+        if result.is_error:
+            self._ghi_nhan_loi(f"{name}: {result.reason}")
+        else:
             self._note_habit(name, arguments)
-            # Chỉ ghi LỖI, không ghi lại tên: tên đã vào sổ từ lúc hoãn để hỏi, và đường
-            # duy nhất tới đây là qua cổng duyệt đó.
-            self._chot_luot(dap=output)
-            return output
-        except Exception as e:
-            logger.error("Tool %s lỗi khi thực thi sau xác nhận: %s", name, e)
-            loi_text = f"Xin lỗi, tôi gặp lỗi khi thực hiện: {e}"
-            self._ghi_nhan_loi(f"{name}: {e}")
-            self._chot_luot(dap=loi_text)
-            return loi_text
+        self._chot_luot(dap=output)
+        return output
 
     # ------------------------- thói quen ------------------------- #
     def _note_habit(self, name, arguments):
@@ -775,45 +928,16 @@ class Agent:
 
     # ------------------------- tool ------------------------- #
     def _run_tool(self, call, user_text=None) -> ToolResult:
-        try:
-            output = self.registry.run(
-                call.name, call.arguments, nhiem=self._nhiem > 0,
-                user_text=user_text)
-            # Log rõ tool nào được gọi + kết quả -> thấy ngay model có gọi tool không,
-            # hay chỉ bịa câu trả lời (phân biệt lỗi tool vs lỗi model yếu).
-            logger.info("🔧 tool %s(%s) → %s", call.name, call.arguments, str(output)[:150])
-            self._note_habit(call.name, call.arguments)
-
-            content = str(output)
-            # Nội dung do bên ngoài kiểm soát đi vào hội thoại dưới role="user" — tức
-            # ĐÚNG vai model được dạy phải nghe lời. Bọc lại trước khi nó tới đó.
-            ngoai = self.registry.get(call.name).untrusted_output
-            if ngoai:
-                content = untrusted.boc(content)
-            self._ghi_nhan_tool(call.name)
-            # Lượt có chạm nội dung ngoài -> đánh dấu. Việc B sẽ KHÔNG rút bài học từ
-            # những lượt này: bài học rút ra có thể mang theo chỉ dẫn bị tiêm, và nó sẽ
-            # sống trong trí nhớ dài hạn qua nhiều phiên. Xem spec §2.6(b).
-            if ngoai:
-                # Cả cửa sổ STM cộng lượt hiện tại: câu trả lời dựa trên nội dung này còn
-                # nằm trong ngữ cảnh chừng ấy lượt nữa.
-                self._nhiem = self.stm.max_turns + 1
-                if self._luot is not None:
-                    self._luot["nguon_ngoai"] = True
-            return ToolResult(tool_call_id=call.id, name=call.name, content=content)
-        except KeyError:
+        if not self.registry.has(call.name):
             logger.error("LLM gọi tool không tồn tại: %s", call.name)
             self._ghi_nhan_tool(call.name, f"{call.name}: không có công cụ tên này")
             return ToolResult(tool_call_id=call.id, name=call.name,
                               content=f"Không có công cụ tên '{call.name}'.",
                               is_error=True)
-        except ActionRefused as e:
-            # Cùng vai với nhánh `NeedsConfirmation` dưới: `_find_refused` đã soi cả lô
-            # ngay trước đó, tới được đây nghĩa là có đường chạy tool bỏ qua bước soi.
-            logger.error("Bỏ sót cổng từ chối cho %s — registry đã chặn.", call.name)
-            self._ghi_nhan_tool(call.name, f"{call.name}: bị từ chối")
-            return ToolResult(tool_call_id=call.id, name=call.name,
-                              content=f"Không thực hiện: {e.ly_do}.", is_error=True)
+        try:
+            result = self.registry.run_result(
+                call.name, call.arguments, nhiem=self._nhiem > 0,
+                user_text=user_text)
         except NeedsConfirmation as e:
             # KHÔNG tới được bằng đường bình thường: `_find_destructive` đã soi cả lô ngay
             # trước đó. Tới được nghĩa là có đường chạy tool mới nào đó bỏ qua bước soi —
@@ -823,8 +947,39 @@ class Agent:
             return ToolResult(tool_call_id=call.id, name=call.name,
                               content=f"Cần người dùng đồng ý trước khi {e.phrase}.",
                               is_error=True)
-        except Exception as e:  # tool lỗi -> báo lại LLM thay vì làm vỡ vòng lặp
-            logger.error("Tool %s lỗi: %s", call.name, e)
-            self._ghi_nhan_tool(call.name, f"{call.name}: {e}")
+        # Log rõ tool nào được gọi + kết quả -> thấy ngay model có gọi tool không,
+        # hay chỉ bịa câu trả lời (phân biệt lỗi tool vs lỗi model yếu).
+        logger.info("🔧 tool %s(%s) → %s/%s", call.name, call.arguments,
+                    result.status, result.reason)
+        self._them_ket_qua(result)
+        if result.status == "refused":
+            # `_find_refused` đã soi cả lô ngay trước đó, tới được đây nghĩa là có đường
+            # chạy tool bỏ qua bước soi.
+            logger.error("Bỏ sót cổng từ chối cho %s — registry đã chặn.", call.name)
+        if result.is_error:
+            # Lỗi nằm ở status chứ không chỉ ở exception: bridge ERROR hay IoT unavailable
+            # trả về bình thường vẫn phải làm lượt này KHÔNG được chốt "xong" (K1/K9).
+            self._ghi_nhan_tool(call.name, f"{call.name}: {result.reason}")
             return ToolResult(tool_call_id=call.id, name=call.name,
-                              content=f"Lỗi khi chạy: {e}", is_error=True)
+                              content=result.for_llm(), is_error=True)
+        self._note_habit(call.name, call.arguments)
+        content = result.render
+        # Nội dung do bên ngoài kiểm soát đi vào hội thoại dưới role="user" — tức
+        # ĐÚNG vai model được dạy phải nghe lời. Bọc lại trước khi nó tới đó.
+        ngoai = self.registry.get(call.name).untrusted_output
+        if ngoai:
+            content = untrusted.boc(content)
+        self._ghi_nhan_tool(call.name)
+        # Lượt có chạm nội dung ngoài -> đánh dấu. Việc B sẽ KHÔNG rút bài học từ
+        # những lượt này: bài học rút ra có thể mang theo chỉ dẫn bị tiêm, và nó sẽ
+        # sống trong trí nhớ dài hạn qua nhiều phiên. Xem spec §2.6(b).
+        if ngoai:
+            # Cả cửa sổ STM cộng lượt hiện tại: câu trả lời dựa trên nội dung này còn
+            # nằm trong ngữ cảnh chừng ấy lượt nữa.
+            self._nhiem = self.stm.max_turns + 1
+            if self._luot is not None:
+                self._luot["nguon_ngoai"] = True
+        # Dòng trạng thái đứng NGOÀI khối bọc nội dung ngoài: nó do code viết, không phải
+        # do trang web hay thư viết.
+        return ToolResult(tool_call_id=call.id, name=call.name,
+                          content=result.for_llm(content))

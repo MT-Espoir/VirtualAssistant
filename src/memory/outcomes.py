@@ -42,8 +42,9 @@ gửi đi đâu. `clear()` xoá sạch.
 import io
 import json
 import os
+import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from utils.logger import get_logger
 
@@ -55,6 +56,104 @@ KET_QUA = ("xong", "loi_tool", "tu_choi", "bo_giua_chung", "het_vong", "hong")
 MAX_CAU = 300
 # Câu trợ lý đáp dài hơn (đọc kết quả tìm kiếm, tóm tắt trang) nhưng vẫn phải có trần.
 MAX_DAP = 600
+
+# Bản ghi hợp đồng kết quả R1 (spec §9.1). Không có trường này = bản ghi legacy.
+CONTRACT_VERSION = 1
+# Thời gian giữ outcome (D2); job purge chạy lúc mở sink và mỗi ngày một lần sau đó.
+OUTCOME_RETENTION = timedelta(days=90)
+_PURGE_EVERY = timedelta(days=1)
+
+
+def outcome_label(record):
+    """Nhãn kết quả của một bản ghi, đọc theo `contract_version` (spec R1 §9.1, R1.4).
+
+    Bản ghi cũ không bao giờ thành `verified`: "xong" cũ chỉ nói không có tool nào nổ,
+    không nói hậu điều kiện đã đạt, nên đọc là `legacy_completed_unverified`.
+    """
+    if record.get("contract_version"):
+        return record.get("status")
+    if record.get("ket_qua") == "xong":
+        return "legacy_completed_unverified"
+    return record.get("ket_qua")
+
+
+def is_verified_outcome(record):
+    """Nhãn dương dùng được để học/đo: chỉ task hợp đồng mới, `verified`, không legacy."""
+    return (bool(record.get("contract_version")) and record.get("status") == "verified"
+            and not record.get("legacy"))
+
+
+def task_record(task, nguon_ngoai=False, memory_retrieval=None):
+    """Task -> payload một dòng `interaction_outcomes`. Chỉ metadata đã allowlist.
+
+    Không có câu người dùng, câu trả lời, đối số tool hay `render` của action: những thứ
+    đó có thể chứa nội dung cá nhân và không cần để biết kết quả (spec §9.1, §11).
+    """
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "task_id": task.task_id,
+        "entry_point": task.entry_point,
+        "parent_task_id": task.parent_task_id,
+        "status": task.status,
+        "reason": task.reason,
+        "legacy": task.legacy,
+        "nguon_ngoai": bool(nguon_ngoai),
+        # Trace truy hồi trí nhớ đã ẩn danh (hash/source/score, Phase 4-lite); None nếu
+        # entry point không truy hồi trí nhớ.
+        "memory_retrieval": memory_retrieval,
+        "actions_summary": [
+            {"action_id": a.action_id, "name": a.name, "status": a.status,
+             "reason": a.reason, "layer": a.layer,
+             "side_effect_possible": a.side_effect_possible, "legacy": a.legacy,
+             # Mốc monotonic chỉ có nghĩa trong một process -> lưu thời lượng (R1.5).
+             "evidence_policy": a.evidence_policy, "duration_ms": a.duration_ms,
+             "evidence": [{k: v for k, v in e.items() if k != "observed_at"}
+                          for e in a.evidence]}
+            for a in task.actions],
+    }
+
+
+class TaskOutcomeSink:
+    """Ghi một dòng mỗi task vào SQLite và giữ hạn 90 ngày (R1.4).
+
+    Chỉ quan sát: lỗi ghi/purge bị nuốt kèm log, không bao giờ làm hỏng lượt trò chuyện.
+    """
+
+    def __init__(self, database, clock=datetime.now):
+        self.database = database
+        self.clock = clock
+        self.phien = uuid.uuid4().hex[:8]
+        self._lock = threading.Lock()
+        self._purged_at = None
+        self._maybe_purge()
+
+    def record(self, task, tools=(), groups=(), nguon_ngoai=False, memory_retrieval=None):
+        if task is None:
+            return
+        try:
+            self.database.record_task_outcome(
+                task_record(task, nguon_ngoai, memory_retrieval),
+                occurred_at=self.clock().isoformat(timespec="seconds"),
+                session_id=self.phien,
+                tools=tools or [a.name for a in task.actions], groups=groups)
+        except Exception as e:
+            logger.warning("Không ghi được outcome task: %s", e)
+        self._maybe_purge()
+
+    def _maybe_purge(self):
+        now = self.clock()
+        with self._lock:
+            if self._purged_at is not None and now - self._purged_at < _PURGE_EVERY:
+                return
+            self._purged_at = now
+        try:
+            removed = self.database.purge_outcomes_before(
+                (now - OUTCOME_RETENTION).isoformat(timespec="seconds"))
+            if removed:
+                logger.info("Đã xóa %d outcome quá %d ngày", removed,
+                            OUTCOME_RETENTION.days)
+        except Exception as e:
+            logger.warning("Không purge được outcome: %s", e)
 
 
 class OutcomeLog:

@@ -1,10 +1,10 @@
-"""R0 release data boundaries. Diagnostics contain metadata, never user content."""
+"""R0 release data boundaries. Log file/console chỉ chứa metadata, không nội dung người dùng.
+
+Panel debug (dev-only) nhận đầy đủ nội dung qua `utils.debug`; xem `utils/events.py`."""
 import logging
 import math
 import re
 
-CATEGORIES = {'system', 'tool', 'llm', 'voice', 'assistant', 'agent', 'activity', 'camera', 'log', 'ui'}
-LEVELS = {'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL', 'SUCCESS'}
 NUMERIC_FIELDS = {'duration_ms', 'characters', 'line_breaks', 'blank_line_boundaries', 'iteration',
                   'alternative_count', 'stt_confidence', 'idle_seconds', 'speech_start_seconds',
                   'trailing_silence_seconds', 'peak_rms', 'noise_floor', 'chunk_count', 'sample_rate',
@@ -54,13 +54,6 @@ def diagnostic_data(value):
     return result
 
 
-def diagnostic_event(category, message=None, data=None, level='INFO'):
-    category = category if isinstance(category, str) and category in CATEGORIES else 'system'
-    level = level if isinstance(level, str) and level in LEVELS else 'INFO'
-    safe = diagnostic_data(data)
-    return category, f"{category}: {safe['event_code']}" if 'event_code' in safe else f'{category} event', safe, level
-
-
 def log_message(record):
     """Render only allowlisted metadata passed as ``extra={'diagnostic': {...}}``."""
     data = diagnostic_data(getattr(record, 'diagnostic', None))
@@ -85,9 +78,27 @@ class MetadataLogFormatter(logging.Formatter):
         return super().format(safe)
 
 
+def panel_text(record):
+    """Câu log đầy đủ (kèm traceback) cho panel debug; giữ bản đã chụp nếu có."""
+    if hasattr(record, "panel_text"):
+        return record.panel_text
+    try:
+        text = record.getMessage()
+    except Exception:
+        text = str(record.msg)
+    if record.exc_info:
+        text += "\n" + logging.Formatter().formatException(record.exc_info)
+    return text
+
+
 class MetadataLogFilter(logging.Filter):
-    """Protect product logger records before any current/future handler sees them."""
+    """Protect product logger records before any current/future handler sees them.
+
+    Bản đầy đủ (câu log + traceback) được giữ trên `record.panel_text` cho DUY NHẤT
+    handler panel debug (`utils.debug.DebugBusLogHandler`); file/console chỉ thấy metadata.
+    """
     def filter(self, record):
+        record.panel_text = panel_text(record)
         record.msg, record.args = log_message(record), ()
         record.exc_info = record.exc_text = record.stack_info = None
         record.name = logger_group(record.name)
