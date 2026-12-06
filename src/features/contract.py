@@ -13,7 +13,7 @@ Xem `docs/module_refactor_sprint.md`.
 
 import json
 from dataclasses import dataclass, field, fields
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from utils.logger import get_logger
 
@@ -111,6 +111,11 @@ class Feature:
     # Fast-path: các mẫu khớp thẳng ra tool, KHÔNG tốn lượt LLM nào. Xem `features/fast.py`.
     fast_paths: Tuple = ()
 
+    # Chia sẻ tool chéo case cho Router: {case_đích -> (tên_tool, ...)}.
+    # Khai báo tại chính feature SỞ HỮU tool và lọc theo tập `added` lúc nạp,
+    # tránh tạo bảng chép tay thứ hai trong `agent/router.py`.
+    share_with_cases: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+
     # Hook dựng panel UI. CHƯA CÓ AI DÙNG — `_open_place_from_panel` vẫn ở `app.py` vì gom
     # được nó đòi thiết kế hook UI chung. Giữ trường ở đây là ghi nợ có tên, không phải
     # thiết kế đã chốt.
@@ -145,6 +150,7 @@ class LoadedFeature:
     prompt: str = ""
     router_hint: str = ""
     fast_paths: Tuple = ()
+    shared_tools: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass
@@ -164,6 +170,19 @@ class LoadReport:
         với registry được nữa. Feature không có tool bị bỏ qua (case rỗng vô nghĩa).
         """
         return {f.name: list(f.tools) for f in self.loaded if f.tools}
+
+    def case_companions(self) -> dict:
+        """{case_đích -> [tên tool]} được các feature khác chia sẻ thêm cho Router."""
+        out: Dict[str, List[str]] = {}
+        for f in self.loaded:
+            for target_case, names in f.shared_tools.items():
+                if not names:
+                    continue
+                bucket = out.setdefault(target_case, [])
+                for name in names:
+                    if name not in bucket:
+                        bucket.append(name)
+        return out
 
     def prompt_fragments(self) -> List[Tuple[str, str]]:
         """[(tên case, đoạn prompt)] theo thứ tự nạp — thứ tự này phải ỔN ĐỊNH."""
@@ -235,10 +254,18 @@ def load_features(registry, ctx: FeatureContext, features) -> LoadReport:
             logger.warning("feature %s vượt trần specs: %d/%d chars",
                            feature.name, spec_chars, feature.max_spec_chars)
 
+        added_set = set(added)
+        shared_tools = {
+            target_case: tuple(n for n in tool_names if n in added_set)
+            for target_case, tool_names in (feature.share_with_cases or {}).items()
+        }
+        shared_tools = {k: v for k, v in shared_tools.items() if v}
+
         report.loaded.append(LoadedFeature(name=feature.name, tools=added,
                                            spec_chars=spec_chars, prompt=feature.prompt,
                                            router_hint=feature.router_hint,
-                                           fast_paths=feature.fast_paths))
+                                           fast_paths=feature.fast_paths,
+                                           shared_tools=shared_tools))
         logger.debug("feature %s: %d tool, %d chars", feature.name, len(added), spec_chars)
 
     if report.spec_chars > SPEC_CHARS_BUDGET:

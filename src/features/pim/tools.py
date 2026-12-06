@@ -174,6 +174,14 @@ def _register_contact_tools(reg: ToolRegistry, contacts):
     ))
 
 
+_CALENDAR_READ_TOOLS = frozenset({"gws_calendar_today", "gws_calendar_upcoming"})
+_CALENDAR_FALLBACK_HINT = (
+    "Google Calendar hiện lỗi/không khả dụng; hãy kiểm tra lịch nội bộ chỉ đọc bằng "
+    "smart_schedule(intent='list_schedule'), list_reminders hoặc list_tasks (nếu có) "
+    "rồi trả lời phần lấy được kèm ghi chú ngắn rằng Google Calendar đang lỗi."
+)
+
+
 def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywords=None):
     """Đăng ký mỗi tool của MCP server thành một Tool: handler gọi `mcp.call_tool`. Tool
     GHI (heuristic theo tên: send/create/delete...) đánh dấu destructive -> cổng xác nhận.
@@ -217,6 +225,8 @@ def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywo
             logger.warning("Bỏ qua MCP tool trùng tên: %s", name)
             continue
         destructive = is_destructive_tool(name, keywords)
+        fallback_hint = (_CALENDAR_FALLBACK_HINT
+                         if (name in _CALENDAR_READ_TOOLS and not destructive) else None)
         reg.register(Tool(
             name=name,
             description=spec.get("description", ""),
@@ -232,6 +242,7 @@ def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywo
             # Gắn cho MỌI tool: tool không mang hình dạng email thì email_draft trả None
             # -> không panel, không cổng, luồng y như cũ.
             preview=lambda **a: email_draft(giai_tham_chieu(a, contacts)),
+            fallback_hint=fallback_hint,
         ))
 
 

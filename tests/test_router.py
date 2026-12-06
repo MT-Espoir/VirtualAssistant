@@ -204,3 +204,43 @@ def test_khong_tool_nao_bi_bo_roi_ngoai_moi_case():
     thuoc_case = {ten for case, ns in CT.items() if ns for ten in ns}
     bo_roi = [n for n in reg.names() if n not in thuoc_case]
     assert not bo_roi, f"tool không thuộc case nào -> router che mất: {bo_roi}"
+
+
+def test_case_companions_include_schedule_and_task_for_pim():
+    """Các tool lịch nội bộ chia sẻ sang 'pim' và 'schedule' phải được suy ra từ feature đã nạp."""
+    companions = full_report().case_companions()
+    assert set(companions["pim"]) >= {"smart_schedule", "list_reminders", "list_tasks"}
+    assert "list_tasks" in companions["schedule"]
+
+
+def test_pim_and_schedule_share_calendar_companions_without_gmail_leak():
+    """Case 'pim' thấy được lịch nội bộ để fallback; case 'schedule' chỉ thấy tool đọc Google Calendar."""
+    from unittest.mock import MagicMock
+    from features.contract import FeatureContext
+    from features.registry import build_registry
+
+    mcp = _FakeMCP(["gws_calendar_today", "gws_calendar_upcoming", "gws_gmail_unread", "gws_gmail_send"])
+    reg, rep = build_registry(
+        FeatureContext(
+            actions=_FakeActions(),
+            mcp=mcp,
+            contacts=MagicMock(),
+            scheduler=MagicMock(),
+            scheduler_core=MagicMock(),
+            tasks=MagicMock(),
+        )
+    )
+    reg_order = [s["name"] for s in reg.specs()]
+
+    for prefix in ("", "gws_"):
+        router = Router.from_report(_FakeLLM("pim"), rep, mcp_prefix=prefix)
+        _, pim_specs = router.select("lịch hôm nay", reg)
+        pim_names = [s["name"] for s in pim_specs]
+        assert {"gws_calendar_today", "gws_calendar_upcoming", "smart_schedule", "list_reminders", "list_tasks"} <= set(pim_names)
+        assert pim_names == [n for n in reg_order if n in set(pim_names)]
+
+        _, sch_specs = router.select_for_case("schedule", reg)
+        sch_names = {s["name"] for s in sch_specs}
+        assert {"smart_schedule", "list_reminders", "list_tasks", "gws_calendar_today", "gws_calendar_upcoming"} <= sch_names
+        assert "gws_gmail_unread" not in sch_names
+        assert "gws_gmail_send" not in sch_names

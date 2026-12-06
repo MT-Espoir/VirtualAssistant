@@ -145,7 +145,12 @@ def test_moi_case_da_thu_hep_nam_trong_tran_case():
     """Bắt MỘT case phình lên dù tổng còn chỗ — nhóm to là nhóm model chọn sai nhiều."""
     reg, report = _registry_va_report()
     bang = case_tools_from(report)
-    router = Router(None, bang, {"base": "", "cases": {}, "router": ""})
+    router = Router(
+        None,
+        bang,
+        {"base": "", "cases": {}, "router": ""},
+        companions=report.case_companions(),
+    )
     vuot = {}
     for case in bang:
         if case == "general":

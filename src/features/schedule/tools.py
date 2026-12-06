@@ -27,10 +27,10 @@ def register(reg, ctx):
     hud = ctx.schedule_hud if isinstance(ctx.schedule_hud, ScheduleHudController) else None
     if ctx.scheduler is None and core is None:
         return
-    _register_schedule_tools(reg, ctx.scheduler, core=core, hud=hud)
+    _register_schedule_tools(reg, ctx.scheduler, core=core, hud=hud, mcp=ctx.mcp)
 
 
-def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
+def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None, mcp=None):
     def reject_care_policy_collision(command=None, **_):
         value = strip_accents(str(command or "").lower())
         late_terms = ("nhac khuya", "nhat khuya", "thuc khuya", "late night")
@@ -90,7 +90,7 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
         return f"Được, tôi sẽ tự làm giúp bạn lúc {fire.strftime('%H:%M %d/%m')}: {command}."
 
     def smart_schedule(**kwargs):
-        out = run_smart_schedule(core, kwargs)
+        out = run_smart_schedule(core, kwargs, mcp=mcp)
         if hud is not None:
             intent_name = (kwargs or {}).get("intent")
             if intent_name == "list_schedule":

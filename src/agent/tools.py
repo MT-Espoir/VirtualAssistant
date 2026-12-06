@@ -127,6 +127,10 @@ class Tool:
     # Xem `docs/alice_result_contract_spec.md` §5.
     evidence_policy: str = None
 
+    # Gợi ý nguồn thay thế CHỈ ĐỌC khi tool read-only này lỗi (`RemoteError`/`handler_exception`).
+    # Tuyệt đối không áp dụng nếu tool là destructive (chốt ở `_classified`).
+    fallback_hint: str = None
+
     def __post_init__(self):
         if self.evidence_policy is not None and self.evidence_policy not in EVIDENCE_POLICIES:
             raise ValueError(f"evidence_policy không hợp lệ: {self.evidence_policy}")
@@ -446,6 +450,15 @@ class ToolRegistry:
         result.evidence_policy = tool.evidence_policy
         return result
 
+    def _fallback_hint(self, tool, arguments) -> str:
+        """Trả hậu tố gợi ý dự phòng cho tool chỉ đọc, không bao giờ cho tool destructive."""
+        if not tool.fallback_hint:
+            return ""
+        args = arguments if isinstance(arguments, dict) else {}
+        if _co(tool.destructive, args):
+            return ""
+        return f"\n[Gợi ý dự phòng: {tool.fallback_hint}]"
+
     def _classified(self, tool, name, arguments, options):
         try:
             output = self.run(name, arguments, **options)
@@ -455,11 +468,13 @@ class ToolRegistry:
             return ActionResult(f"Không thực hiện: {str(exc.ly_do).rstrip('.')}.", name=name,
                                 status="refused", reason="policy_refused", layer="local")
         except RemoteError as exc:
-            return ActionResult(f"Lỗi khi chạy: {exc}", name=name, status=exc.status,
+            hint = self._fallback_hint(tool, arguments)
+            return ActionResult(f"Lỗi khi chạy: {exc}{hint}", name=name, status=exc.status,
                                 reason=exc.reason, layer=exc.layer,
                                 side_effect_possible=exc.status == "unknown")
         except Exception as exc:
-            return ActionResult(f"Lỗi khi chạy: {exc}", name=name, status="failed",
+            hint = self._fallback_hint(tool, arguments)
+            return ActionResult(f"Lỗi khi chạy: {exc}{hint}", name=name, status="failed",
                                 reason="handler_exception", layer="local")
         return _classify_output(tool, output)
 

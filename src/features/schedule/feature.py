@@ -11,4 +11,5 @@ FEATURE = Feature(
     prompt=CASE_SCHEDULE,
     router_hint=ROUTER_HINT,
     max_spec_chars=2_300,
+    share_with_cases={"pim": ("smart_schedule", "list_reminders")},
 )

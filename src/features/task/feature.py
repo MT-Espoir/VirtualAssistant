@@ -12,4 +12,5 @@ FEATURE = Feature(
     prompt=CASE_TASK,
     router_hint=ROUTER_HINT,
     max_spec_chars=1_600,
+    share_with_cases={"pim": ("list_tasks",), "schedule": ("list_tasks",)},
 )

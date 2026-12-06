@@ -40,6 +40,7 @@ from utils.telemetry import measured
 from memory.timefmt import format_now
 from scheduler.alice_bridge import (
     fallback_for_turn_decisions,
+    record_turn_allowed_times,
     turn_decision_scope,
     verify_turn_response_times,
 )
@@ -64,6 +65,12 @@ _SCHEDULE_TOOL_NAMES = frozenset({
     "list_reminders",
     "cancel_reminder",
     "smart_schedule",
+})
+
+_COMPANION_TIME_TOOLS = frozenset({
+    "gws_calendar_today",
+    "gws_calendar_upcoming",
+    "list_reminders",
 })
 
 
@@ -964,6 +971,8 @@ class Agent:
                               content=result.for_llm(), is_error=True)
         self._note_habit(call.name, call.arguments)
         content = result.render
+        if call.name in _COMPANION_TIME_TOOLS:
+            record_turn_allowed_times(content)
         # Nội dung do bên ngoài kiểm soát đi vào hội thoại dưới role="user" — tức
         # ĐÚNG vai model được dạy phải nghe lời. Bọc lại trước khi nó tới đó.
         ngoai = self.registry.get(call.name).untrusted_output
