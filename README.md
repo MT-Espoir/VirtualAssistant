@@ -32,7 +32,7 @@ rồi tăng âm lượng lên 60"* thì nó làm **cả hai việc**, không d�
 
 ## Demo
 
-### Teaser (30 giây)
+### Teaser
 
 [![ALICE Teaser 30s](assets/alice_teaser.gif)](assets/alice_intro_30s.mp4)
 
