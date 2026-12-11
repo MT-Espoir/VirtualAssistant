@@ -30,6 +30,22 @@ rồi tăng âm lượng lên 60"* thì nó làm **cả hai việc**, không d�
 
 ---
 
+## Demo
+
+### Teaser (30 giây)
+
+[![ALICE Teaser 30s](assets/alice_teaser.gif)](assets/alice_intro_30s.mp4)
+
+▶ **[Xem / tải bản MP4 1080p có âm thanh (`alice_intro_30s.mp4`)](assets/alice_intro_30s.mp4)**
+
+### Full Demo (YouTube)
+
+[![Xem Full Demo ALICE trên YouTube](https://img.youtube.com/vi/DfFXMrA3ktk/maxresdefault.jpg)](https://youtu.be/DfFXMrA3ktk)
+
+▶ **[Xem bản demo đầy đủ trên YouTube](https://youtu.be/DfFXMrA3ktk)** — gồm 5 phần quay trực tiếp trên Windows: điều khiển hệ thống & HUD tiến trình, lịch hẹn + Gmail/Calendar (MCP) & xác nhận bằng Camera AI, nghiên cứu địa điểm đa nguồn, IoT Gateway (MQTT), và chạy toàn bộ bộ kiểm thử tự động.
+
+---
+
 <details>
 <summary><b>Trợ lý làm được gì</b></summary>
 
