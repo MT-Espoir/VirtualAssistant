@@ -20,68 +20,38 @@ def register(reg, ctx):
     """Đăng ký tool của feature `task` theo đúng thứ tự đăng ký cũ."""
     core = ctx.scheduler_core if isinstance(ctx.scheduler_core, SchedulerService) else None
     hud = ctx.schedule_hud if isinstance(ctx.schedule_hud, ScheduleHudController) else None
-    if ctx.tasks is not None or core is not None:
-        _register_task_tools(reg, ctx.tasks, core=core, hud=hud)
+    if core is not None:
+        _register_task_tools(reg, core, hud=hud)
     if ctx.routines is not None:
         _register_routine_tools(reg, ctx.routines)
 
 
-def _register_task_tools(reg: ToolRegistry, tasks, core=None, hud=None):
-    """Tool quản lý VIỆC CẦN LÀM (to-do). Khớp việc theo từ khoá trong nội dung; khớp nhiều
-    -> hỏi lại, không đoán bừa. remove_task là destructive -> Agent tự hỏi xác nhận."""
+def _register_task_tools(reg: ToolRegistry, core: SchedulerService, hud=None):
+    """Tool quản lý VIỆC CẦN LÀM (to-do) qua SchedulerService SQLite."""
 
     def add_task(text, due=None):
-        if core is not None:
-            out = add_core_task(core, text, due=due)
-            if hud is not None:
-                hud.refresh_if_open()
-            return out
-        t = tasks.add(text, due=due)
-        if t is None:
-            return "Bạn muốn thêm việc gì? Hãy nói nội dung việc cần làm."
-        return f'Đã thêm việc: "{t["text"]}".'
+        out = add_core_task(core, text, due=due)
+        if hud is not None:
+            hud.refresh_if_open()
+        return out
 
     def list_tasks(include_done=False):
-        if core is not None:
-            out = list_core_tasks(core, include_done=include_done)
-            if hud is not None:
-                hud.open_hud(view="tasks")
-            return out
-        items = tasks.list(include_done=include_done)
-        if not items:
-            return "Hiện không có việc nào cần làm."
-        lines = "\n".join(f'- {"(xong) " if t["done"] else ""}{t["text"]}' for t in items)
-        return f"Có {len(items)} việc:\n{lines}"
+        out = list_core_tasks(core, include_done=include_done)
+        if hud is not None:
+            hud.open_hud(view="tasks")
+        return out
 
     def complete_task(keyword):
-        if core is not None:
-            out = complete_core_task(core, keyword)
-            if hud is not None:
-                hud.refresh_if_open()
-            return out
-        matches = [m for m in tasks.find(keyword) if not m["done"]]
-        if not matches:
-            return f"Không thấy việc nào chưa xong giống '{keyword}'."
-        if len(matches) > 1:
-            names = ", ".join(f'"{m["text"]}"' for m in matches)
-            return f"Có {len(matches)} việc khớp: {names}. Bạn muốn hoàn thành việc nào?"
-        tasks.complete(matches[0]["id"])
-        return f'Đã đánh dấu xong: "{matches[0]["text"]}".'
+        out = complete_core_task(core, keyword)
+        if hud is not None:
+            hud.refresh_if_open()
+        return out
 
     def remove_task(keyword):
-        if core is not None:
-            out = remove_core_task(core, keyword)
-            if hud is not None:
-                hud.refresh_if_open()
-            return out
-        matches = tasks.find(keyword)          # cả việc đã xong cũng xoá được
-        if not matches:
-            return f"Không thấy việc nào giống '{keyword}'."
-        if len(matches) > 1:
-            names = ", ".join(f'"{m["text"]}"' for m in matches)
-            return f"Có {len(matches)} việc khớp: {names}. Bạn muốn xoá việc nào?"
-        removed = tasks.remove(matches[0]["id"])
-        return f'Đã xoá việc: "{removed["text"]}".'
+        out = remove_core_task(core, keyword)
+        if hud is not None:
+            hud.refresh_if_open()
+        return out
 
     reg.register(Tool(
         name="add_task",

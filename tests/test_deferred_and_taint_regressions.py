@@ -16,7 +16,9 @@ from conftest import full_report, registry_with
 from features import fast as feature_fast
 from features.schedule.tools import _parse_fire_time
 from llm.client import AssistantTurn, ToolCall
-from services.scheduler import ReminderScheduler
+from scheduler.reminders import ReminderEngine
+from scheduler.service import SchedulerService
+from scheduler.store import SchedulerStore
 from utils.events import AssistantBus
 from voice.fast_commands import has_deferred_schedule, split_compound_clauses
 
@@ -80,14 +82,20 @@ def test_deferred_commands_not_hijacked_or_split_by_fast_path():
     assert reply == "Đã xử lý."
 
 
-def test_schedule_action_supports_delay_seconds_and_scheduler_wakes_early():
+def test_schedule_action_supports_delay_seconds_and_scheduler_wakes_early(tmp_path):
     now = datetime(2030, 1, 1, 12, 0, 0)
     assert _parse_fire_time(delay_seconds=5, now=now) == now + timedelta(seconds=5)
     assert _parse_fire_time(delay_minutes="5 giây", now=now) == now + timedelta(seconds=5)
 
-    sched = MagicMock()
-    sched.add.return_value = {"id": "abc123"}
-    reg = registry_with(actions=MagicMock(), scheduler=sched)
+    store = SchedulerStore(tmp_path / "sched.db")
+    fired = threading.Event()
+    received = []
+    engine = ReminderEngine(
+        store,
+        on_action=lambda item: (received.append((item.action_command, item.kind)), fired.set()),
+    )
+    svc = SchedulerService(store, reminder_engine=engine)
+    reg = registry_with(actions=MagicMock(), scheduler_core=svc)
     with pytest.raises(NeedsConfirmation):
         reg.run("schedule_action", {"command": "tạm dừng video", "delay_seconds": 5})
 
@@ -97,29 +105,25 @@ def test_schedule_action_supports_delay_seconds_and_scheduler_wakes_early():
         confirmed=True,
     )
     assert "tạm dừng video" in out
-    sched.add.assert_called_once()
-    assert sched.add.call_args.kwargs.get("kind") == "do"
+    assert len(svc.list_actions()) == 1
 
-    # Real ReminderScheduler wakes early for sub-poll_interval tasks
-    fired = threading.Event()
-    received = []
-    path = _temp_store()
-    real_sched = ReminderScheduler(
-        notify=lambda m, k, **_: (received.append((m, k)), fired.set()),
-        store_path=path,
-        poll_interval=30,
+    # ReminderEngine wakes early for sub-second / sub-poll tasks
+    engine2 = ReminderEngine(
+        SchedulerStore(tmp_path / "wake.db"),
+        on_action=lambda item: (received.append((item.action_command, item.kind)), fired.set()),
     )
-    assert real_sched._next_wait_seconds(now=now) == 30.0
-    real_sched.start()
+    svc2 = SchedulerService(engine2.store, reminder_engine=engine2)
+    received.clear()
+    fired.clear()
+    assert engine2.next_fire_utc() is None
+    engine2.start_thread()
     try:
-        real_sched.add("tạm dừng video", datetime.now() + timedelta(seconds=0.25), kind="do")
-        assert real_sched._next_wait_seconds() < 1.0
-        assert fired.wait(timeout=2.5) is True
-        assert received == [("tạm dừng video", "do")]
+        svc2.schedule_action("tạm dừng video", datetime.now() + timedelta(seconds=0.25))
+        assert engine2.next_fire_utc() is not None
+        assert fired.wait(timeout=3.0) is True
+        assert received == [("tạm dừng video", "ACTION")]
     finally:
-        real_sched.stop()
-        if os.path.exists(path):
-            os.unlink(path)
+        engine2.stop_thread()
 
 
 def test_historical_taint_allows_explicit_user_list_processes_but_blocks_abuse():

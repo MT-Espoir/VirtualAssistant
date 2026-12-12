@@ -65,11 +65,9 @@ class FeatureContext:
     places: object = None        # PlacesService
     profile: object = None       # UserProfile
     routines: object = None      # RoutineStore
-    scheduler: object = None     # ReminderScheduler
     scheduler_core: object = None  # SchedulerService
     schedule_hud: object = None    # ScheduleHudController
     screen: object = None        # ScreenController
-    tasks: object = None         # TaskStore
 
 
 _CONTEXT_FIELDS = frozenset(f.name for f in fields(FeatureContext))

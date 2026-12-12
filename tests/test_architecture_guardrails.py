@@ -15,11 +15,11 @@ LOC_LIMITS = {
     "src/features/salm/care_language.py": 408,
     "src/features/browser/tools.py": 416,
     "src/features/places/service.py": 418,
-    "src/services/browser_bridge.py": 423,
+    "src/services/browser_bridge.py": 436,   # R06: is_stopped + timed stop()
     "src/features/places/tools.py": 436,
     "src/services/browser_protocol.py": 439,
     "src/features/pim/tools.py": 440,
-    "src/scheduler/calendar_sources.py": 459,
+    "src/scheduler/calendar_sources.py": 452,
     "src/scheduler/resolver.py": 467,
     "src/ui/panels.py": 468,
     "src/voice/recorder.py": 475,
@@ -35,20 +35,20 @@ LOC_LIMITS = {
     "src/research/acquire.py": 538,
     "src/features/places/deep_research.py": 539,
     "src/scheduler/expander.py": 555,
-    "src/scheduler/store.py": 570,         # PR-0.2: v2 reminders DND columns
+    "src/scheduler/store.py": 688,         # ADR-16: v3 schema + ACTION legacy migration
     "src/components/personality/personality_learner.py": 565,
-    "src/scheduler/reminders.py": 627,     # PR-0.2: CAS mark_fired & DND backoff
-    "src/scheduler/hud_controller.py": 734,
+    "src/scheduler/reminders.py": 667,     # ADR-16: single-shot ACTION claim + 0 reminders
+    "src/scheduler/hud_controller.py": 716,
     "src/ui/hud.py": 742,
     "src/features/salm/runtime.py": 746,
     "src/ui/avatar.py": 804,               # PR-1.3: modal dialog capture + pending debounce
     "src/voice/speech_synthesizer.py": 808,
-    "src/scheduler/llm_adapter.py": 939,
+    "src/scheduler/llm_adapter.py": 935,
     "src/persistence/database.py": 1187,   # PR-0.4: F02 schema v5 salm_session_daily
-    "src/agent/agent.py": 1159,            # PR-0.3: scheduled_do isolation
+    "src/agent/agent.py": 1174,            # R06: dump_pending_turns (0 LLM at shutdown)
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
-    "src/scheduler/service.py": 1923,
-    "src/app.py": 2096,                    # PR-1.1/1.2/1.3: extracted audio/attention + UiCommandQueue
+    "src/scheduler/service.py": 1995,      # ADR-16: unified schedule_action/list/cancel
+    "src/app.py": 1182,                    # GĐ1 exit: <=1200 LOC
 }
 
 # Legacy cross-layer imports present at GĐ 0 start (pair-based, cleared in GĐ 1-2).
@@ -255,6 +255,17 @@ def test_dry_single_source_of_truth_and_no_untracked_xfail():
 
     db_text = (SRC_DIR / "persistence" / "database.py").read_text(encoding="utf-8")
     assert not re.search(r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+cognitive_goals\b", db_text, re.I)
+
+    assert not (SRC_DIR / "services" / "scheduler.py").exists()
+    assert not (SRC_DIR / "services" / "tasks.py").exists()
+    legacy_sched_re = re.compile(r"\b(ReminderScheduler|TaskStore)\b|services\.(scheduler|tasks)\b")
+    legacy_hits = [
+        f"{_rel(path)}:{idx}"
+        for path in _iter_py(SRC_DIR, skip_legacy=True)
+        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if legacy_sched_re.search(line)
+    ]
+    assert not legacy_hits, "Legacy JSON scheduler/task references remain:\n" + "\n".join(legacy_hits)
 
     bad_xfail = []
     for path in _iter_py(TESTS_DIR):

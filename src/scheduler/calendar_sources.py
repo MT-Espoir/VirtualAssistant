@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from scheduler.expander import expand_items, expand_routines
 from scheduler.llm_contract import _WEEKDAY_VI
-from scheduler.models import Item, ensure_aware_utc
+from scheduler.models import Item, ensure_aware_utc, parse_utc
 from scheduler.service import SchedulerService
 
 DEFAULT_GOOGLE_READ_TIMEOUT_S = 8.0
@@ -250,35 +250,29 @@ def parse_google_calendar_lines(
     return events
 
 
-def collect_legacy_do_items(legacy_scheduler: Any, tz: ZoneInfo) -> List[Dict[str, Any]]:
-    """Read and parse legacy `kind='do'` actions from ReminderScheduler safely."""
-    if legacy_scheduler is None:
-        return []
-    try:
-        legacy_rows = legacy_scheduler.list()
-    except Exception:
+def collect_action_items(core: Optional[SchedulerService], tz: ZoneInfo) -> List[Dict[str, Any]]:
+    """Read scheduled `ACTION` items from unified SchedulerService safely."""
+    if core is None:
         return []
     out: List[Dict[str, Any]] = []
-    for row in legacy_rows:
-        if row.get("kind") != "do":
+    for it in core.list_actions():
+        if not it.start_utc:
             continue
         try:
-            dt = datetime.fromisoformat(row["fire_at"])
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=tz)
-            else:
-                dt = dt.astimezone(tz)
-            item_id = row["id"]
-            message = row["message"]
-        except (KeyError, ValueError):
+            dt = parse_utc(it.start_utc, default_tz=core.config.tz).astimezone(tz)
+        except ValueError:
             continue
-        out.append({"id": item_id, "message": message, "fire_local": dt})
+        out.append({
+            "id": it.id,
+            "task_id": it.action_task_id or str(it.id),
+            "message": it.action_command or it.title,
+            "fire_local": dt,
+        })
     return out
 
 
 def collect_day_sources(
     core: Optional[SchedulerService],
-    legacy_scheduler: Any,
     google_events: Sequence[Dict[str, Any]],
     cur_date: date,
     tz: ZoneInfo,
@@ -343,15 +337,15 @@ def collect_day_sources(
                 "tone": tone,
             })
 
-    # Legacy kind='do'
-    for row in collect_legacy_do_items(legacy_scheduler, tz):
+    # Scheduled ACTION items
+    for row in collect_action_items(core, tz):
         dt = row["fire_local"]
         if dt.date() != cur_date:
             continue
         s_min = dt.hour * 60 + dt.minute
         tl_events.append({
             "item_id": row["id"],
-            "source": "legacy_do",
+            "source": "action",
             "readonly": False,
             "start_min": s_min,
             "end_min": min(1440, s_min + 20),
@@ -379,7 +373,6 @@ def collect_day_sources(
 
 def collect_upcoming_sources(
     core: Optional[SchedulerService],
-    legacy_scheduler: Any,
     google_events: Sequence[Dict[str, Any]],
     today: date,
     tz: ZoneInfo,
@@ -410,14 +403,14 @@ def collect_upcoming_sources(
                 "hardness": occ.hardness,
             })
 
-    for row in collect_legacy_do_items(legacy_scheduler, tz):
+    for row in collect_action_items(core, tz):
         dt = row["fire_local"]
         if today <= dt.date() < end_date:
             d_iso = dt.date().isoformat()
             grouped.setdefault(d_iso, []).append({
                 "sort_key": (1, dt.isoformat()),
                 "item_id": row["id"],
-                "source": "legacy_do",
+                "source": "action",
                 "readonly": False,
                 "title": f"(tự làm) {row['message']}",
                 "time_label": f"{dt:%H:%M}",

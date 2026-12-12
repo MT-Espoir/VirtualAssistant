@@ -124,3 +124,25 @@ class ProactiveMonitor:
                 self._tick()
             except Exception as e:
                 logger.error("Lỗi vòng chủ động: %s", e)
+
+
+def compose_morning_brief(profile, scheduler_core=None, default_location=None, log=None):
+    """Soạn nội dung bản tin sáng: chào + thời tiết + việc hôm nay. (Không qua agent/LLM.)"""
+    parts = ["Chào buổi sáng!"]
+    try:
+        loc = (profile.get_default_location() if profile else None) or default_location
+        from actions.weather import get_weather
+        parts.append(get_weather(loc))
+    except Exception as exc:
+        if log is not None:
+            log.warning("Bản tin sáng: không lấy được thời tiết: %s", exc)
+    task_titles = (
+        [it.title for it in scheduler_core.list_items(kind="TASK")
+         if it.status in ("UNSCHEDULED", "SCHEDULED")]
+        if scheduler_core is not None and hasattr(scheduler_core, "list_items") else []
+    )
+    if task_titles:
+        parts.append(f"Hôm nay bạn có {len(task_titles)} việc cần làm: " + "; ".join(task_titles) + ".")
+    else:
+        parts.append("Hôm nay bạn chưa có việc nào cần làm.")
+    return " ".join(parts)

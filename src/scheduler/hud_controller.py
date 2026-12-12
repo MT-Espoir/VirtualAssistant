@@ -25,7 +25,6 @@ class ScheduleHudController:
         self,
         core: Optional[SchedulerService],
         *,
-        legacy_scheduler=None,
         mcp=None,
         bus=None,
         google_ttl_s: float = GOOGLE_CACHE_TTL_S,
@@ -34,7 +33,6 @@ class ScheduleHudController:
         import time
 
         self.core = core
-        self.legacy_scheduler = legacy_scheduler
         self.mcp = mcp
         self.bus = bus
         self.google_ttl_s = float(google_ttl_s)
@@ -223,7 +221,6 @@ class ScheduleHudController:
     def _populate_today(self, snapshot, cur_date, tz, google_events):
         all_day, tl_events, tl_routines = collect_day_sources(
             self.core,
-            self.legacy_scheduler,
             google_events,
             cur_date,
             tz,
@@ -235,7 +232,6 @@ class ScheduleHudController:
     def _populate_upcoming(self, snapshot, today, tz, google_events):
         snapshot["upcoming_days"] = collect_upcoming_sources(
             self.core,
-            self.legacy_scheduler,
             google_events,
             today,
             tz,
@@ -272,20 +268,6 @@ class ScheduleHudController:
         snapshot["tasks"] = tasks_out
 
     def _load_detail_item(self, item_id, source, tz) -> Optional[Dict[str, Any]]:
-        if source == "legacy_do" and self.legacy_scheduler is not None:
-            for row in self.legacy_scheduler.list():
-                if str(row.get("id")) == str(item_id) and row.get("kind") == "do":
-                    dt = datetime.fromisoformat(row["fire_at"])
-                    return {
-                        "item_id": row["id"],
-                        "source": "legacy_do",
-                        "kind": "ACTION",
-                        "status": "SCHEDULED",
-                        "title": row["message"],
-                        "time_label": f"{dt:%H:%M %d/%m/%Y}",
-                    }
-            return None
-
         if self.core is None:
             return None
         try:
@@ -315,7 +297,7 @@ class ScheduleHudController:
 
         return {
             "item_id": it.id,
-            "source": "local",
+            "source": "action" if it.kind == "ACTION" else "local",
             "kind": it.kind,
             "status": it.status,
             "title": it.title,
@@ -509,9 +491,9 @@ class ScheduleHudController:
                     self._sub_view = None
                     self._notice = f"Đã huỷ: {it.title}."
 
-            elif action == "cancel_legacy_do":
-                if self.legacy_scheduler is not None:
-                    self.legacy_scheduler.cancel(str(request["item_id"]))
+            elif action == "cancel_action":
+                if self.core is not None:
+                    self.core.cancel_action(request["item_id"], actor="user")
                 with self._state_lock:
                     self._sub_view = None
                     self._notice = "Đã huỷ lệnh hẹn tự làm."

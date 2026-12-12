@@ -216,7 +216,7 @@ def _expand_items_conn(
 
     # Steps 2 & 3: Expand recurring items and single items; apply exdates and item_overrides
     for item in items:
-        if item.id is None:
+        if item.id is None or item.kind == "ACTION":
             continue
         tz_name = item.tz or DEFAULT_TZ
         tz = ZoneInfo(tz_name)

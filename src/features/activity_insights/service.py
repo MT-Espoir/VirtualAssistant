@@ -253,3 +253,42 @@ class ActivityInsightsService:
             "note": "Đây là số liệu activity đã ghi nhận, không phải kết luận về người dùng.",
         }
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def handle_activity_panel(service, request, bus, log=None):
+    """Process one Activity Insights panel command and emit updated snapshot to bus."""
+    if service is None:
+        return
+    period = request.get("period", "7_days")
+    view = request.get("view", "overview")
+    try:
+        result = service.apply_setting(
+            request.get("action"), app_id=request.get("app_id"),
+            category=request.get("category"))
+        snapshot = service.snapshot(period, view)
+        preference = result.get("preference") or {}
+        app_name = display_app_name(preference.get("app_id"))
+        notices = {
+            "classify": f"Đã cập nhật nhóm cho {app_name}.",
+            "exclude": f"Đã loại {app_name} khỏi thống kê.",
+            "include": f"Đã đưa {app_name} lại vào thống kê.",
+            "reset": f"Đã đặt lại phân loại của {app_name}.",
+        }
+        snapshot["preference_notice"] = notices.get(result.get("action"), "Đã cập nhật.")
+        bus.emit_debug("activity", "Cập nhật phân loại ứng dụng", result, level="SUCCESS")
+        bus.emit_activity(snapshot)
+    except Exception as exc:
+        if log is not None:
+            log.error("Không cập nhật được Activity Insights: %s", exc)
+        try:
+            snapshot = service.snapshot(period, view)
+        except Exception:
+            snapshot = {
+                "period": period, "view": view, "range": {}, "totals": {},
+                "top_apps": [], "trend": [], "classification_apps": [],
+                "data_quality": {"valid_days": 0},
+            }
+        snapshot["preference_error"] = f"Không lưu được thay đổi: {exc}"
+        bus.emit_debug("activity", "Không cập nhật được Activity Insights",
+                       {"error": f"{type(exc).__name__}: {exc}"}, level="ERROR")
+        bus.emit_activity(snapshot)

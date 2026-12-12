@@ -1,6 +1,6 @@
 """
 Cầu nối tới Chrome Extension qua WebSocket — chạy server ở THREAD NỀN, event loop
-riêng, để hoà vào kiến trúc đồng bộ hiện tại (giống ReminderScheduler).
+riêng, để hoà vào kiến trúc đồng bộ hiện tại.
 
 Thiết kế:
   - Python là SERVER (extension không chạy server được); extension là CLIENT.
@@ -20,6 +20,7 @@ import asyncio
 import hmac
 import json
 import threading
+import time
 import uuid
 
 from utils.logger import get_logger
@@ -93,6 +94,8 @@ class BrowserBridge:
         self._seen_session_ids = set()
         self._last_rejection = None    # reason code only, never HELLO/token content
         self._started = threading.Event()
+        self._stopped = threading.Event()
+        self._stopped.set()
         # None = extension chưa kết nối/chưa gửi snapshot; bool = duy nhất dữ liệu Meet
         # được phép rời extension. Không URL/title/tab id.
         self._meeting_open = None
@@ -156,6 +159,11 @@ class BrowserBridge:
             raise RuntimeError("Chưa có kho profile Chrome.")
         self.profiles.set_alias(profile_id, alias)
 
+    @property
+    def is_stopped(self) -> bool:
+        """True once the WebSocket server loop has closed and worker thread exited."""
+        return self._stopped.is_set() and (self._thread is None or not self._thread.is_alive())
+
     # ------------------------- vòng đời ------------------------- #
     def start(self) -> bool:
         """Khởi động server ở thread nền. Trả False nếu thiếu 'websockets'."""
@@ -167,31 +175,35 @@ class BrowserBridge:
                            "(pip install websockets).")
             return False
 
+        self._stopped.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         self._started.wait(timeout=5)
         return True
 
-    def stop(self):
-        """Đóng socket lắng nghe RỒI mới dừng vòng lặp.
-
-        Chỉ gọi `loop.stop()` thì socket lắng nghe không bao giờ được đóng và cổng vẫn bị
-        giữ tới khi tiến trình thoát hẳn — dựng lại bridge trên cùng cổng trong cùng một
-        tiến trình sẽ hỏng với 'address already in use', và hỏng ÂM THẦM vì lỗi chỉ nằm
-        trong log còn `connected` thì vẫn là False như lúc chưa có ai nối vào.
-        """
+    def stop(self, timeout: float = 1.5) -> bool:
+        """Đóng socket lắng nghe, dừng event loop và join worker thread trong timeout."""
         if self.loop is None:
-            return
+            self._stopped.set()
+            return self.is_stopped
+        deadline = time.monotonic() + max(0.1, float(timeout))
         if self._server is not None:
             async def _close():
                 self._server.close()
                 await self._server.wait_closed()
 
             try:
-                asyncio.run_coroutine_threadsafe(_close(), self.loop).result(timeout=3)
+                wait_s = max(0.05, min(float(timeout), deadline - time.monotonic()))
+                asyncio.run_coroutine_threadsafe(_close(), self.loop).result(timeout=wait_s)
             except Exception as e:
                 logger.warning("Không đóng gọn được cầu nối Chrome: %s", e)
-        self.loop.call_soon_threadsafe(self.loop.stop)
+        try:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        except RuntimeError:
+            pass
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        return self.is_stopped
 
     def _run(self):
         self.loop = asyncio.new_event_loop()
@@ -211,6 +223,7 @@ class BrowserBridge:
             if pending:
                 self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             self.loop.close()
+            self._stopped.set()
 
     async def _start_server(self):
         from websockets.asyncio.server import serve

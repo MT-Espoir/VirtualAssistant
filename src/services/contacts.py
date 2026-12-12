@@ -1,6 +1,6 @@
 """ContactStore — sổ danh bạ cục bộ (tên -> email), bền vững.
 
-Nhái TaskStore (KHÔNG thread/lock — chỉ thao tác từ luồng agent). Cho phép lưu địa chỉ
+Lưu trữ local dạng JSON (KHÔNG thread/lock — chỉ thao tác từ luồng agent). Cho phép lưu địa chỉ
 email theo TÊN/biệt danh để lần sau chỉ cần gọi tên ('gửi mail cho sếp') mà không phải
 đọc cả địa chỉ. Khớp theo tên bỏ dấu để tiện ra lệnh bằng giọng. Logic thuần (find) tách
 khỏi I/O để test. Đây là NGUỒN PHỤ: trợ lý tra Google Contacts trước, không thấy mới dùng.

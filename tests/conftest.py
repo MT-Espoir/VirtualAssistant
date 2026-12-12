@@ -19,8 +19,12 @@ def full_registry(actions=None):
 
     from features.contract import FeatureContext
     from features.registry import build_registry
+    from scheduler.alice_bridge import ScheduleHudController
+    from scheduler.service import SchedulerService
 
     ctx_kwargs = {f.name: MagicMock() for f in dataclasses.fields(FeatureContext)}
+    ctx_kwargs["scheduler_core"] = MagicMock(spec=SchedulerService)
+    ctx_kwargs["schedule_hud"] = MagicMock(spec=ScheduleHudController)
     if actions is not None:
         ctx_kwargs["actions"] = actions
     # `mcp` phải là None: tool MCP sinh ĐỘNG từ danh sách server trả về, tiêm mock vào là
@@ -56,8 +60,12 @@ def full_report():
 
     from features.contract import FeatureContext
     from features.registry import build_registry
+    from scheduler.alice_bridge import ScheduleHudController
+    from scheduler.service import SchedulerService
 
     ctx = {f.name: MagicMock() for f in dataclasses.fields(FeatureContext)}
+    ctx["scheduler_core"] = MagicMock(spec=SchedulerService)
+    ctx["schedule_hud"] = MagicMock(spec=ScheduleHudController)
     ctx["mcp"] = None
     return build_registry(FeatureContext(**ctx))[1]
 

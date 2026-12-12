@@ -18,7 +18,6 @@ from scheduler.models import DEFAULT_TZ, SchedulerConfig, format_utc
 from scheduler.reminders import ReminderEngine
 from scheduler.service import SchedulerService
 from scheduler.store import SchedulerStore
-from services.scheduler import ReminderScheduler
 
 VN_TZ = ZoneInfo(DEFAULT_TZ)
 
@@ -41,8 +40,8 @@ def _make_core(tmp_path: Path):
 # =============================================================================
 
 
-def test_legacy_json_migration_idempotent_and_excludes_kind_do(tmp_path: Path):
-    """migrate_legacy_json imports tasks + kind='remind', skips kind='do', and is idempotent."""
+def test_legacy_json_migration_idempotent_and_imports_kind_do(tmp_path: Path):
+    """migrate_legacy_json imports tasks, kind='remind', and kind='do' -> ACTION idempotently."""
     tasks_path = tmp_path / "tasks.json"
     reminders_path = tmp_path / "reminders.json"
 
@@ -81,17 +80,19 @@ def test_legacy_json_migration_idempotent_and_excludes_kind_do(tmp_path: Path):
 
     store = SchedulerStore(tmp_path / "scheduler.db")
     first = store.migrate_legacy_json(tasks_path=tasks_path, reminders_path=reminders_path)
-    assert first == {"tasks": 2, "reminders": 1}
+    assert first == {"tasks": 2, "reminders": 2}
 
     with store.read() as conn:
-        items = conn.execute("SELECT title, status, kind FROM items ORDER BY id ASC").fetchall()
-        assert [(r["title"], r["status"], r["kind"]) for r in items] == [
-            ("Mua sữa", "UNSCHEDULED", "TASK"),
-            ("Đọc sách", "DONE", "TASK"),
-            ("Uống nước", "SCHEDULED", "TASK"),
+        items = conn.execute(
+            "SELECT title, status, kind, tainted_at_schedule FROM items ORDER BY id ASC"
+        ).fetchall()
+        assert [(r["title"], r["status"], r["kind"], r["tainted_at_schedule"]) for r in items] == [
+            ("Mua sữa", "UNSCHEDULED", "TASK", 1),
+            ("Đọc sách", "DONE", "TASK", 1),
+            ("Uống nước", "SCHEDULED", "TASK", 1),
+            ("mở youtube", "SCHEDULED", "ACTION", 1),
         ]
-        # kind='do' must NOT appear in core DB
-        assert all(r["title"] != "mở youtube" for r in items)
+        # ACTION items generate 0 reminder rows; only Uống nước gets a reminder
         rems = conn.execute("SELECT * FROM reminders").fetchall()
         assert len(rems) == 1
 
@@ -101,18 +102,14 @@ def test_legacy_json_migration_idempotent_and_excludes_kind_do(tmp_path: Path):
 
 
 # =============================================================================
-# 2. schedule_action (kind='do') preserves ReminderScheduler + destructive=True
+# 2. schedule_action (kind='ACTION') stores ACTION + destructive=True
 # =============================================================================
 
 
-def test_schedule_action_preserves_legacy_scheduler_and_destructive_gate(tmp_path: Path):
-    """schedule_action routes kind='do' to ReminderScheduler and enforces destructive=True."""
-    _, _, svc = _make_core(tmp_path)
-    legacy_sched = ReminderScheduler(
-        notify=lambda *a, **kw: None,
-        store_path=str(tmp_path / "legacy_rem.json"),
-    )
-    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+def test_schedule_action_routes_to_core_action_and_destructive_gate(tmp_path: Path):
+    """schedule_action stores kind='ACTION' in SchedulerService and enforces destructive=True."""
+    store, _, svc = _make_core(tmp_path)
+    reg = registry_with(scheduler_core=svc)
 
     tool = reg.get("schedule_action")
     assert tool is not None
@@ -125,18 +122,19 @@ def test_schedule_action_preserves_legacy_scheduler_and_destructive_gate(tmp_pat
     except NeedsConfirmation as err:
         assert "mở youtube" in err.phrase
 
-    # Confirmed execution saves kind='do' in legacy ReminderScheduler, NOT in core DB
+    # Confirmed execution saves kind='ACTION' in core DB with 0 rows in reminders
     out = reg.run(
         "schedule_action",
         {"command": "mở youtube", "delay_minutes": 10},
         confirmed=True,
     )
     assert "tự làm" in out.lower()
-    legacy_items = legacy_sched.list()
-    assert len(legacy_items) == 1
-    assert legacy_items[0]["kind"] == "do"
-    assert legacy_items[0]["message"] == "mở youtube"
-    assert svc.list_items() == []
+    actions = svc.list_actions()
+    assert len(actions) == 1
+    assert actions[0].kind == "ACTION"
+    assert actions[0].action_command == "mở youtube"
+    with store.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0] == 0
 
 
 # =============================================================================
@@ -147,11 +145,7 @@ def test_schedule_action_preserves_legacy_scheduler_and_destructive_gate(tmp_pat
 def test_smart_schedule_intents_and_agent_echo_back_confirmation(tmp_path: Path):
     """smart_schedule commits via echo-back confirmation (agent.pending) and runs intents."""
     _, _, svc = _make_core(tmp_path)
-    legacy_sched = ReminderScheduler(
-        notify=lambda *a, **kw: None,
-        store_path=str(tmp_path / "legacy_rem.json"),
-    )
-    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+    reg = registry_with(scheduler_core=svc)
 
     future_day = (datetime.now(VN_TZ) + timedelta(days=2)).date()
     future_iso = future_day.isoformat()
@@ -256,11 +250,7 @@ def test_agent_14day_calendar_privacy_and_10_3_time_fallback(tmp_path: Path):
         end_utc=secret_dt + timedelta(hours=1),
     )
 
-    legacy_sched = ReminderScheduler(
-        notify=lambda *a, **kw: None,
-        store_path=str(tmp_path / "legacy_rem.json"),
-    )
-    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+    reg = registry_with(scheduler_core=svc)
 
     captured_systems = []
 
@@ -441,11 +431,7 @@ def test_app_reminder_fire_gate_block_and_last_ref_snooze(tmp_path: Path):
     assert svc.target_resolver.last_referenced_reminder_id == rem.id
 
     # Follow-up voice "hoãn 15 phút" via smart_schedule snoozes via TargetResolver reference='last'
-    legacy_sched = ReminderScheduler(
-        notify=lambda *a, **kw: None,
-        store_path=str(tmp_path / "legacy_rem.json"),
-    )
-    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+    reg = registry_with(scheduler_core=svc)
     snooze_out = reg.run(
         "smart_schedule",
         {"intent": "snooze_reminder", "snooze_minutes": 15},
@@ -477,11 +463,7 @@ def test_smart_schedule_normalizes_llm_date_and_time_dicts(tmp_path: Path):
     assert intent.time.type == "clock" and intent.time.hh == 11 and intent.time.mm == 30
     assert smart_schedule_needs_confirm(svc, raw) is True
 
-    legacy_sched = ReminderScheduler(
-        notify=lambda *a, **kw: None,
-        store_path=str(tmp_path / "legacy_rem.json"),
-    )
-    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+    reg = registry_with(scheduler_core=svc)
 
     class _LLM:
         def generate(self, *, system, messages, tools):
@@ -554,11 +536,7 @@ def test_smart_schedule_move_normalizes_target_query_and_lists_upcoming(tmp_path
 def test_smart_schedule_add_without_time_commits_after_confirmation(tmp_path: Path):
     """HỒI QUY: add_task/add_event không có giờ phải ghi DB sau khi user xác nhận 'có' (kể cả Tier 2 WARN)."""
     _, _, svc = _make_core(tmp_path)
-    legacy_sched = ReminderScheduler(
-        notify=lambda *a, **kw: None,
-        store_path=str(tmp_path / "legacy_rem.json"),
-    )
-    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+    reg = registry_with(scheduler_core=svc)
 
     # Chọn ngày thứ Hai tương lai trong giờ work, context leisure -> Tier 2 WARN
     d = (datetime.now(VN_TZ) + timedelta(days=1)).date()
@@ -664,11 +642,7 @@ def test_smart_schedule_sleep_override_refusal_and_complete_task_and_aliases(tmp
     from scheduler.alice_bridge import build_task_intent, run_smart_schedule, smart_schedule_needs_confirm
 
     _, _, svc = _make_core(tmp_path)
-    legacy_sched = ReminderScheduler(
-        notify=lambda *a, **kw: None,
-        store_path=str(tmp_path / "legacy_rem.json"),
-    )
-    reg = registry_with(scheduler=legacy_sched, scheduler_core=svc)
+    reg = registry_with(scheduler_core=svc)
 
     # 1. set_day_override disable sleep without confirm -> no PolicyValidationError crash
     args_sleep = {

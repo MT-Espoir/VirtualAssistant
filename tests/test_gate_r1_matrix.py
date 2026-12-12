@@ -107,17 +107,22 @@ def test_routine_decline_marks_remaining_steps_not_attempted(monkeypatch):
 
 # Restart giữa chừng lịch có task_id -> task con nối đúng task gốc sau restart.
 def test_schedule_task_id_survives_restart(tmp_path, monkeypatch):
-    from datetime import datetime
+    from datetime import datetime, timezone
     import app
-    from services.scheduler import ReminderScheduler
-    path = str(tmp_path / "r.json")
-    ReminderScheduler(store_path=path).add("tắt đèn", datetime(2030, 1, 1, 8, 0), kind="do")
+    from scheduler.reminders import ReminderEngine
+    from scheduler.service import SchedulerService
+    from scheduler.store import SchedulerStore
+    db = tmp_path / "r.db"
+    svc = SchedulerService(SchedulerStore(db))
+    entry = svc.schedule_action("tắt đèn", datetime(2030, 1, 1, 8, 0, tzinfo=timezone.utc))
     seen = {}
-    restarted = ReminderScheduler(store_path=path,
-                                  notify=lambda m, k, task_id=None: seen.update(id=task_id))
-    [entry] = restarted.list()
-    restarted._fire_due(datetime(2030, 1, 1, 8, 1))
-    assert seen["id"] == entry["task_id"]
+    restarted_store = SchedulerStore(db)
+    restarted_engine = ReminderEngine(
+        restarted_store,
+        on_action=lambda item: seen.update(id=item.action_task_id),
+    )
+    restarted_engine.process_due(datetime(2030, 1, 1, 8, 1, tzinfo=timezone.utc))
+    assert seen["id"] == entry.action_task_id
 
     sink = SimpleNamespace(tasks=[])
     sink.record = lambda task, **_: sink.tasks.append(task)
@@ -126,8 +131,8 @@ def test_schedule_task_id_survives_restart(tmp_path, monkeypatch):
         "ok", None, setattr(child, "parent_task_id", parent_task_id) or child))
     monkeypatch.setattr(app, "_submit_proactive_speech", lambda *_a: True)
     app._run_scheduled(None, None, SimpleNamespace(task_sink=sink), None, "tắt đèn", "do",
-                       task_id=entry["task_id"])
-    assert sink.tasks[-1].task_id == entry["task_id"] == child.parent_task_id
+                       task_id=entry.action_task_id)
+    assert sink.tasks[-1].task_id == entry.action_task_id == child.parent_task_id
 
 
 # R1.5: mỗi action có mốc monotonic, mức bằng chứng đã khai, và outcome ghi thời lượng.

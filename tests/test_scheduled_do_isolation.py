@@ -12,7 +12,9 @@ from agent.tools import Tool, ToolRegistry, is_current_turn_tainted
 from features.salm.intervention import InterventionGate
 from runtime.attention import AttentionDispatcher
 from llm.client import AssistantTurn, ToolCall
-from services.scheduler import ReminderScheduler
+from scheduler.reminders import ReminderEngine
+from scheduler.service import SchedulerService
+from scheduler.store import SchedulerStore
 from utils.events import AssistantBus
 
 
@@ -103,28 +105,28 @@ def test_scheduled_do_inherits_live_interactive_taint_and_refuses_persistent():
     assert reply.task.actions[-1].reason == "policy_refused"
 
 
-def test_legacy_reminders_json_missing_taint_defaults_to_tainted():
-    path = _temp_store()
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump([{
-            "id": "legacy1",
-            "message": "gửi dữ liệu",
-            "fire_at": (datetime.now() - timedelta(minutes=1)).isoformat(),
-            "due_at": (datetime.now() - timedelta(minutes=1)).isoformat(),
-            "kind": "do",
-            "task_id": "t-legacy-1",
-        }], f)
+def test_legacy_reminders_json_missing_taint_defaults_to_tainted(tmp_path):
+    path = tmp_path / "reminders.json"
+    path.write_text(json.dumps([{
+        "id": "legacy1",
+        "message": "gửi dữ liệu",
+        "fire_at": (datetime.now() - timedelta(minutes=1)).isoformat(),
+        "due_at": (datetime.now() - timedelta(minutes=1)).isoformat(),
+        "kind": "do",
+        "task_id": "t-legacy-1",
+    }]), encoding="utf-8")
 
+    store = SchedulerStore(tmp_path / "sched.db")
+    imported = store.migrate_legacy_json(reminders_path=str(path))
+    assert imported["reminders"] == 1
     seen = []
-    sched = ReminderScheduler(
-        notify=lambda msg, kind, task_id=None, tainted_at_schedule=False: seen.append(
-            (msg, kind, task_id, tainted_at_schedule)
-        ),
-        store_path=path,
+    engine = ReminderEngine(
+        store,
+        on_action=lambda item: seen.append((item.action_command, item.kind, item.action_task_id, item.tainted_at_schedule)),
     )
-    sched._fire_due(datetime.now())
+    engine.process_due(datetime.now())
     assert len(seen) == 1
-    assert seen[0] == ("gửi dữ liệu", "do", "t-legacy-1", True)
+    assert seen[0] == ("gửi dữ liệu", "ACTION", "t-legacy-1", True)
 
 
 def test_scheduled_do_refuses_destructive_or_admin_without_pending():
@@ -179,7 +181,7 @@ def test_clean_scheduled_do_executes_via_run_scheduled():
         dispatcher.stop()
 
 
-def test_schedule_action_records_turn_taint_context(monkeypatch):
+def test_schedule_action_records_turn_taint_context(tmp_path):
     from features.schedule.tools import _register_schedule_tools
 
     reg = ToolRegistry()
@@ -187,8 +189,8 @@ def test_schedule_action_records_turn_taint_context(monkeypatch):
         "read_web", "web", {"type": "object", "properties": {}},
         lambda: "external", untrusted_output=True,
     ))
-    sched = ReminderScheduler(store_path=_temp_store())
-    _register_schedule_tools(reg, sched)
+    svc = SchedulerService(SchedulerStore(tmp_path / "sched.db"))
+    _register_schedule_tools(reg, svc)
 
     agent, _ = _make_agent([
         AssistantTurn(tool_calls=[ToolCall(id="1", name="read_web", arguments={})]),
@@ -196,12 +198,11 @@ def test_schedule_action_records_turn_taint_context(monkeypatch):
                                            arguments={"command": "mở youtube", "delay_minutes": 5})]),
         AssistantTurn(text="Hỏi duyệt."),
     ], reg)
-    # schedule_action requires confirmation, so let's capture pending and confirm it
     reply = agent.run("đọc web rồi hẹn mở youtube")
     assert agent.pending is not None
     assert agent.pending["tainted"] is True
     out = agent.confirm_pending("yes")
     assert "tự làm" in out.lower()
-    tasks = sched.list()
-    assert len(tasks) == 1
-    assert tasks[0]["tainted_at_schedule"] is True
+    actions = svc.list_actions()
+    assert len(actions) == 1
+    assert actions[0].tainted_at_schedule is True

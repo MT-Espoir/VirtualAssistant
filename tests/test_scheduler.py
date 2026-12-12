@@ -1,162 +1,224 @@
-"""
-Test ReminderScheduler + bộ tool lập lịch.
+"""Tests for unified SchedulerService reminders/ACTIONs, schema v3 migration, and schedule tools."""
 
-Không chạy thread nền: gọi trực tiếp due()/_fire_due() với mốc thời gian tất định,
-dùng file tạm cho lưu trữ. Tool lập lịch test qua registry_with(actions=scheduler).
-"""
-
-import os
-import tempfile
-from datetime import datetime, timedelta
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import MagicMock
 
-try:
-    import pytest
-except ImportError:
-    pytest = None
+import pytest
 
-from services.scheduler import ReminderScheduler
 from agent.tools import ActionRefused
-
 from conftest import registry_with
 from features.schedule.tools import _parse_fire_time
+from scheduler.expander import expand_items
+from scheduler.models import SchedulerConfig
+from scheduler.reminders import ReminderEngine
+from scheduler.service import SchedulerService
+from scheduler.store import SCHEMA_VERSION, SchedulerStore
 
 
-def _temp_store():
-    fd, path = tempfile.mkstemp(suffix=".json")
-    os.close(fd)
-    os.unlink(path)  # để scheduler tự tạo mới
-    return path
+def _make_env(tmp_path: Path, *, on_fire=None, on_action=None):
+    store = SchedulerStore(tmp_path / "sched.db")
+    cfg = SchedulerConfig()
+    engine = ReminderEngine(store, config=cfg, on_fire=on_fire, on_action=on_action)
+    svc = SchedulerService(store, config=cfg, reminder_engine=engine)
+    return store, svc, engine
 
 
-# --------------------------- Scheduler --------------------------- #
-
-def test_add_and_list():
-    sched = ReminderScheduler(store_path=_temp_store())
-    sched.add("uống nước", datetime(2030, 1, 1, 8, 0))
-    tasks = sched.list()
-    assert len(tasks) == 1 and tasks[0]["message"] == "uống nước"
+# --------------------------- Core Scheduler & ACTION --------------------------- #
 
 
-def test_due_only_returns_past():
-    sched = ReminderScheduler(store_path=_temp_store())
-    now = datetime(2030, 1, 1, 12, 0)
-    sched.add("đã tới hạn", now - timedelta(minutes=1))
-    sched.add("chưa tới", now + timedelta(minutes=10))
-    due = sched.due(now)
-    assert len(due) == 1 and due[0]["message"] == "đã tới hạn"
+def test_add_and_list(tmp_path: Path):
+    _, svc, _ = _make_env(tmp_path)
+    now = datetime(2030, 1, 1, 8, 0, tzinfo=timezone.utc)
+    svc.create_item(
+        kind="TASK", title="uống nước", context_tag="personal",
+        start_utc=now, reminder_offsets=[0], now_utc=now - timedelta(minutes=5),
+    )
+    items = svc.list_items(kind="TASK")
+    assert len(items) == 1 and items[0].title == "uống nước"
 
 
-def test_cancel():
-    sched = ReminderScheduler(store_path=_temp_store())
-    t = sched.add("họp", datetime(2030, 1, 1, 9, 0))
-    assert sched.cancel(t["id"]) is True
-    assert sched.list() == []
-    assert sched.cancel("khong-co") is False
-
-
-def test_persistence_reload():
-    path = _temp_store()
-    s1 = ReminderScheduler(store_path=path)
-    s1.add("nhắc bền vững", datetime(2030, 1, 1, 7, 0))
-    s2 = ReminderScheduler(store_path=path)   # nạp lại từ file
-    assert len(s2.list()) == 1 and s2.list()[0]["message"] == "nhắc bền vững"
-    os.unlink(path)
-
-
-def test_fire_due_calls_notify_and_removes():
+def test_due_only_returns_past(tmp_path: Path):
     notified = []
-    sched = ReminderScheduler(notify=lambda m, k, **_: notified.append((m, k)), store_path=_temp_store())
-    sched.add("việc quá hạn", datetime.now() - timedelta(seconds=1))
-    sched._fire_due()
-    assert notified == [("việc quá hạn", "remind")]   # kind mặc định remind
-    assert sched.list() == []   # đã nhắc thì xóa
+    now = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
+    _, svc, engine = _make_env(tmp_path, on_fire=lambda _r, it: notified.append(it.title) or True)
+    svc.create_item(
+        kind="TASK", title="đã tới hạn", context_tag="personal",
+        start_utc=now - timedelta(minutes=1), reminder_offsets=[0],
+        now_utc=now - timedelta(minutes=10),
+    )
+    svc.create_item(
+        kind="TASK", title="chưa tới", context_tag="personal",
+        start_utc=now + timedelta(minutes=10), reminder_offsets=[0],
+        now_utc=now - timedelta(minutes=10),
+    )
+    engine.process_due(now)
+    assert notified == ["đã tới hạn"]
 
 
-def test_fire_due_passes_kind_do():
+def test_cancel(tmp_path: Path):
+    _, svc, _ = _make_env(tmp_path)
+    it = svc.schedule_action("họp", datetime(2030, 1, 1, 9, 0, tzinfo=timezone.utc))
+    assert svc.cancel_action(it.action_task_id) is True
+    assert svc.list_actions() == []
+    assert svc.cancel_action("khong-co") is False
+
+
+def test_persistence_reload(tmp_path: Path):
+    db = tmp_path / "persist.db"
+    svc1 = SchedulerService(SchedulerStore(db))
+    svc1.create_item(
+        kind="TASK", title="nhắc bền vững", context_tag="personal",
+        start_utc=datetime(2030, 1, 1, 7, 0, tzinfo=timezone.utc), reminder_offsets=[0],
+    )
+    svc2 = SchedulerService(SchedulerStore(db))
+    assert [it.title for it in svc2.list_items(kind="TASK")] == ["nhắc bền vững"]
+
+
+def test_fire_due_marks_fired_and_calls_on_fire(tmp_path: Path):
     notified = []
-    sched = ReminderScheduler(notify=lambda m, k, **_: notified.append((m, k)), store_path=_temp_store())
-    sched.add("mở youtube", datetime.now() - timedelta(seconds=1), kind="do")
-    sched._fire_due()
-    assert notified == [("mở youtube", "do")]          # hành động theo lịch -> kind 'do'
+    past = datetime.now(timezone.utc) - timedelta(seconds=1)
+    store, svc, engine = _make_env(tmp_path, on_fire=lambda _r, it: notified.append((it.title, it.kind)) or True)
+    svc.create_item(
+        kind="TASK", title="việc quá hạn", context_tag="personal",
+        start_utc=past, reminder_offsets=[0], now_utc=past - timedelta(minutes=5),
+    )
+    res = engine.process_due(datetime.now(timezone.utc))
+    assert notified == [("việc quá hạn", "TASK")]
+    assert len(res["fired"]) == 1
+    with store.read() as conn:
+        assert conn.execute("SELECT status FROM reminders").fetchone()["status"] == "FIRED"
 
 
-def _failing_notify(calls):
-    def notify(message, kind, **_):
-        calls.append((message, kind))
-        raise RuntimeError("speaker unavailable")
-    return notify
+def test_action_items_no_reminders_no_conflict_block_and_single_shot(tmp_path: Path):
+    called = []
+
+    def failing_action(item):
+        called.append(item.action_command)
+        raise RuntimeError("boom")
+
+    now = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
+    store, svc, engine = _make_env(tmp_path, on_action=failing_action)
+    act = svc.schedule_action("tắt máy lạnh", now - timedelta(seconds=1), now_utc=now - timedelta(minutes=5))
+    assert act.kind == "ACTION" and act.tainted_at_schedule is True
+    with store.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM reminders WHERE item_id = ?", (act.id,)).fetchone()[0] == 0
+
+    assert expand_items(store, now - timedelta(hours=1), now + timedelta(hours=1)) == []
+
+    with pytest.raises(RuntimeError):
+        engine.process_due(now)
+    # Single-shot CAS already marked DONE -> never re-fires even after failure
+    assert svc.get_item(act.id).status == "DONE"
+    assert engine.process_due(now + timedelta(hours=1))["actions"] == []
+    assert called == ["tắt máy lạnh"]
 
 
-def test_loi_nhac_loi_duoc_hen_lai_roi_bo_sau_so_lan_toi_da():
-    """F03: notify lỗi không được xóa ngay lời nhắc; thử lại có giới hạn."""
-    from services.scheduler import MAX_ATTEMPTS, RETRY_DELAY
-    calls = []
-    path = _temp_store()
-    sched = ReminderScheduler(notify=_failing_notify(calls), store_path=path)
-    now = datetime(2030, 1, 1, 12, 0)
-    sched.add("uống thuốc", now - timedelta(seconds=1))
-    sched._fire_due(now)
-    [task] = ReminderScheduler(store_path=path).list()      # bền qua restart
-    assert task["attempts"] == 1
-    assert datetime.fromisoformat(task["fire_at"]) == now + RETRY_DELAY
-    for attempt in range(2, MAX_ATTEMPTS + 1):
-        now += RETRY_DELAY
-        sched._fire_due(now)
-    assert len(calls) == MAX_ATTEMPTS and sched.list() == []
-    os.unlink(path)
+def test_sqlite_v2_to_v3_migration_preserves_fk_and_children(tmp_path: Path):
+    db = tmp_path / "v2.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(
+        """
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        CREATE TABLE legacy_imports (source_path TEXT PRIMARY KEY, imported_at TEXT NOT NULL, rows_imported INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE routines (id INTEGER PRIMARY KEY, title TEXT NOT NULL, context_tag TEXT NOT NULL, rrule TEXT NOT NULL, dtstart_local TEXT NOT NULL, duration_min INTEGER NOT NULL, tz TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh', active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE day_overrides (id INTEGER PRIMARY KEY, date_from TEXT NOT NULL, date_to TEXT NOT NULL, context_tag TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('disable','replace')), replace_with_context TEXT, note TEXT);
+        CREATE TABLE items (
+          id INTEGER PRIMARY KEY,
+          kind TEXT NOT NULL CHECK (kind IN ('EVENT','TASK')),
+          title TEXT NOT NULL, context_tag TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('UNSCHEDULED','SCHEDULED','DONE','CANCELLED')),
+          hardness TEXT NOT NULL DEFAULT 'STRICT' CHECK (hardness IN ('STRICT','SOFT')),
+          flexibility TEXT NOT NULL DEFAULT 'FIXED' CHECK (flexibility IN ('FIXED','MOVABLE')),
+          priority INTEGER NOT NULL DEFAULT 3, duration_min INTEGER NOT NULL,
+          start_utc TEXT, end_utc TEXT, is_all_day INTEGER NOT NULL DEFAULT 0,
+          date_local TEXT, rrule TEXT, dtstart_local TEXT,
+          tz TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh', exdates TEXT,
+          travel_before_min INTEGER NOT NULL DEFAULT 0, travel_after_min INTEGER NOT NULL DEFAULT 0,
+          reminder_offsets_json TEXT, earliest_utc TEXT, deadline_utc TEXT,
+          version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_items_status_start ON items(status, start_utc);
+        CREATE TABLE item_overrides (
+          item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+          recurrence_id TEXT NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0,
+          new_start_utc TEXT, new_end_utc TEXT, PRIMARY KEY (item_id, recurrence_id)
+        );
+        CREATE TABLE policy_rules (task_context TEXT NOT NULL, blocker_kind TEXT NOT NULL CHECK (blocker_kind IN ('ITEM_STRICT','ITEM_SOFT','ROUTINE')), blocker_context TEXT NOT NULL DEFAULT '*', severity TEXT NOT NULL CHECK (severity IN ('OK','WARN','CONFLICT')), PRIMARY KEY (task_context, blocker_kind, blocker_context));
+        CREATE TABLE reminders (
+          id INTEGER PRIMARY KEY,
+          item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+          occurrence_start_utc TEXT NOT NULL, offset_min INTEGER NOT NULL,
+          next_fire_utc TEXT NOT NULL, snoozed_until_utc TEXT, snooze_count INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','FIRED','DISMISSED','MISSED')),
+          fire_at_utc TEXT NOT NULL, next_attempt_utc TEXT, missed_reason TEXT
+        );
+        CREATE TABLE audit_log (id INTEGER PRIMARY KEY, ts_utc TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, item_id INTEGER, before_json TEXT, after_json TEXT, reason TEXT, undone INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO schema_migrations VALUES (1, '2030-01-01T00:00:00Z'), (2, '2030-01-01T00:00:00Z');
+        INSERT INTO items(id, kind, title, context_tag, status, hardness, flexibility, priority, duration_min, start_utc, end_utc, created_at, updated_at)
+        VALUES (10, 'EVENT', 'Họp cũ', 'work', 'SCHEDULED', 'STRICT', 'FIXED', 3, 60, '2030-01-02T09:00:00Z', '2030-01-02T10:00:00Z', '2030-01-01T00:00:00Z', '2030-01-01T00:00:00Z');
+        INSERT INTO item_overrides VALUES (10, '2030-01-09T09:00', 1, NULL, NULL);
+        INSERT INTO reminders VALUES (50, 10, '2030-01-02T09:00:00Z', 0, '2030-01-02T09:00:00Z', NULL, 0, 'PENDING', '2030-01-02T09:00:00Z', NULL, NULL);
+        PRAGMA user_version = 2;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = SchedulerStore(db)
+    with store.read() as c:
+        assert int(c.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 3
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert c.execute("SELECT title FROM items WHERE id = 10").fetchone()["title"] == "Họp cũ"
+        assert c.execute("SELECT COUNT(*) FROM reminders WHERE item_id = 10").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM item_overrides WHERE item_id = 10").fetchone()[0] == 1
+
+    svc = SchedulerService(store)
+    act = svc.schedule_action("mở nhạc", datetime(2030, 1, 2, 11, 0, tzinfo=timezone.utc), tainted_at_schedule=False)
+    assert act.kind == "ACTION" and act.tainted_at_schedule is False
 
 
-def test_lenh_do_loi_khong_tu_chay_lai():
-    """Lệnh theo lịch có thể đã chạy dở: không tự thực thi lại."""
-    calls = []
-    sched = ReminderScheduler(notify=_failing_notify(calls), store_path=_temp_store())
-    now = datetime(2030, 1, 1, 12, 0)
-    sched.add("tắt máy lạnh", now - timedelta(seconds=1), kind="do")
-    sched._fire_due(now)
-    sched._fire_due(now + timedelta(hours=1))
-    assert calls == [("tắt máy lạnh", "do")] and sched.list() == []
+def test_migrate_legacy_json_imports_do_with_fail_closed_taint(tmp_path: Path):
+    rem_json = tmp_path / "reminders.json"
+    rem_json.write_text(
+        json.dumps([
+            {"id": "d1", "message": "tắt đèn", "kind": "do", "fire_at": "2030-01-01T08:00:00"},
+            {"id": "d2", "message": "mở nhạc", "kind": "do", "fire_at": "2030-01-01T09:00:00", "tainted_at_schedule": False},
+            {"id": "r1", "message": "uống nước", "kind": "remind", "fire_at": "2030-01-01T10:00:00"},
+        ]),
+        encoding="utf-8",
+    )
+    store = SchedulerStore(tmp_path / "sched.db")
+    imported = store.migrate_legacy_json(reminders_path=str(rem_json))
+    assert imported["reminders"] == 3
+    svc = SchedulerService(store)
+    actions = {a.action_task_id: a for a in svc.list_actions()}
+    assert set(actions) == {"d1", "d2"}
+    assert actions["d1"].tainted_at_schedule is True
+    assert actions["d2"].tainted_at_schedule is False
+    with store.read() as c:
+        rem_items = [r["item_id"] for r in c.execute("SELECT item_id FROM reminders").fetchall()]
+    assert actions["d1"].id not in rem_items and actions["d2"].id not in rem_items
 
 
-def test_gio_co_mui_gio_so_duoc_voi_gio_naive():
-    """F03: trước đây task aware làm due(naive) ném TypeError cho cả lượt quét."""
-    from datetime import timezone
-    sched = ReminderScheduler(store_path=_temp_store())
-    now = datetime(2030, 1, 1, 12, 0)
-    aware_past = (now - timedelta(minutes=5)).astimezone(timezone.utc)
-    sched.add("aware", aware_past)
-    sched.add("naive", now + timedelta(minutes=5))
-    assert [t["message"] for t in sched.due(now)] == ["aware"]
-    assert [t["message"] for t in sched.due(now.astimezone(timezone.utc))] == ["aware"]
+def test_write_error_raises_and_keeps_clean_db(tmp_path: Path, monkeypatch):
+    _, svc, _ = _make_env(tmp_path)
 
+    def boom():
+        raise sqlite3.OperationalError("disk full")
 
-def test_nap_file_cu_co_gio_aware_va_bo_muc_hong():
-    import json
-    from datetime import timezone
-    path = _temp_store()
-    now = datetime(2030, 1, 1, 12, 0)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump([{"id": "a1", "message": "cũ", "kind": "remind",
-                    "fire_at": (now - timedelta(minutes=1)).astimezone(timezone.utc).isoformat()},
-                   {"id": "b2", "message": "hỏng", "kind": "remind", "fire_at": "không phải giờ"}], f)
-    sched = ReminderScheduler(store_path=path)
-    assert [t["message"] for t in sched.due(now)] == ["cũ"]
-    os.unlink(path)
-
-
-def test_ghi_dia_loi_thi_add_bao_loi(monkeypatch):
-    import services.scheduler as module
-    sched = ReminderScheduler(store_path=_temp_store())
-
-    def disk_full(*_):
-        raise OSError("disk full")
-    monkeypatch.setattr(module, "write_json", disk_full)
-    with pytest.raises(OSError):
-        sched.add("họp", datetime(2030, 1, 1, 9, 0))
-    assert sched.list() == []
+    monkeypatch.setattr(svc.store, "write", boom)
+    with pytest.raises(sqlite3.OperationalError):
+        svc.schedule_action("họp", datetime(2030, 1, 1, 9, 0, tzinfo=timezone.utc))
+    monkeypatch.undo()
+    assert svc.list_actions() == []
 
 
 # --------------------------- _parse_fire_time --------------------------- #
+
 
 def test_parse_delay_minutes():
     now = datetime(2030, 1, 1, 10, 0)
@@ -176,8 +238,6 @@ def test_parse_at_hhmm_past_rolls_to_tomorrow():
 def test_parse_none_when_no_input():
     assert _parse_fire_time() is None
 
-
-# --- Chịu lỗi với tham số lộn xộn do model 3B sinh (nguyên nhân bug lịch nhắc) ---
 
 def test_parse_delay_minutes_as_string_with_unit():
     now = datetime(2030, 1, 1, 10, 0)
@@ -199,66 +259,53 @@ def test_parse_at_with_h_separator():
 
 # --------------------------- Tool lập lịch --------------------------- #
 
-def test_schedule_tools_registered_only_with_scheduler():
+
+def test_schedule_tools_registered_only_with_scheduler(tmp_path: Path):
     names_without = {s["name"] for s in registry_with(actions=MagicMock()).specs()}
     assert "schedule_reminder" not in names_without
 
-    sched = ReminderScheduler(store_path=_temp_store())
-    names_with = {s["name"] for s in registry_with(actions=MagicMock(), scheduler=sched).specs()}
+    _, svc, _ = _make_env(tmp_path)
+    names_with = {s["name"] for s in registry_with(actions=MagicMock(), scheduler_core=svc).specs()}
     assert {"schedule_reminder", "list_reminders", "cancel_reminder"} <= names_with
 
 
-def test_schedule_reminder_tool_adds_task():
-    sched = ReminderScheduler(store_path=_temp_store())
-    reg = registry_with(actions=MagicMock(), scheduler=sched)
+def test_schedule_reminder_tool_adds_task(tmp_path: Path):
+    _, svc, _ = _make_env(tmp_path)
+    reg = registry_with(actions=MagicMock(), scheduler_core=svc)
     out = reg.run("schedule_reminder", {"message": "gọi mẹ", "delay_minutes": 30})
     assert "Đã đặt nhắc" in out
-    assert len(sched.list()) == 1 and sched.list()[0]["message"] == "gọi mẹ"
+    assert [it.title for it in svc.list_items(kind="TASK")] == ["gọi mẹ"]
 
 
-def test_schedule_action_tool_adds_do_task():
-    sched = ReminderScheduler(store_path=_temp_store())
-    reg = registry_with(actions=MagicMock(), scheduler=sched)
-    # `schedule_action` giờ là destructive (hẹn chạy lệnh lúc người dùng vắng mặt) -> phải nói
-    # rõ đã được duyệt. Test này kiểm HANDLER; cổng có test riêng ở test_confirm_gate.py.
-    out = reg.run("schedule_action", {"command": "mở youtube", "at": "22:30"},
-                  confirmed=True)
+def test_schedule_action_tool_adds_action_item(tmp_path: Path):
+    _, svc, _ = _make_env(tmp_path)
+    reg = registry_with(actions=MagicMock(), scheduler_core=svc)
+    out = reg.run("schedule_action", {"command": "mở youtube", "at": "22:30"}, confirmed=True)
     assert "tự làm" in out.lower()
-    t = sched.list()[0]
-    assert t["message"] == "mở youtube" and t["kind"] == "do"
+    act = svc.list_actions()[0]
+    assert act.action_command == "mở youtube" and act.kind == "ACTION"
 
 
-def test_schedule_action_refuses_late_night_care_collision_even_if_confirmed():
-    sched = ReminderScheduler(store_path=_temp_store())
-    reg = registry_with(actions=MagicMock(), scheduler=sched)
+def test_schedule_action_refuses_late_night_care_collision_even_if_confirmed(tmp_path: Path):
+    _, svc, _ = _make_env(tmp_path)
+    reg = registry_with(actions=MagicMock(), scheduler_core=svc)
 
     with pytest.raises(ActionRefused):
-        reg.run("schedule_action", {
-            "command": "cảnh báo thức khuya sau 23h30", "at": "23:30"},
-            confirmed=True)
-
-    assert sched.list() == []
-
-
-def test_cancel_reminder_tool():
-    sched = ReminderScheduler(store_path=_temp_store())
-    reg = registry_with(actions=MagicMock(), scheduler=sched)
-    task = sched.add("việc", datetime(2030, 1, 1, 9, 0))
-    out = reg.run("cancel_reminder", {"task_id": task["id"]})
-    assert "Đã hủy" in out and sched.list() == []
+        reg.run(
+            "schedule_action",
+            {"command": "cảnh báo thức khuya sau 23h30", "at": "23:30"},
+            confirmed=True,
+        )
+    assert svc.list_actions() == []
 
 
-if __name__ == "__main__":
-    if pytest is not None:
-        raise SystemExit(pytest.main([__file__, "-v"]))
-    failures = 0
-    for _name, _fn in sorted(globals().items()):
-        if _name.startswith("test_") and callable(_fn):
-            try:
-                _fn()
-                print("PASS", _name)
-            except Exception as _e:  # noqa: BLE001
-                failures += 1
-                print("FAIL", _name, "->", repr(_e))
-    print(f"\n{'ALL PASS' if not failures else str(failures) + ' FAILED'}")
-    raise SystemExit(1 if failures else 0)
+def test_cancel_reminder_tool(tmp_path: Path):
+    _, svc, _ = _make_env(tmp_path)
+    reg = registry_with(actions=MagicMock(), scheduler_core=svc)
+    item = svc.create_item(
+        kind="TASK", title="việc", context_tag="personal",
+        start_utc=datetime(2030, 1, 1, 9, 0, tzinfo=timezone.utc), reminder_offsets=[0],
+    )
+    out = reg.run("cancel_reminder", {"task_id": str(item.id)})
+    assert "Đã hủy" in out
+    assert svc.get_item(item.id).status == "CANCELLED"
