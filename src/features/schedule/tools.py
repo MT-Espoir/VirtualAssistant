@@ -25,12 +25,12 @@ def register(reg, ctx):
     """Đăng ký tool của feature `schedule` theo đúng thứ tự đăng ký."""
     core = ctx.scheduler_core if isinstance(ctx.scheduler_core, SchedulerService) else None
     hud = ctx.schedule_hud if isinstance(ctx.schedule_hud, ScheduleHudController) else None
-    if ctx.scheduler is None and core is None:
+    if core is None:
         return
-    _register_schedule_tools(reg, ctx.scheduler, core=core, hud=hud, mcp=ctx.mcp)
+    _register_schedule_tools(reg, core, hud=hud, mcp=ctx.mcp)
 
 
-def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None, mcp=None):
+def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None, mcp=None):
     def reject_care_policy_collision(command=None, **_):
         value = strip_accents(str(command or "").lower())
         late_terms = ("nhac khuya", "nhat khuya", "thuc khuya", "late night")
@@ -45,51 +45,34 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None, 
         fire = _parse_fire_time(delay_minutes=delay_minutes, at=at)
         if fire is None:
             return "Cần cho biết thời điểm: delay_minutes (số phút nữa) hoặc at (HH:MM)."
-        if core is not None:
-            out = schedule_core_reminder(core, message, fire)
-            if hud is not None:
-                hud.refresh_if_open()
-            return out
-        task = scheduler.add(message, fire)
-        return (f"Đã đặt nhắc lúc {fire.strftime('%H:%M %d/%m')}: "
-                f"\"{message}\" (mã {task['id']}).")
+        out = schedule_core_reminder(core, message, fire)
+        if hud is not None:
+            hud.refresh_if_open()
+        return out
 
     def list_reminders():
-        if core is not None:
-            out = list_core_reminders(core, legacy_scheduler=scheduler)
-            if hud is not None:
-                hud.open_hud(view="today")
-            return out
-        tasks = scheduler.list()
-        if not tasks:
-            return "Hiện không có lịch nhắc nào."
-        lines = []
-        for t in tasks:
-            when = datetime.fromisoformat(t["fire_at"]).strftime("%H:%M %d/%m")
-            lines.append(f"- [{t['id']}] {when}: {t['message']}")
-        return "Các lịch nhắc:\n" + "\n".join(lines)
+        out = list_core_reminders(core)
+        if hud is not None:
+            hud.open_hud(view="today")
+        return out
 
     def cancel_reminder(task_id):
-        if core is not None:
-            out = cancel_core_reminder(core, task_id, legacy_scheduler=scheduler)
-            if hud is not None:
-                hud.refresh_if_open()
-            return out
-        return ("Đã hủy lịch nhắc." if scheduler.cancel(task_id)
-                else f"Không tìm thấy lịch nhắc mã '{task_id}'.")
+        out = cancel_core_reminder(core, task_id)
+        if hud is not None:
+            hud.refresh_if_open()
+        return out
 
     def schedule_action(command, delay_minutes=None, at=None, delay_seconds=None):
-        if scheduler is None:
-            return "Bộ hẹn lệnh chưa sẵn sàng."
         fire = _parse_fire_time(delay_minutes=delay_minutes, at=at,
                                delay_seconds=delay_seconds)
         if fire is None:
             return "Cần cho biết thời điểm: delay_seconds, delay_minutes hoặc at (HH:MM)."
-        try:
-            scheduler.add(command, fire, kind="do",
-                          tainted_at_schedule=is_current_turn_tainted())
-        except TypeError:
-            scheduler.add(command, fire, kind="do")
+        core.schedule_action(
+            command,
+            fire,
+            tainted_at_schedule=is_current_turn_tainted(),
+            actor="llm",
+        )
         if hud is not None:
             hud.refresh_if_open()
         fmt = ("%H:%M:%S %d/%m"

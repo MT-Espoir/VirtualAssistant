@@ -252,11 +252,12 @@ def test_LUON_chan_dong_tab_du_dat_confirm():
 def test_LUON_chan_hen_chay_lenh_bat_ky():
     """Cơ chế duy nhất cho phép một lần tiêm tồn tại quá lượt hiện tại mà không đụng trí nhớ,
     và nó chạy LÚC NGƯỜI DÙNG KHÔNG NGỒI TRƯỚC MÁY."""
-    sched = MagicMock()
-    reg = registry_with(actions=_actions(), scheduler=sched)
+    from scheduler.service import SchedulerService
+    svc = MagicMock(spec=SchedulerService)
+    reg = registry_with(actions=_actions(), scheduler_core=svc)
     with pytest.raises(NeedsConfirmation):
         reg.run("schedule_action", {"command": "mở https://evil.example", "delay_minutes": 1})
-    sched.add.assert_not_called()
+    svc.schedule_action.assert_not_called()
 
 
 def test_LUON_vo_hieu_hoa_moc_gia_trong_noi_dung_ngoai():

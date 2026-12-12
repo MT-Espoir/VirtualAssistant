@@ -256,54 +256,81 @@ def test_routine_is_dropped_when_user_changes_topic(monkeypatch):
 
 # --------------------------- lịch E8 --------------------------- #
 
-def _scheduler(tmp_path, delivered, stale):
-    from services.scheduler import ReminderScheduler
-    return ReminderScheduler(notify=lambda _m, _k, **_: delivered,
-                             store_path=str(tmp_path / "r.json"), poll_interval=5,
-                             on_stale=stale.append)
+def _scheduler(tmp_path, delivered, stale, actions_out=None):
+    from scheduler.reminders import ReminderEngine
+    from scheduler.service import SchedulerService
+    from scheduler.store import SchedulerStore
+    store = SchedulerStore(tmp_path / "r.db")
+    engine = ReminderEngine(
+        store,
+        on_fire=lambda _rem, _item: delivered,
+        on_dnd_missed=lambda _rem, item: stale.append(item.title),
+        on_action=lambda item: actions_out.append(item.action_command) if actions_out is not None else None,
+    )
+    svc = SchedulerService(store, reminder_engine=engine)
+    return store, svc, engine
 
 
 def test_reminder_blocked_by_dnd_is_postponed_without_spending_retries(tmp_path):
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     stale = []
-    sched = _scheduler(tmp_path, False, stale)
-    now = datetime(2030, 1, 1, 8, 0)
-    sched.add("uống thuốc", now)
-    sched._fire_due(now)
-    [task] = sched.list()
-    assert task["due_at"] == now.isoformat() and "attempts" not in task
-    assert datetime.fromisoformat(task["fire_at"]) == now + timedelta(seconds=5)
-    assert stale == []
+    store, svc, engine = _scheduler(tmp_path, False, stale)
+    now = datetime(2030, 1, 1, 8, 0, tzinfo=timezone.utc)
+    svc.create_item(
+        kind="TASK", title="uống thuốc", context_tag="personal",
+        status="SCHEDULED", start_utc=now, reminder_offsets=[0], now_utc=now - timedelta(minutes=5),
+    )
+    res = engine.process_due(now)
+    assert res["fired"] == [] and stale == []
+    with store.read() as conn:
+        rem = conn.execute("SELECT * FROM reminders").fetchone()
+    assert rem["status"] == "PENDING"
+    assert rem["next_attempt_utc"] is not None
 
 
 def test_reminder_blocked_past_sixty_minutes_is_dropped_quietly(tmp_path):
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     stale = []
-    sched = _scheduler(tmp_path, False, stale)
-    due = datetime(2030, 1, 1, 8, 0)
-    sched.add("uống thuốc", due)
-    sched._fire_due(due + timedelta(minutes=61))
-    assert sched.list() == [] and stale == ["uống thuốc"]
+    store, svc, engine = _scheduler(tmp_path, False, stale)
+    due = datetime(2030, 1, 1, 8, 0, tzinfo=timezone.utc)
+    item = svc.create_item(
+        kind="TASK", title="uống thuốc", context_tag="personal",
+        status="SCHEDULED", start_utc=due, reminder_offsets=[0], now_utc=due - timedelta(minutes=5),
+    )
+    with store.read() as conn:
+        rem_id = int(conn.execute("SELECT id FROM reminders WHERE item_id = ?", (item.id,)).fetchone()["id"])
+    assert engine.defer_due_to_dnd(rem_id, now_utc=due + timedelta(minutes=61)) == "missed_dnd"
+    with store.read() as conn:
+        row = conn.execute("SELECT status, missed_reason FROM reminders WHERE id = ?", (rem_id,)).fetchone()
+    assert row["status"] == "MISSED" and row["missed_reason"] == "dnd"
 
 
 def test_blocked_do_command_is_not_postponed(tmp_path):
-    """Lệnh 'do' đã chạy rồi; chỉ lời báo kết quả bị chặn. Hoãn = chạy lại side effect."""
-    from datetime import datetime
-    sched = _scheduler(tmp_path, False, [])
-    now = datetime(2030, 1, 1, 8, 0)
-    sched.add("tắt đèn", now, kind="do")
-    sched._fire_due(now)
-    assert sched.list() == []
+    """Lệnh ACTION đã claim (DONE) thì không retry dù callback báo chưa nói."""
+    from datetime import datetime, timedelta, timezone
+    actions = []
+    store, svc, engine = _scheduler(tmp_path, False, [], actions_out=actions)
+    now = datetime(2030, 1, 1, 8, 0, tzinfo=timezone.utc)
+    svc.schedule_action("tắt đèn", now, now_utc=now - timedelta(minutes=5))
+    res = engine.process_due(now)
+    assert len(res["actions"]) == 1
+    assert actions == ["tắt đèn"]
+    assert svc.list_actions(include_done=False) == []
+    assert engine.process_due(now + timedelta(minutes=1))["actions"] == []
 
 
 def test_old_entries_without_due_at_use_fire_at(tmp_path):
     import json
-    from services.scheduler import ReminderScheduler
+    from scheduler.store import SchedulerStore
     path = tmp_path / "r.json"
     path.write_text(json.dumps([{"id": "a1", "message": "x", "kind": "remind",
                                  "fire_at": "2030-01-01T08:00:00"}]), encoding="utf-8")
-    [task] = ReminderScheduler(store_path=str(path)).list()
-    assert task["due_at"] == "2030-01-01T08:00:00"
+    store = SchedulerStore(tmp_path / "r.db")
+    imported = store.migrate_legacy_json(reminders_path=str(path))
+    assert imported["reminders"] == 1
+    with store.read() as conn:
+        items = conn.execute("SELECT title, start_utc FROM items").fetchall()
+    assert len(items) == 1 and items[0]["title"] == "x" and items[0]["start_utc"] is not None
 
 
 # --------------------------- SALM E6 --------------------------- #

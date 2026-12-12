@@ -159,3 +159,25 @@ class ScreenController:
         except Exception as e:
             logger.error("Cuộn màn hình lỗi: %s", e)
             return f"Không cuộn được màn hình: {e}"
+
+
+def make_screen_controller(cfg, log=None):
+    """Dựng ScreenController nếu bật + LLM local. Trả None nếu tắt hoặc LLM online."""
+    if not cfg.SCREEN_CONTROL_ENABLED:
+        return None
+    if (cfg.LLM_PROVIDER or "").lower() != "ollama":
+        msg = ("⚠ Điều khiển màn hình cần LLM LOCAL (ollama) để nội dung không rời máy "
+               f"— đã BỎ QUA (LLM_PROVIDER={cfg.LLM_PROVIDER}).")
+        if log is not None:
+            log.warning(msg)
+        print(msg)
+        return None
+    try:
+        sc = ScreenController(save_dir=cfg.SCREEN_CAPTURE_DIR or None,
+                              tesseract_cmd=cfg.TESSERACT_CMD or None)
+        print("🖥 Điều khiển màn hình: BẬT (local, offline).")
+        return sc
+    except Exception as exc:
+        if log is not None:
+            log.warning("Không bật được điều khiển màn hình: %s", exc)
+        return None

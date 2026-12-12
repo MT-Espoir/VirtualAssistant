@@ -709,6 +709,21 @@ class Agent:
             self._evicted.extend(self.stm.messages())
         self._consolidate()
 
+    def dump_pending_turns(self, sink=None) -> list:
+        """Thu gom lượt chưa củng cố khi đóng app (0 LLM call; bỏ qua nếu tắt hoặc nhiễm)."""
+        if self._flushed:
+            return []
+        self._flushed = True
+        if not (self.auto_extract or self.auto_tune) or self._nhiem > 0:
+            self._evicted = []
+            return []
+        turns, self._evicted = list(self._evicted), []
+        if self.stm.path is None:
+            turns.extend(self.stm.messages())
+        if turns and sink is not None:
+            sink(turns)
+        return turns
+
     def _consolidate(self):
         """Từ các lượt sắp quên: trích sự thật (LTM) và/hoặc tinh chỉnh nhân cách (nudge núm)."""
         turns, self._evicted = self._evicted, []

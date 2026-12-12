@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 
 from scheduler.calendar_sources import (
-    collect_legacy_do_items,
+    collect_action_items,
     fetch_google_calendar_safe,
     format_google_schedule_section,
 )
@@ -796,8 +796,8 @@ def schedule_core_reminder(
     return msg
 
 
-def list_core_reminders(core: SchedulerService, legacy_scheduler=None) -> str:
-    """List pending reminders from SchedulerService plus any legacy kind='do' actions."""
+def list_core_reminders(core: SchedulerService) -> str:
+    """List pending reminders and scheduled ACTION items from SchedulerService."""
     tz = ZoneInfo(core.config.tz)
     lines: List[str] = []
     slots: List[CandidateSlotOutput] = []
@@ -827,7 +827,7 @@ def list_core_reminders(core: SchedulerService, legacy_scheduler=None) -> str:
         )
         seen_items.append((int(row["item_id"]), int(row["rem_id"])))
 
-    for task in collect_legacy_do_items(legacy_scheduler, tz):
+    for task in collect_action_items(core, tz):
         when = task["fire_local"]
         lines.append(f"- [{task['id']}] {when:%H:%M %d/%m}: (tự làm) {task['message']}")
         slots.append(
@@ -850,12 +850,8 @@ def list_core_reminders(core: SchedulerService, legacy_scheduler=None) -> str:
     return out
 
 
-def cancel_core_reminder(
-    core: SchedulerService,
-    task_id: str,
-    legacy_scheduler=None,
-) -> str:
-    """Cancel a reminder by item id (core) or legacy task_id (ReminderScheduler)."""
+def cancel_core_reminder(core: SchedulerService, task_id: str) -> str:
+    """Cancel a reminder or scheduled ACTION by item id or action_task_id."""
     raw = str(task_id or "").strip()
     if raw.isdigit():
         try:
@@ -863,7 +859,7 @@ def cancel_core_reminder(
             return "Đã hủy lịch nhắc."
         except LookupError:
             pass
-    if legacy_scheduler is not None and legacy_scheduler.cancel(raw):
+    if core.cancel_action(raw, actor="llm"):
         return "Đã hủy lịch nhắc."
     return f"Không tìm thấy lịch nhắc mã '{task_id}'."
 

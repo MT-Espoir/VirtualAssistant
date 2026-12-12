@@ -22,7 +22,7 @@ from scheduler.models import (
     format_utc,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MIN_SQLITE_VERSION = (3, 31, 0)
 
 _MIGRATION_1 = """
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS day_overrides (
 
 CREATE TABLE IF NOT EXISTS items (
   id                    INTEGER PRIMARY KEY,
-  kind                  TEXT NOT NULL CHECK (kind IN ('EVENT','TASK')),
+  kind                  TEXT NOT NULL CHECK (kind IN ('EVENT','TASK','ACTION')),
   title                 TEXT NOT NULL,
   context_tag           TEXT NOT NULL,
   status                TEXT NOT NULL DEFAULT 'SCHEDULED'
@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS items (
   reminder_offsets_json TEXT,
   earliest_utc          TEXT,
   deadline_utc          TEXT,
+  action_command        TEXT,
+  tainted_at_schedule   INTEGER NOT NULL DEFAULT 1,
+  action_task_id        TEXT,
   version               INTEGER NOT NULL DEFAULT 1,
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL
@@ -122,6 +125,8 @@ CREATE TABLE IF NOT EXISTS reminders (
                         CHECK (status IN ('PENDING','FIRED','DISMISSED','MISSED')),
   fire_at_utc           TEXT GENERATED ALWAYS AS
                         (COALESCE(snoozed_until_utc, next_fire_utc)) VIRTUAL,
+  next_attempt_utc      TEXT,
+  missed_reason         TEXT,
   UNIQUE (item_id, occurrence_start_utc, offset_min)
 );
 CREATE INDEX IF NOT EXISTS idx_rem_fire ON reminders(fire_at_utc) WHERE status = 'PENDING';
@@ -258,34 +263,46 @@ class SchedulerStore:
         with self._migration_lock, self.connection() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Scheduler DB schema {current} mới hơn code {SCHEMA_VERSION}"
+                )
+            if current == SCHEMA_VERSION:
+                return
+            fk_disabled = False
+            if 0 < current < 3:
+                # Must disable FK outside any transaction so DROP TABLE items preserves children.
+                conn.execute("PRAGMA foreign_keys = OFF")
+                fk_disabled = True
             conn.execute("BEGIN IMMEDIATE")
             try:
-                current = int(conn.execute("PRAGMA user_version").fetchone()[0])
-                if current > SCHEMA_VERSION:
-                    raise RuntimeError(
-                        f"Scheduler DB schema {current} mới hơn code {SCHEMA_VERSION}"
-                    )
+                now_s = _now_utc_str()
                 if current < 1:
                     for stmt in _MIGRATION_1.split(";"):
                         if stmt.strip():
                             conn.execute(stmt)
-                    conn.execute(
-                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?)",
-                        (_now_utc_str(),),
-                    )
+                    for ver in (1, 2, 3):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)",
+                            (ver, now_s),
+                        )
                     self._seed_defaults_in_tx(conn)
-                    conn.execute("PRAGMA user_version = 1")
-                if current < 2:
-                    cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
-                    if "next_attempt_utc" not in cols:
-                        conn.execute("ALTER TABLE reminders ADD COLUMN next_attempt_utc TEXT")
-                    if "missed_reason" not in cols:
-                        conn.execute("ALTER TABLE reminders ADD COLUMN missed_reason TEXT")
-                    conn.execute(
-                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, ?)",
-                        (_now_utc_str(),),
-                    )
-                    conn.execute("PRAGMA user_version = 2")
+                    conn.execute("PRAGMA user_version = 3")
+                else:
+                    if current < 2:
+                        cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
+                        if "next_attempt_utc" not in cols:
+                            conn.execute("ALTER TABLE reminders ADD COLUMN next_attempt_utc TEXT")
+                        if "missed_reason" not in cols:
+                            conn.execute("ALTER TABLE reminders ADD COLUMN missed_reason TEXT")
+                        conn.execute(
+                            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, ?)",
+                            (now_s,),
+                        )
+                        conn.execute("PRAGMA user_version = 2")
+                    if current < 3:
+                        self._migrate_v2_to_v3_in_tx(conn, now_s)
                 conn.execute("COMMIT")
             except Exception:
                 try:
@@ -293,6 +310,79 @@ class SchedulerStore:
                 except sqlite3.Error:
                     pass
                 raise
+            finally:
+                if fk_disabled:
+                    conn.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def _migrate_v2_to_v3_in_tx(conn: sqlite3.Connection, now_s: str) -> None:
+        conn.execute(
+            """
+            CREATE TABLE items_v3 (
+              id                    INTEGER PRIMARY KEY,
+              kind                  TEXT NOT NULL CHECK (kind IN ('EVENT','TASK','ACTION')),
+              title                 TEXT NOT NULL,
+              context_tag           TEXT NOT NULL,
+              status                TEXT NOT NULL DEFAULT 'SCHEDULED'
+                                    CHECK (status IN ('UNSCHEDULED','SCHEDULED','DONE','CANCELLED')),
+              hardness              TEXT NOT NULL DEFAULT 'STRICT'
+                                    CHECK (hardness IN ('STRICT','SOFT')),
+              flexibility           TEXT NOT NULL DEFAULT 'FIXED'
+                                    CHECK (flexibility IN ('FIXED','MOVABLE')),
+              priority              INTEGER NOT NULL DEFAULT 3,
+              duration_min          INTEGER NOT NULL,
+              start_utc             TEXT,
+              end_utc               TEXT,
+              is_all_day            INTEGER NOT NULL DEFAULT 0,
+              date_local            TEXT,
+              rrule                 TEXT,
+              dtstart_local         TEXT,
+              tz                    TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
+              exdates               TEXT,
+              travel_before_min     INTEGER NOT NULL DEFAULT 0,
+              travel_after_min      INTEGER NOT NULL DEFAULT 0,
+              reminder_offsets_json TEXT,
+              earliest_utc          TEXT,
+              deadline_utc          TEXT,
+              action_command        TEXT,
+              tainted_at_schedule   INTEGER NOT NULL DEFAULT 1,
+              action_task_id        TEXT,
+              version               INTEGER NOT NULL DEFAULT 1,
+              created_at            TEXT NOT NULL,
+              updated_at            TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO items_v3 (
+              id, kind, title, context_tag, status, hardness, flexibility,
+              priority, duration_min, start_utc, end_utc, is_all_day, date_local,
+              rrule, dtstart_local, tz, exdates, travel_before_min, travel_after_min,
+              reminder_offsets_json, earliest_utc, deadline_utc,
+              action_command, tainted_at_schedule, action_task_id,
+              version, created_at, updated_at
+            ) SELECT
+              id, kind, title, context_tag, status, hardness, flexibility,
+              priority, duration_min, start_utc, end_utc, is_all_day, date_local,
+              rrule, dtstart_local, tz, exdates, travel_before_min, travel_after_min,
+              reminder_offsets_json, earliest_utc, deadline_utc,
+              NULL, 1, NULL,
+              version, created_at, updated_at
+            FROM items
+            """
+        )
+        conn.execute("DROP TABLE items")
+        conn.execute("ALTER TABLE items_v3 RENAME TO items")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_status_start ON items(status, start_utc)")
+        fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_errors:
+            raise sqlite3.IntegrityError(f"PRAGMA foreign_key_check failed: {[tuple(r) for r in fk_errors]}")
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?)",
+            (now_s,),
+        )
+        conn.execute("PRAGMA user_version = 3")
 
     def _seed_defaults_in_tx(self, conn: sqlite3.Connection) -> None:
         if not self.seed_defaults:
@@ -339,8 +429,10 @@ class SchedulerStore:
 
     @staticmethod
     def row_to_item(row: sqlite3.Row) -> Item:
+        keys = row.keys()
         exdates_raw = row["exdates"]
         offsets_raw = row["reminder_offsets_json"]
+        raw_taint = row["tainted_at_schedule"] if "tainted_at_schedule" in keys else None
         return Item(
             id=int(row["id"]),
             kind=row["kind"],
@@ -364,6 +456,9 @@ class SchedulerStore:
             reminder_offsets=json.loads(offsets_raw) if offsets_raw is not None else None,
             earliest_utc=row["earliest_utc"],
             deadline_utc=row["deadline_utc"],
+            action_command=row["action_command"] if "action_command" in keys else None,
+            tainted_at_schedule=True if raw_taint is None else bool(raw_taint),
+            action_task_id=row["action_task_id"] if "action_task_id" in keys else None,
             version=int(row["version"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -396,6 +491,9 @@ class SchedulerStore:
             ),
             "earliest_utc": item.earliest_utc,
             "deadline_utc": item.deadline_utc,
+            "action_command": item.action_command,
+            "tainted_at_schedule": item.tainted_at_schedule,
+            "action_task_id": item.action_task_id,
             "version": item.version,
             "created_at": item.created_at,
             "updated_at": item.updated_at,
@@ -515,9 +613,7 @@ class SchedulerStore:
                         data = []
                     count = 0
                     for entry in data if isinstance(data, list) else []:
-                        if entry.get("kind", "remind") != "remind":
-                            # kind='do' stays on ReminderScheduler intentionally.
-                            continue
+                        entry_kind = entry.get("kind", "remind")
                         title = str(entry.get("message") or "").strip()
                         raw_due = entry.get("due_at") or entry.get("fire_at")
                         if not title or not raw_due:
@@ -529,6 +625,28 @@ class SchedulerStore:
                             start_utc = format_utc(due_dt, default_tz=tz_name)
                             end_utc = format_utc(due_dt + timedelta(minutes=15), default_tz=tz_name)
                         except (TypeError, ValueError):
+                            continue
+                        if entry_kind == "do":
+                            taint_raw = entry.get("tainted_at_schedule")
+                            tainted_int = 1 if taint_raw is None else int(bool(taint_raw))
+                            action_tid = str(entry.get("task_id") or entry.get("id") or "").strip() or None
+                            conn.execute(
+                                """
+                                INSERT INTO items (
+                                  kind, title, context_tag, status, hardness, flexibility,
+                                  priority, duration_min, start_utc, end_utc, tz,
+                                  action_command, tainted_at_schedule, action_task_id,
+                                  created_at, updated_at
+                                ) VALUES (
+                                  'ACTION', ?, 'personal', 'SCHEDULED', 'SOFT', 'FIXED',
+                                  2, 5, ?, ?, ?, ?, ?, ?, ?, ?
+                                )
+                                """,
+                                (title, start_utc, end_utc, tz_name, title, tainted_int, action_tid, now_str, now_str),
+                            )
+                            count += 1
+                            continue
+                        if entry_kind != "remind":
                             continue
                         cur = conn.execute(
                             """

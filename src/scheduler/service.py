@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 from zoneinfo import ZoneInfo
@@ -196,6 +197,9 @@ class SchedulerService:
         reminder_offsets: Optional[List[int]] = None,
         earliest_utc: Optional[datetime | str] = None,
         deadline_utc: Optional[datetime | str] = None,
+        action_command: Optional[str] = None,
+        tainted_at_schedule: bool = True,
+        action_task_id: Optional[str] = None,
         actor: str = "user",
         reason: Optional[str] = None,
         now_utc: Optional[datetime] = None,
@@ -225,6 +229,9 @@ class SchedulerService:
             offsets_val = list(item.reminder_offsets) if item.reminder_offsets is not None else None
             earliest_val = item.earliest_utc
             deadline_val = item.deadline_utc
+            action_cmd_val = item.action_command
+            tainted_val = bool(item.tainted_at_schedule)
+            action_tid_val = item.action_task_id
         else:
             if not kind or not title:
                 raise PolicyValidationError("create_item yêu cầu 'kind' và 'title'.")
@@ -249,6 +256,9 @@ class SchedulerService:
             offsets_val = list(reminder_offsets) if reminder_offsets is not None else None
             earliest_val = earliest_utc
             deadline_val = deadline_utc
+            action_cmd_val = action_command
+            tainted_val = bool(tainted_at_schedule)
+            action_tid_val = action_task_id
 
         kind_norm = str(kind_val).strip().upper()
         if kind_norm not in VALID_ITEM_KINDS:
@@ -295,9 +305,10 @@ class SchedulerService:
                     kind, title, context_tag, status, hardness, flexibility,
                     priority, duration_min, start_utc, end_utc, is_all_day, date_local,
                     rrule, dtstart_local, tz, exdates, travel_before_min, travel_after_min,
-                    reminder_offsets_json, earliest_utc, deadline_utc, version,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    reminder_offsets_json, earliest_utc, deadline_utc,
+                    action_command, tainted_at_schedule, action_task_id,
+                    version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     kind_norm,
@@ -321,6 +332,9 @@ class SchedulerService:
                     offsets_json,
                     earliest_str,
                     deadline_str,
+                    action_cmd_val,
+                    int(bool(tainted_val)),
+                    action_tid_val,
                     now_str,
                     now_str,
                 ),
@@ -817,6 +831,64 @@ class SchedulerService:
         with self.store.read() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [SchedulerStore.row_to_item(r) for r in rows]
+
+    def schedule_action(
+        self,
+        command: str,
+        fire_at: datetime | str,
+        *,
+        tainted_at_schedule: bool = True,
+        task_id: Optional[str] = None,
+        actor: str = "user",
+        now_utc: Optional[datetime] = None,
+    ) -> Item:
+        """Schedule a deferred ACTION item (isolated execution, 0 reminders rows)."""
+        cmd = str(command or "").strip()
+        if not cmd:
+            raise PolicyValidationError("schedule_action yêu cầu nội dung lệnh.")
+        tid = (str(task_id).strip() if task_id is not None else "") or uuid.uuid4().hex[:8]
+        return self.create_item(
+            kind="ACTION",
+            title=cmd,
+            context_tag="personal",
+            status="SCHEDULED",
+            hardness="SOFT",
+            flexibility="FIXED",
+            priority=2,
+            duration_min=5,
+            start_utc=fire_at,
+            action_command=cmd,
+            tainted_at_schedule=bool(tainted_at_schedule),
+            action_task_id=tid,
+            actor=actor,
+            now_utc=now_utc,
+        )
+
+    def list_actions(self, *, include_done: bool = False) -> List[Item]:
+        """List scheduled (or all) deferred ACTION items."""
+        items = self.list_items(kind="ACTION")
+        if include_done:
+            return items
+        return [it for it in items if it.status == "SCHEDULED"]
+
+    def cancel_action(self, ref: int | str, *, actor: str = "user") -> bool:
+        """Cancel a scheduled ACTION by numeric item id or legacy action_task_id."""
+        raw = str(ref or "").strip()
+        if not raw:
+            return False
+        if raw.isdigit():
+            try:
+                it = self.get_item(int(raw))
+                if it.kind == "ACTION" and it.status == "SCHEDULED":
+                    self.cancel_item(it.id, actor=actor)
+                    return True
+            except LookupError:
+                pass
+        for it in self.list_actions():
+            if it.action_task_id == raw or str(it.id) == raw:
+                self.cancel_item(it.id, actor=actor)
+                return True
+        return False
 
     def create_routine(
         self,

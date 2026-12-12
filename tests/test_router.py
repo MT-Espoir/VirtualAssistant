@@ -103,10 +103,12 @@ def test_classify_task_case():
     assert full_router(_FakeLLM("task")).classify("thêm việc mua sữa") == "task"
 
 
-def test_select_narrows_to_task_case():
-    from services.tasks import TaskStore
+def test_select_narrows_to_task_case(tmp_path):
+    from scheduler.service import SchedulerService
+    from scheduler.store import SchedulerStore
     from services.routines import RoutineStore
-    reg = registry_with(actions=_FakeActions(), tasks=TaskStore(path="__none__.json"),
+    core = SchedulerService(SchedulerStore(tmp_path / "sched.db"))
+    reg = registry_with(actions=_FakeActions(), scheduler_core=core,
                                  routines=RoutineStore(path="__none__.json"))
     _, specs = full_router(_FakeLLM("task")).select("thêm việc mua sữa", reg)
     names = {s["name"] for s in specs}
@@ -218,6 +220,7 @@ def test_pim_and_schedule_share_calendar_companions_without_gmail_leak():
     from unittest.mock import MagicMock
     from features.contract import FeatureContext
     from features.registry import build_registry
+    from scheduler.service import SchedulerService
 
     mcp = _FakeMCP(["gws_calendar_today", "gws_calendar_upcoming", "gws_gmail_unread", "gws_gmail_send"])
     reg, rep = build_registry(
@@ -225,9 +228,7 @@ def test_pim_and_schedule_share_calendar_companions_without_gmail_leak():
             actions=_FakeActions(),
             mcp=mcp,
             contacts=MagicMock(),
-            scheduler=MagicMock(),
-            scheduler_core=MagicMock(),
-            tasks=MagicMock(),
+            scheduler_core=MagicMock(spec=SchedulerService),
         )
     )
     reg_order = [s["name"] for s in reg.specs()]

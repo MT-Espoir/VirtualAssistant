@@ -133,8 +133,7 @@ def test_moi_kho_that_deu_ghi_qua_helper():
     goc = Path(__file__).resolve().parents[1] / "src"
     kho = ["agent/persona.py", "memory/habits.py", "memory/profile.py",
            "memory/short_term.py", "research/claim_cache.py", "services/contacts.py",
-           "services/location.py", "services/routines.py", "services/scheduler.py",
-           "services/tasks.py"]
+           "services/location.py", "services/routines.py"]
     ghi_thang = re.compile(r"""open\([^)]*["']w["']""")
     vi_pham = [f for f in kho
                if ghi_thang.search((goc / f).read_text(encoding="utf-8"))]

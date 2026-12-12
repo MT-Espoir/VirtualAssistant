@@ -89,7 +89,7 @@ def sync_reminders_for_item(
         return 0
 
     now_dt = ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
-    if item.status != "SCHEDULED":
+    if item.status != "SCHEDULED" or item.kind == "ACTION":
         conn.execute(
             "DELETE FROM reminders WHERE item_id = ? AND status = 'PENDING'",
             (item.id,),
@@ -217,6 +217,7 @@ class ReminderEngine:
         on_fire: Optional[Callable[..., Any]] = None,
         on_missed_summary: Optional[Callable[..., Any]] = None,
         on_dnd_missed: Optional[Callable[..., Any]] = None,
+        on_action: Optional[Callable[[Item], Any]] = None,
         config: Optional[SchedulerConfig] = None,
     ) -> None:
         self.store = store
@@ -224,6 +225,7 @@ class ReminderEngine:
         self.on_fire = on_fire
         self.on_missed_summary = on_missed_summary
         self.on_dnd_missed = on_dnd_missed
+        self.on_action = on_action
         self.wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -240,14 +242,42 @@ class ReminderEngine:
                 pass
 
     def next_fire_utc(self) -> Optional[datetime]:
-        """Return the earliest pending attempt/fire timestamp or None."""
+        """Return the earliest pending reminder or scheduled ACTION timestamp or None."""
         with self.store.read() as conn:
-            row = conn.execute(
+            rem_row = conn.execute(
                 "SELECT MIN(COALESCE(next_attempt_utc, fire_at_utc)) AS nxt FROM reminders WHERE status = 'PENDING'"
             ).fetchone()
-            if row is None or not row["nxt"]:
-                return None
-            return parse_utc(row["nxt"])
+            act_row = conn.execute(
+                "SELECT MIN(start_utc) AS nxt FROM items WHERE kind = 'ACTION' AND status = 'SCHEDULED' AND start_utc IS NOT NULL"
+            ).fetchone()
+        candidates = [
+            parse_utc(r["nxt"])
+            for r in (rem_row, act_row)
+            if r is not None and r["nxt"]
+        ]
+        return min(candidates) if candidates else None
+
+    def _claim_due_actions_in_tx(self, now_dt: datetime) -> List[Item]:
+        """Atomically transition due ACTION items SCHEDULED -> DONE (single-shot, no retry)."""
+        now_str = format_utc(now_dt)
+        claimed: List[Item] = []
+        with self.store.write() as conn:
+            rows = conn.execute(
+                "SELECT id FROM items WHERE kind = 'ACTION' AND status = 'SCHEDULED' "
+                "AND start_utc IS NOT NULL AND start_utc <= ? ORDER BY start_utc ASC, id ASC",
+                (now_str,),
+            ).fetchall()
+            for r in rows:
+                cur = conn.execute(
+                    "UPDATE items SET status = 'DONE', updated_at = ? "
+                    "WHERE id = ? AND kind = 'ACTION' AND status = 'SCHEDULED'",
+                    (now_str, int(r["id"])),
+                )
+                if cur.rowcount == 1:
+                    updated = conn.execute("SELECT * FROM items WHERE id = ?", (int(r["id"]),)).fetchone()
+                    if updated is not None:
+                        claimed.append(SchedulerStore.row_to_item(updated))
+        return claimed
 
     def mark_fired(self, reminder_id: int) -> Optional[Reminder]:
         """Atomically transition PENDING -> FIRED after presentation succeeds."""
@@ -416,15 +446,19 @@ class ReminderEngine:
         return False
 
     def process_due(self, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
-        """Deterministically process all due reminders at now_utc."""
+        """Deterministically process all due reminders and scheduled ACTION items at now_utc."""
         now_dt = ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
         due, coalesced, summary_text, dnd_missed = self._collect_due_in_tx(now_dt)
+        actions = self._claim_due_actions_in_tx(now_dt)
         fired: List[Reminder] = []
 
         for rem, item in due:
             res = _invoke_callback(self.on_fire, rem, item)
             if self._handle_due_result(rem, item, res, now_dt, fired):
                 _invoke_callback(self.on_dnd_missed, rem, item)
+
+        for action_item in actions:
+            _invoke_callback(self.on_action, action_item)
 
         for rem, item in dnd_missed:
             _invoke_callback(self.on_dnd_missed, rem, item)
@@ -437,18 +471,23 @@ class ReminderEngine:
             "missed": [rem for rem, _ in coalesced],
             "missed_summary": summary_text,
             "dnd_missed": [rem for rem, _ in dnd_missed],
+            "actions": actions,
         }
 
     async def process_due_async(self, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
         """Async variant of process_due awaiting async callbacks."""
         now_dt = ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
         due, coalesced, summary_text, dnd_missed = self._collect_due_in_tx(now_dt)
+        actions = self._claim_due_actions_in_tx(now_dt)
         fired: List[Reminder] = []
 
         for rem, item in due:
             res = await _invoke_callback_async(self.on_fire, rem, item)
             if self._handle_due_result(rem, item, res, now_dt, fired):
                 await _invoke_callback_async(self.on_dnd_missed, rem, item)
+
+        for action_item in actions:
+            await _invoke_callback_async(self.on_action, action_item)
 
         for rem, item in dnd_missed:
             await _invoke_callback_async(self.on_dnd_missed, rem, item)
@@ -463,6 +502,7 @@ class ReminderEngine:
             "missed": [rem for rem, _ in coalesced],
             "missed_summary": summary_text,
             "dnd_missed": [rem for rem, _ in dnd_missed],
+            "actions": actions,
         }
 
     def snooze(self, reminder_id: int, until_utc: datetime | str) -> Reminder:

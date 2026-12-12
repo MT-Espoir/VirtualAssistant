@@ -109,3 +109,24 @@ class BrowserProfileStore:
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
             # Hỏng thì không ghim gì: bridge chờ người dùng chọn lại, không đoán.
             logger.warning("Bỏ qua kho profile Chrome hỏng: %s", e)
+
+
+def make_browser_bridge(cfg, log=None):
+    """Dựng + khởi động cầu nối Chrome nếu bật (BROWSER_BRIDGE_ENABLED)."""
+    if not cfg.BROWSER_BRIDGE_ENABLED:
+        return None
+    try:
+        from services.browser_bridge import BrowserBridge
+        bridge = BrowserBridge(
+            host=cfg.BROWSER_BRIDGE_HOST, port=cfg.BROWSER_BRIDGE_PORT,
+            token=cfg.BROWSER_BRIDGE_TOKEN,
+            profiles=BrowserProfileStore(cfg.BROWSER_PROFILES_PATH or None),
+        )
+        if bridge.start():
+            print(f"🌐 Cầu nối Chrome bật ở ws://{cfg.BROWSER_BRIDGE_HOST}:"
+                  f"{cfg.BROWSER_BRIDGE_PORT} (chờ extension).")
+            return bridge
+    except Exception as exc:
+        if log is not None:
+            log.warning("Không bật được cầu nối Chrome: %s", exc)
+    return None
