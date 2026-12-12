@@ -71,7 +71,7 @@ def _get_float(name: str, default: float) -> float:
 
 # Provider đủ mạnh để tự chọn tool giữa TOÀN BỘ tool mà không cần router thu hẹp.
 # Provider mạnh vẫn chọn đúng tool khi bỏ router; model local thì KHÔNG.
-STRONG_PROVIDERS = ("gemini", "claude")
+STRONG_PROVIDERS = ("gemini", "claude", "openrouter")
 
 
 def _get_bool(name: str, default: bool) -> bool:
@@ -265,6 +265,11 @@ class Config:
     # gọi tool TUẦN TỰ sẽ bị cắt mất bước sau, đúng lỗi đa bước từng phải gỡ lối tắt cũ.
     # Bật khi bạn đã tự kiểm câu đa bước bằng mic và chấp nhận giọng khô.
     SKIP_RESPOND_FOR_SPEAKABLE = _get_bool("SKIP_RESPOND_FOR_SPEAKABLE", False)
+    # Gom các bước LLM liên tiếp (không phải fast-path và không thuộc nhóm hành động
+    # khó hoàn tác) của một routine vào MỘT lượt `Agent.run` khi bề mặt tool hỗ trợ đa
+    # nhóm (`AllTools`/`IndexedTools`), để model gọi nhiều tool cùng lúc thay vì tách
+    # từng lượt. Tự động tắt khi dùng `Router` (vốn chỉ chọn 1 case/lượt).
+    ROUTINE_BATCH_LLM = _get_bool("ROUTINE_BATCH_LLM", True)
 
     # --- Avatar (cửa sổ khuôn mặt) ---
     AVATAR_SCALE = _get_float("AVATAR_SCALE", 0.7)     # kích thước (0.4–1.5), nhỏ hơn = gọn
@@ -300,7 +305,7 @@ class Config:
     VIENEU_PRECISION = _get("VIENEU_PRECISION", "int8")
 
     # --- LLM: agent tool-calling ---
-    # LLM_PROVIDER: "ollama" (local, mặc định) | "claude" (API) | "gemini" (API, xoay model)
+    # LLM_PROVIDER: "ollama" (local, mặc định) | "claude" (API) | "gemini" (API, xoay model) | "openrouter" (API)
     LLM_PROVIDER = _get("LLM_PROVIDER", "ollama")
     LLM_MODEL = _get("LLM_MODEL", "claude-opus-4-8")   # dùng khi provider=claude
     LLM_MAX_TOKENS = _get_int("LLM_MAX_TOKENS", 1024)
@@ -382,6 +387,21 @@ class Config:
     GEMINI_MODELS = _get(
         "GEMINI_MODELS",
         "gemini-3.1-flash-lite:15:500,gemini-flash-lite-latest:0:0,gemini-flash-latest:0:0")
+    # Timeout HTTP cho MỖI lần gọi model Gemini (cloud). Nhỏ hơn LLM_TURN_CAP_SECONDS (15s)
+    # để nếu model đầu treo/chậm thì cắt sớm và vẫn kịp xoay sang model dự phòng trong lượt.
+    GEMINI_REQUEST_TIMEOUT = _get_float("GEMINI_REQUEST_TIMEOUT", 7.0)
+    # Thời gian (giây) tạm bỏ qua model Gemini sau lỗi 5xx/timeout/mạng (không phải 429).
+    GEMINI_ERROR_COOLDOWN_SECONDS = _get_float("GEMINI_ERROR_COOLDOWN_SECONDS", 60.0)
+
+    # --- OpenRouter API (LLM_PROVIDER=openrouter) ---
+    OPENROUTER_API_KEY = _get("OPENROUTER_API_KEY", "")
+    DEMO_MODEL = _get("DEMO_MODEL", "")
+    OPENROUTER_MODEL = _get("OPENROUTER_MODEL", "") or DEMO_MODEL or "google/gemini-3.5-flash-lite"
+    OPENROUTER_BASE_URL = _get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+    OPENROUTER_REQUEST_TIMEOUT = _get_float("OPENROUTER_REQUEST_TIMEOUT", 15.0)
+    # "price" = chọn provider rẻ nhất trên OpenRouter; để rỗng nếu muốn dùng mặc định,
+    # hoặc "latency" / "throughput".
+    OPENROUTER_PROVIDER_SORT = _get("OPENROUTER_PROVIDER_SORT", "price").strip().lower()
 
     # --- LLM local qua Ollama ---
     OLLAMA_URL = _get("OLLAMA_URL", "http://localhost:11434")
@@ -395,7 +415,7 @@ class Config:
     LLM_TURN_CAP_SECONDS = _get_float("LLM_TURN_CAP_SECONDS", 15.0)
     # Deadline của lượt GIỌNG NÓI cho lệnh rủi ro cao (R3.4): model đề xuất tool lưu bền/
     # gửi ra ngoài sau mốc này thì hỏi xác nhận lại thay vì chạy.
-    VOICE_DEADLINE_SECONDS = _get_float("VOICE_DEADLINE_SECONDS", 1.5)
+    VOICE_DEADLINE_SECONDS = _get_float("VOICE_DEADLINE_SECONDS", 10)
 
     # --- Thời tiết (Open-Meteo) ---
     # Địa điểm mặc định khi người dùng hỏi "thời tiết hôm nay" mà không nói thành phố.

@@ -8,28 +8,52 @@ không phải danh sách quán. Hai ca đó chính là lý do có hai cổng l�
 Không có test nào ở đây chạm mạng: `http_get` được tiêm vào.
 """
 
-from research.acquire import (article_body, content_gate, decode_ddg_links, discover,
-                              domain_of, fetch_many, one_per_domain, page_type_gate,
-                              strip_chrome, acquire, build_search_url)
+import json
+
+from research.acquire import (article_body, content_gate, decode_searxng_results,
+                              decode_brave_results, discover, domain_of, fetch_many,
+                              one_per_domain, page_type_gate, strip_chrome, acquire,
+                              build_search_url)
 
 
-# --------------------------- giải mã link DuckDuckGo --------------------------- #
+# --------------------------- giải mã kết quả SearXNG / Brave --------------------------- #
 
-def test_decode_ddg_links_unwraps_redirect():
-    """DDG bọc link ngoài trong `/l/?uddg=`. Quên giải mã -> tưởng trang không có link."""
-    html = ('<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ftoplist.vn%2Fabc.htm">A</a>'
-            '<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fkla.vn%2Fxyz">B</a>')
-    assert decode_ddg_links(html) == ["https://toplist.vn/abc.htm", "https://kla.vn/xyz"]
-
-
-def test_decode_ddg_links_dedupes_and_ignores_junk():
-    html = ("uddg=https%3A%2F%2Fa.vn%2F1 uddg=https%3A%2F%2Fa.vn%2F1 "
-            "uddg=javascript%3Aalert(1)")
-    assert decode_ddg_links(html) == ["https://a.vn/1"]
+def test_decode_searxng_results_extracts_urls():
+    payload = {"results": [
+        {"url": "https://toplist.vn/abc.htm", "title": "A"},
+        {"url": "https://kla.vn/xyz", "title": "B"},
+    ]}
+    assert decode_searxng_results(payload) == ["https://toplist.vn/abc.htm", "https://kla.vn/xyz"]
 
 
-def test_decode_ddg_links_empty_safe():
-    assert decode_ddg_links("") == [] and decode_ddg_links(None) == []
+def test_decode_searxng_results_dedupes_and_ignores_junk():
+    payload = json.dumps({"results": [
+        {"url": "https://a.vn/1"},
+        {"url": "https://a.vn/1"},
+        {"url": "javascript:alert(1)"},
+        {"title": "no url"},
+        "bad-entry",
+    ]})
+    assert decode_searxng_results(payload) == ["https://a.vn/1"]
+
+
+def test_decode_searxng_results_empty_safe():
+    assert decode_searxng_results("") == [] and decode_searxng_results(None) == []
+
+
+def test_decode_brave_results_extracts_and_dedupes():
+    payload = {"web": {"results": [
+        {"url": "https://toplist.vn/abc.htm", "title": "A"},
+        {"url": "https://toplist.vn/abc.htm", "title": "Dup"},
+        {"url": "ftp://skip.example/x"},
+        {"url": "https://kla.vn/xyz", "title": "B"},
+    ]}}
+    assert decode_brave_results(payload) == ["https://toplist.vn/abc.htm", "https://kla.vn/xyz"]
+
+
+def test_decode_brave_results_empty_safe():
+    assert decode_brave_results("") == [] and decode_brave_results(None) == []
+    assert decode_brave_results({}) == []
 
 
 # --------------------------- một domain một suất --------------------------- #
@@ -157,11 +181,18 @@ def test_build_search_url_requires_query():
         build_search_url("   ")
 
 
+def test_build_search_url_searxng_and_brave():
+    u1 = build_search_url("cà phê cây xanh", engine="searxng", searxng_url="http://127.0.0.1:8080/")
+    assert u1.startswith("http://127.0.0.1:8080/search?q=") and u1.endswith("&format=json")
+    u2 = build_search_url("cà phê cây xanh", engine="brave", limit=5)
+    assert u2.startswith("https://api.search.brave.com/res/v1/web/search?q=") and "&count=5" in u2
+
+
 def test_discover_returns_empty_on_network_error():
     """Lỗi mạng -> danh sách rỗng, KHÔNG ném lỗi lên tầng trên."""
     def boom(url):
         raise RuntimeError("mất mạng")
-    assert discover("quán cà phê", http_get=boom) == []
+    assert discover("quán cà phê", http_get=boom, brave_api_key="test-key") == []
 
 
 def _page(n_items=4, filler=260):
@@ -180,9 +211,8 @@ def test_acquire_filters_and_reports_why():
     urls = list(pages)
 
     def get(url):
-        if "duckduckgo" in url:
-            import urllib.parse
-            return _Resp("".join("uddg=%s " % urllib.parse.quote(u, safe="") for u in urls))
+        if "format=json" in url:
+            return _Resp(json.dumps({"results": [{"url": u} for u in urls]}))
         return _Resp(pages[url])
 
     kept, diag = acquire("quán cà phê nhiều cây xanh", http_get=get)
@@ -302,56 +332,67 @@ def test_fetch_images_empty_input_safe():
 # lẽ ở đây thì tầng trên nói với người dùng "các trang lấy được đều không đọc được nội
 # dung" — trong khi chưa tải trang nào.
 
-def test_decode_bing_links_skips_microsoft_domains():
-    from research.acquire import decode_bing_links
-    html = ('<a href="https://www.bing.com/images">x</a>'
-            '<a href="https://go.microsoft.com/fwlink">y</a>'
-            '<a href="https://toplist.vn/abc.htm">z</a>')
-    assert decode_bing_links(html) == ["https://toplist.vn/abc.htm"]
+def test_discover_uses_searxng_first_without_calling_brave():
+    """Tầng 1 (SearXNG) thành công -> không gọi tới Tầng 2 (Brave)."""
+    called_urls = []
 
-
-def test_discover_falls_back_to_bing_when_ddg_empty():
-    """Một nguồn discovery duy nhất là điểm hỏng đơn lẻ của cả Lane 3."""
-    import urllib.parse
-
-    def get(url):
-        if "duckduckgo" in url:
-            return _Resp("<html>không có link nào</html>")       # bị chặn, vẫn HTTP 200
-        return _Resp('<a href="https://toplist.vn/abc.htm">k</a>')
+    def get(url, headers=None):
+        called_urls.append(url)
+        return _Resp(json.dumps({"results": [{"url": "https://toplist.vn/abc.htm"}]}))
 
     diag = {}
-    urls = discover("quán cà phê cổ", http_get=get, diag=diag)
+    urls = discover("quán cà phê yên tĩnh", http_get=get, diag=diag,
+                    searxng_url="http://127.0.0.1:8080", brave_api_key="brave-secret")
     assert urls == ["https://toplist.vn/abc.htm"]
-    assert diag["engine"] == "bing" and diag["engine_fallback"] is True
+    assert diag["engine"] == "searxng" and diag["engine_fallback"] is False
+    assert len(called_urls) == 1 and "127.0.0.1:8080/search" in called_urls[0]
+
+
+def test_discover_falls_back_to_brave_when_searxng_fails():
+    """Tầng 1 (SearXNG) lỗi hoặc rỗng -> rơi xuống Tầng 2 (Brave Search API) kèm token header."""
+    seen_headers = []
+
+    def get(url, headers=None):
+        if "127.0.0.1:8080" in url:
+            raise ConnectionError("SearXNG chưa chạy")
+        seen_headers.append(headers or {})
+        return _Resp(json.dumps({"web": {"results": [{"url": "https://toplist.vn/abc.htm"}]}}))
+
+    diag = {}
+    urls = discover("quán cà phê cổ", http_get=get, diag=diag,
+                    searxng_url="http://127.0.0.1:8080", brave_api_key="brave-secret")
+    assert urls == ["https://toplist.vn/abc.htm"]
+    assert diag["engine"] == "brave" and diag["engine_fallback"] is True
+    assert seen_headers[0]["X-Subscription-Token"] == "brave-secret"
 
 
 def test_discover_records_reason_when_all_engines_fail():
     diag = {}
-    urls = discover("x", http_get=lambda u: _Resp("<html>rỗng</html>"), diag=diag)
+    urls = discover("x", http_get=lambda u: _Resp(json.dumps({"results": []})),
+                    diag=diag, searxng_url="http://127.0.0.1:8080", brave_api_key="")
     assert urls == []
-    assert set(diag["discover_failed"]) == {"ddg", "bing"}
-    assert "bị chặn" in diag["discover_failed"]["ddg"]
+    assert set(diag["discover_failed"]) == {"searxng", "brave"}
+    assert "không có link" in diag["discover_failed"]["searxng"]
+    assert "BRAVE_API_KEY" in diag["discover_failed"]["brave"]
 
 
 def test_acquire_marks_discovery_failure_distinctly():
     """Phải phân biệt 'không tìm kiếm được' với 'trang không đọc nổi'."""
-    kept, diag = acquire("x", http_get=lambda u: _Resp("<html></html>"))
+    kept, diag = acquire("x", http_get=lambda u: _Resp("{}"), brave_api_key="")
     assert kept == [] and diag["failed_at"] == "discovery" and diag["found"] == 0
 
 
 def test_discover_falls_back_to_browser_when_http_blocked():
-    """MỌI máy tìm kiếm qua HTTP đều chặn sau một buổi gọi liên tục.
-
-    Chúng trả 202 (trang "anomaly"), 403 hoặc 429. Trình duyệt thật không bị chặn.
-    """
+    """Khi cả SearXNG và Brave đều lỗi/bị chặn -> rơi xuống Tầng 3 (`browser_search`)."""
     def blocked(url):
         class R:
-            status_code = 202
-            text = "<html>anomaly</html>"
+            status_code = 429
+            text = ""
         return R()
 
     diag = {}
     urls = discover("quán cà phê retro", http_get=blocked, diag=diag,
+                    searxng_url="http://127.0.0.1:8080", brave_api_key="brave-secret",
                     browser_search=lambda q, n: ["https://toplist.vn/a.htm",
                                                  "https://toplist.vn/b.htm",
                                                  "https://kla.vn/c.htm"])
@@ -360,15 +401,17 @@ def test_discover_falls_back_to_browser_when_http_blocked():
 
 
 def test_discover_reports_http_block_status():
-    """Mã 202/403/429 phải được gọi tên là BỊ CHẶN, không phải 'không có kết quả'."""
+    """Mã 202/401/403/429 phải được gọi tên là BỊ CHẶN, không phải 'không có kết quả'."""
     def blocked(url):
         class R:
             status_code = 429
             text = ""
         return R()
     diag = {}
-    discover("x", http_get=blocked, diag=diag)
-    assert "HTTP 429" in diag["discover_failed"]["ddg"]
+    discover("x", http_get=blocked, diag=diag,
+             searxng_url="http://127.0.0.1:8080", brave_api_key="brave-secret")
+    assert "HTTP 429" in diag["discover_failed"]["searxng"]
+    assert "HTTP 429" in diag["discover_failed"]["brave"]
 
 
 def test_discover_survives_broken_browser_fallback():
@@ -382,7 +425,9 @@ def test_discover_survives_broken_browser_fallback():
         raise RuntimeError("Chrome chưa kết nối")
 
     diag = {}
-    assert discover("x", http_get=blocked, diag=diag, browser_search=boom) == []
+    assert discover("x", http_get=blocked, diag=diag,
+                    searxng_url="http://127.0.0.1:8080", brave_api_key="brave-secret",
+                    browser_search=boom) == []
     assert "browser" in diag["discover_failed"]
 
 
@@ -393,12 +438,11 @@ def test_acquire_merges_pools_from_several_queries():
     pages = {"https://a.vn/x": _page(), "https://b.vn/x": _page(), "https://c.vn/x": _page()}
 
     def get(url):
-        import urllib.parse
-        if "duckduckgo" in url:
+        if "format=json" in url:
             # câu gốc ra a+b; biến thể "top" ra b+c -> hợp lại phải là 3 domain
             wanted = (["https://a.vn/x", "https://b.vn/x"] if "top" not in url
                       else ["https://b.vn/x", "https://c.vn/x"])
-            return _Resp("".join("uddg=%s " % urllib.parse.quote(u, safe="") for u in wanted))
+            return _Resp(json.dumps({"results": [{"url": u} for u in wanted]}))
         return _Resp(pages[url])
 
     kept, diag = acquire("quán cà phê", http_get=get, extra_queries=["top quán cà phê"])
@@ -410,9 +454,8 @@ def test_acquire_records_new_domains_per_query():
     pages = {"https://a.vn/x": _page(), "https://b.vn/x": _page()}
 
     def get(url):
-        import urllib.parse
-        return (_Resp("".join("uddg=%s " % urllib.parse.quote(u, safe="") for u in pages))
-                if "duckduckgo" in url else _Resp(pages[url]))
+        return (_Resp(json.dumps({"results": [{"url": u} for u in pages]}))
+                if "format=json" in url else _Resp(pages[url]))
 
     _, diag = acquire("quán cà phê", http_get=get, extra_queries=["top quán cà phê"])
     per = diag["queries"]
@@ -424,9 +467,8 @@ def test_acquire_ignores_duplicate_extra_query():
     pages = {"https://a.vn/x": _page()}
 
     def get(url):
-        import urllib.parse
-        return (_Resp("uddg=" + urllib.parse.quote("https://a.vn/x", safe=""))
-                if "duckduckgo" in url else _Resp(pages[url]))
+        return (_Resp(json.dumps({"results": [{"url": "https://a.vn/x"}]}))
+                if "format=json" in url else _Resp(pages[url]))
 
     _, diag = acquire("quán cà phê", http_get=get, extra_queries=["quán cà phê", ""])
     assert len(diag["queries"]) == 1

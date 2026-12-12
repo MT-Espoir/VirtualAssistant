@@ -1,8 +1,7 @@
 """R0.1: desired invariants against production code, without real actuators.
 
-Strict xfail documents currently reproducible defects, not successful fixes.
-XPASS after a fix requires reviewing/removing the corresponding marker.
-K1/K9 became ordinary regressions with the result contract (R1.2).
+All 6 historical K1/K9 strict-xfail defects were resolved and promoted to
+ordinary regressions under the result contract (R1.2 / GĐ 0 PR-0.6; 0 xfail remaining).
 """
 import asyncio
 import json

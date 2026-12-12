@@ -1,5 +1,6 @@
 """Contract and timing checks for the new gateway policy; no MQTT/camera hardware."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 from features.iot import core as core_module
@@ -84,6 +85,16 @@ def test_on_for_one_hour_returns_deadline_and_turns_off(tmp_path, monkeypatch):
         core.tick()
         assert len(sent) == 2
         assert b'"power":"off"' in sent[-1][1]
+        auto = core.snapshot()["rooms"][0]["automation"]
+        assert auto["run_until"] is not None
+        assert auto["pending_off_state"] == "awaiting_result"
+        core.tick()
+        assert len(sent) == 2  # no duplicate publish while awaiting ACK
+        req_id = json.loads(sent[-1][1])["request_id"]
+        assert core.ingest(
+            "home/node/ac/ack",
+            json.dumps({"request_id": req_id, "command_status": "ir_sent"}).encode(),
+        )
         assert core.snapshot()["rooms"][0]["automation"]["run_until"] is None
     finally:
         store.close()
@@ -115,7 +126,14 @@ def test_auto_on_after_twenty_minutes_then_off_and_cooldown(tmp_path, monkeypatc
         core.tick()
         assert len(sent) == 2
         assert b'"power":"off"' in sent[1][1]
+        assert core.snapshot()["rooms"][0]["automation"]["run_until"] is not None
+        req_id = json.loads(sent[1][1])["request_id"]
+        assert core.ingest(
+            "home/node/ac/ack",
+            json.dumps({"request_id": req_id, "command_status": "ir_sent"}).encode(),
+        )
         assert core.snapshot()["rooms"][0]["automation"]["cooldown_until"]
+        assert core.snapshot()["rooms"][0]["automation"]["run_until"] is None
         core.tick()
         assert len(sent) == 2
     finally:
@@ -244,6 +262,14 @@ def test_user_off_timer_publishes_after_thirty_minutes(tmp_path, monkeypatch):
         core.tick()
         assert len(sent) == 1
         assert b'"power":"off"' in sent[0][1]
+        auto = core.snapshot()["rooms"][0]["automation"]
+        assert auto["run_until"] is not None
+        assert auto["pending_off_state"] == "awaiting_result"
+        req_id = json.loads(sent[0][1])["request_id"]
+        assert core.ingest(
+            "home/node/ac/ack",
+            json.dumps({"request_id": req_id, "command_status": "ir_sent"}).encode(),
+        )
         assert core.snapshot()["rooms"][0]["automation"]["run_until"] is None
     finally:
         store.close()
@@ -286,5 +312,46 @@ def test_current_composite_command_and_result(tmp_path, monkeypatch):
         assert core.ingest("home/node/ac/result", b"ok")
         assert store.command(off["request_id"])["status"] == \
             "node_result_ok_uncorrelated"
+    finally:
+        store.close()
+
+
+def test_off_timer_no_ack_retries_three_times_then_unknown_alert(tmp_path, monkeypatch):
+    core, store, sent, clock = _fixture(tmp_path, monkeypatch,
+                                        automation=False, commands=True)
+    try:
+        core.command("bedroom", "schedule_off", timer_minutes=1)
+        clock[0] += timedelta(minutes=1)
+        _sample(core, 1, 25)
+        core.tick()
+        assert len(sent) == 1  # initial publish
+        auto = core.snapshot()["rooms"][0]["automation"]
+        assert auto["run_until"] is not None
+        assert auto["pending_off_state"] == "awaiting_result"
+
+        # 3 retries with 11s ack timeout + 60s backoff each
+        for expected_publishes in (2, 3, 4):
+            clock[0] += timedelta(seconds=11)
+            core.tick()  # marks ack_timeout_unknown and schedules 60s backoff
+            assert len(sent) == expected_publishes - 1
+            assert core.snapshot()["rooms"][0]["automation"]["run_until"] is not None
+
+            clock[0] += timedelta(seconds=59)
+            core.tick()
+            assert len(sent) == expected_publishes - 1  # still in backoff
+
+            clock[0] += timedelta(seconds=1)
+            _sample(core, expected_publishes, 25)
+            core.tick()
+            assert len(sent) == expected_publishes
+
+        # Final 11s timeout after 3rd retry -> clears timer & raises unknown alert
+        clock[0] += timedelta(seconds=11)
+        core.tick()
+        auto = core.snapshot()["rooms"][0]["automation"]
+        assert auto["run_until"] is None
+        assert auto["pending_off_request_id"] is None
+        alerts = store.alerts_since()
+        assert any(a["kind"] == "ac_off_timer_unknown" for a in alerts)
     finally:
         store.close()

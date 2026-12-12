@@ -230,8 +230,12 @@ def _build_default_llm_client() -> LLMClient:
         from llm.gemini import build_rotating_gemini
         return build_rotating_gemini(config)
 
+    if provider == "openrouter":
+        from llm.openrouter import build_openrouter_client
+        return build_openrouter_client(config)
+
     raise RuntimeError(f"LLM_PROVIDER không hỗ trợ: {provider} "
-                       "(dùng 'ollama', 'claude' hoặc 'gemini')")
+                       "(dùng 'ollama', 'claude', 'gemini' hoặc 'openrouter')")
 
 
 def build_default_llm_client() -> LLMClient:

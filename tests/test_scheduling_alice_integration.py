@@ -970,3 +970,171 @@ def test_vietnamese_range_strings_and_prompts_dual_source_and_superseded_note(tm
     # Đảm bảo STM lưu câu gốc của user, không chèn note hệ thống vào user message
     assert seen_systems[1][1][-1].text == "đổi sang 2"
     assert all("đã tự động hủy" not in (m.text or "") for m in agent.stm.turns)
+
+
+def test_cancel_item_with_top_level_date_and_wildcard_keywords(tmp_path: Path):
+    """HỒI QUY: cancel_item/complete_task với date top-level, wildcard '*' và bộ nhớ phiên."""
+    import pytest
+    from pydantic import ValidationError
+    from scheduler.alice_bridge import (
+        build_task_intent,
+        format_confirm_phrase,
+        run_smart_schedule,
+        smart_schedule_needs_confirm,
+    )
+    from scheduler.llm_contract import DateSpec, TargetQuery
+
+    d = (datetime.now(VN_TZ) + timedelta(days=2)).date()
+
+    # 1. Exact Call 1 payload: cancel_item chỉ truyền date ở top-level dạng {month, day, year}
+    _, _, svc = _make_core(tmp_path / "c1")
+    svc.create_item(
+        kind="EVENT",
+        title="Dự lễ tốt nghiệp của bạn",
+        context_tag="personal",
+        start_utc=datetime(d.year, d.month, d.day, 11, 30, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 14, 0, tzinfo=VN_TZ),
+    )
+    raw_call1 = {
+        "intent": "cancel_item",
+        "date": {"month": d.month, "day": d.day, "year": d.year},
+    }
+    assert smart_schedule_needs_confirm(svc, raw_call1) is True
+    assert "Dự lễ tốt nghiệp của bạn" in format_confirm_phrase(svc, raw_call1)
+    out1 = run_smart_schedule(svc, raw_call1)
+    assert "Đã hủy 'Dự lễ tốt nghiệp của bạn'" in out1
+    assert svc.list_items(status="SCHEDULED") == []
+
+    # 2. Exact Call 2 payload: cancel_item với date={type: absolute} + target_query={title_keywords: ["*"]}
+    _, _, svc2 = _make_core(tmp_path / "c2")
+    svc2.create_item(
+        kind="EVENT",
+        title="Dự lễ tốt nghiệp của bạn",
+        context_tag="personal",
+        start_utc=datetime(d.year, d.month, d.day, 11, 30, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 14, 0, tzinfo=VN_TZ),
+    )
+    raw_call2 = {
+        "intent": "cancel_item",
+        "date": {"type": "absolute", "iso": d.isoformat()},
+        "target_query": {"title_keywords": ["*"]},
+    }
+    assert smart_schedule_needs_confirm(svc2, raw_call2) is True
+    out2 = run_smart_schedule(svc2, raw_call2)
+    assert "Đã hủy 'Dự lễ tốt nghiệp của bạn'" in out2
+    assert svc2.list_items(status="SCHEDULED") == []
+
+    # 3. target_query={'title_keywords': ['tất cả'], 'date': iso} cũng bỏ wildcard và tìm theo ngày
+    _, _, svc3 = _make_core(tmp_path / "c3")
+    svc3.create_item(
+        kind="EVENT",
+        title="Khám răng",
+        context_tag="personal",
+        start_utc=datetime(d.year, d.month, d.day, 9, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 10, 0, tzinfo=VN_TZ),
+    )
+    out3 = run_smart_schedule(
+        svc3,
+        {
+            "intent": "cancel_item",
+            "target_query": {"title_keywords": ["tất cả"], "date": d.isoformat()},
+        },
+    )
+    assert "Đã hủy 'Khám răng'" in out3
+
+    # 4. Nhiều mục trong ngày d -> phải hỏi lại rõ tên các mục thay vì 'Không tìm thấy'
+    _, _, svc4 = _make_core(tmp_path / "c4")
+    svc4.create_item(
+        kind="EVENT",
+        title="Họp sáng",
+        context_tag="work",
+        start_utc=datetime(d.year, d.month, d.day, 9, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 10, 0, tzinfo=VN_TZ),
+    )
+    svc4.create_item(
+        kind="EVENT",
+        title="Họp chiều",
+        context_tag="work",
+        start_utc=datetime(d.year, d.month, d.day, 15, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 16, 0, tzinfo=VN_TZ),
+    )
+    raw_multi = {"intent": "cancel_item", "date": {"type": "absolute", "iso": d.isoformat()}}
+    assert smart_schedule_needs_confirm(svc4, raw_multi) is False
+    out_multi = run_smart_schedule(svc4, raw_multi)
+    assert "Họp sáng" in out_multi and "Họp chiều" in out_multi
+    assert "Không tìm thấy" not in out_multi
+
+    # 5. cancel_item chỉ có wildcard '*' và KHÔNG có date -> ValidationError
+    with pytest.raises(ValidationError):
+        build_task_intent({"intent": "cancel_item", "target_query": {"title_keywords": ["*"]}})
+
+    # 6. complete_task với date top-level (không có new_date) -> đưa date vào target_query.date
+    _, _, svc6 = _make_core(tmp_path / "c6")
+    svc6.create_item(
+        kind="TASK",
+        title="Nộp bài tập",
+        context_tag="work",
+        start_utc=datetime(d.year, d.month, d.day, 20, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 20, 30, tzinfo=VN_TZ),
+    )
+    out_done = run_smart_schedule(
+        svc6,
+        {"intent": "complete_task", "date": {"type": "absolute", "iso": d.isoformat()}},
+    )
+    assert "Đã hoàn thành 'Nộp bài tập'" in out_done
+
+    # 7. cancel_item dùng bộ nhớ phiên ('last') khi không truyền target_query/date, nhưng ưu tiên date nếu có
+    _, _, svc7 = _make_core(tmp_path / "c7")
+    d2 = d + timedelta(days=1)
+    evt_a = svc7.create_item(
+        kind="EVENT",
+        title="Sự kiện A",
+        context_tag="personal",
+        start_utc=datetime(d.year, d.month, d.day, 10, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 11, 0, tzinfo=VN_TZ),
+    )
+    evt_b = svc7.create_item(
+        kind="EVENT",
+        title="Sự kiện B",
+        context_tag="personal",
+        start_utc=datetime(d2.year, d2.month, d2.day, 10, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d2.year, d2.month, d2.day, 11, 0, tzinfo=VN_TZ),
+    )
+    svc7.target_resolver.remember(item_id=evt_a.id)
+    out_explicit_date = run_smart_schedule(
+        svc7,
+        {"intent": "cancel_item", "date": {"type": "absolute", "iso": d2.isoformat()}},
+    )
+    assert "Đã hủy 'Sự kiện B'" in out_explicit_date
+
+    svc7.target_resolver.remember(item_id=evt_a.id)
+    out_mem = run_smart_schedule(svc7, {"intent": "cancel_item"})
+    assert "Đã hủy 'Sự kiện A'" in out_mem
+
+    # 8. TargetResolver.resolve trực tiếp với TargetQuery(title_keywords=['*'], date=...) vs không có date
+    _, _, svc8 = _make_core(tmp_path / "c8")
+    svc8.create_item(
+        kind="EVENT",
+        title="Lịch kiểm tra",
+        context_tag="personal",
+        start_utc=datetime(d.year, d.month, d.day, 14, 0, tzinfo=VN_TZ),
+        end_utc=datetime(d.year, d.month, d.day, 15, 0, tzinfo=VN_TZ),
+    )
+    res_with_date = svc8.target_resolver.resolve(
+        TargetQuery(title_keywords=["*"], date=DateSpec(type="absolute", iso=d.isoformat())),
+    )
+    assert res_with_date.status == "found" and res_with_date.item.title == "Lịch kiểm tra"
+    res_no_date = svc8.target_resolver.resolve(TargetQuery(title_keywords=["*"]))
+    assert res_no_date.status == "not_found"
+
+    # 9. Hồi quy move_item: date đơn lẻ (không có new_date) vẫn là ngày ĐÍCH, không chuyển vào target_query.date
+    moved_intent = build_task_intent(
+        {
+            "intent": "move_item",
+            "target_query": {"title": "Lịch kiểm tra"},
+            "date": d2.isoformat(),
+        }
+    )
+    assert moved_intent.date is not None and moved_intent.date.iso == d2.isoformat()
+    assert moved_intent.target_query is not None and moved_intent.target_query.date is None
+

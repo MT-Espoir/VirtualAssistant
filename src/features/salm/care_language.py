@@ -32,8 +32,9 @@ _REPLY_STYLES = (
 
 _SYSTEM = """Bạn viết lời thoại Break Care ngắn cho trợ lý Alice bằng tiếng Việt.
 LLM chỉ diễn đạt; action đã được code xác thực và commit trước khi bạn được gọi.
-Xưng em. Nếu gọi người dùng, dùng đúng addressing_style; không tự đổi sang anh, bạn hoặc
-cách gọi khác. Chỉ trả đúng một hoặc hai câu để đọc bằng TTS, không markdown/ngoặc kép.
+Xưng tôi hoặc đúng đại từ theo nhân cách chung được cấp ở trên. Nếu gọi người dùng, dùng đúng
+addressing_style; không tự đổi sang anh, bạn hoặc cách gọi khác. Chỉ trả đúng một hoặc hai câu
+để đọc bằng TTS, không markdown/ngoặc kép.
 Giữ dưới 35 từ và giữ đúng nhân cách chung được cung cấp ở phía trên. Không gây sức ép.
 Tuân theo preference có enum: length concise thì tối đa 22 từ; directness chỉ điều
 chỉnh độ thẳng của cách diễn đạt, không tăng sức ép; address_frequency frequent thì
@@ -114,7 +115,8 @@ def clean_care_language(value, *, purpose, address_form="anh", action="none",
                 phrase in lowered for phrase in ("nhin xa", "chop mat")):
             return None
         return text
-    if purpose != "validated_reply" or "em" not in words:
+    if purpose != "validated_reply" or not any(
+            pronoun in words for pronoun in ("em", "toi")):
         return None
 
     if action in ("snooze", "timed_dnd"):

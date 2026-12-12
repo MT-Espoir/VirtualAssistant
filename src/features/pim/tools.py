@@ -38,6 +38,41 @@ def giai_lien_he(gia_tri, contacts):
     return khop[0]["email"]
 
 
+_EMAIL_FIELD_ALIASES = (
+    ("to", ("recipient", "recipients", "to_email", "email_to")),
+    ("subject", ("title", "tieu_de")),
+    ("body", ("content", "message", "text", "noi_dung")),
+)
+
+
+def chuan_hoa_tham_so_email(args, input_schema=None):
+    """Đưa các tên trường email biến thể (content/title/recipient) về tên chuẩn trong schema."""
+    cleaned = dict(args or {})
+    props = (input_schema or {}).get("properties") or {}
+    if not props:
+        return cleaned
+    for canonical, aliases in _EMAIL_FIELD_ALIASES:
+        if canonical not in props:
+            continue
+        cur = cleaned.get(canonical)
+        has_cur = cur is not None and (not isinstance(cur, str) or bool(cur.strip()))
+        for alias in aliases:
+            if alias not in cleaned:
+                continue
+            val = cleaned.get(alias)
+            if not has_cur and val is not None and (not isinstance(val, str) or bool(val.strip())):
+                cleaned[canonical] = val
+                has_cur = True
+            if alias not in props:
+                cleaned.pop(alias, None)
+    return cleaned
+
+
+def chuan_hoa_tham_so_mcp(args, input_schema=None, contacts=None):
+    """Giải tham chiếu liên hệ rồi chuẩn hoá tên trường email theo schema."""
+    return chuan_hoa_tham_so_email(giai_tham_chieu(args, contacts), input_schema)
+
+
 def giai_tham_chieu(args, contacts):
     """Thay mọi tham chiếu liên hệ trong tham số một lời gọi tool. Hàm thuần."""
     return {k: giai_lien_he(v, contacts) for k, v in (args or {}).items()}
@@ -196,7 +231,7 @@ def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywo
     from actions.email_draft import email_draft, say_draft
     keywords = destructive_keywords or DEFAULT_DESTRUCTIVE_KEYWORDS
 
-    def _confirm(tool_name):
+    def _confirm(tool_name, schema):
         """Cụm mô tả để hỏi xác nhận. Lời gọi hình dạng EMAIL được nói bằng tiếng người
         ('gửi email tới sếp...') thay vì đọc tên tool máy móc ('thực hiện gws_gmail_send')."""
         saves_draft = "draft" in tool_name.lower() or "nhap" in strip_accents(tool_name).lower()
@@ -205,7 +240,7 @@ def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywo
             # GIẢI tham chiếu trước khi hỏi: người dùng phải nghe/nhìn ĐỊA CHỈ THẬT để
             # kiểm, chứ không phải chuỗi '@lienhe:Sếp' vô nghĩa với họ. Model thấy tham
             # chiếu, người dùng thấy sự thật — đúng chiều của cả hai bên.
-            args = giai_tham_chieu(args, contacts)
+            args = chuan_hoa_tham_so_mcp(args, schema, contacts)
             draft = email_draft(args)
             if draft and la_nguoi_nhan_la(draft.get("to"), contacts):
                 # Gửi tới địa chỉ CHƯA TỪNG thấy chính là chữ ký của rò rỉ dữ liệu. Đánh
@@ -225,23 +260,24 @@ def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywo
             logger.warning("Bỏ qua MCP tool trùng tên: %s", name)
             continue
         destructive = is_destructive_tool(name, keywords)
+        schema = spec.get("input_schema") or {"type": "object", "properties": {}}
         fallback_hint = (_CALENDAR_FALLBACK_HINT
                          if (name in _CALENDAR_READ_TOOLS and not destructive) else None)
         reg.register(Tool(
             name=name,
             description=spec.get("description", ""),
-            input_schema=spec.get("input_schema") or {"type": "object", "properties": {}},
-            handler=(lambda tn: (lambda **kwargs:
-                                 mcp.call_tool(tn, giai_tham_chieu(kwargs, contacts))))(name),
+            input_schema=schema,
+            handler=(lambda tn, sc: (lambda **kwargs:
+                                     mcp.call_tool(tn, chuan_hoa_tham_so_mcp(kwargs, sc, contacts))))(name, schema),
             destructive=destructive,
             # Tool MCP trả nội dung LỊCH và EMAIL — do người khác gửi tới, không phải
             # người dùng viết. Đánh dấu ở đây (chứ không liệt kê tên) vì tool MCP sinh
             # động theo server: server thêm tool mới thì nó tự được bọc.
             untrusted_output=True,
-            confirm_message=_confirm(name),
+            confirm_message=_confirm(name, schema),
             # Gắn cho MỌI tool: tool không mang hình dạng email thì email_draft trả None
             # -> không panel, không cổng, luồng y như cũ.
-            preview=lambda **a: email_draft(giai_tham_chieu(a, contacts)),
+            preview=(lambda sc: (lambda **a: email_draft(chuan_hoa_tham_so_mcp(a, sc, contacts))))(schema),
             fallback_hint=fallback_hint,
         ))
 

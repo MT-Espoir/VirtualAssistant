@@ -40,6 +40,7 @@ FLAG_GROUPS = {
         "REQUIRE_WAKE_WORD": "Yêu cầu gọi tên trước khi ra lệnh",
         "BARGE_IN": "Ngắt lời trợ lý khi đang nói",
         "FAST_COMMANDS": "Thực hiện nhanh lệnh trực tiếp",
+        "ROUTINE_BATCH_LLM": "Gom các bước routine thành một lượt AI",
         "SKIP_RESPOND_FOR_SPEAKABLE": "Đọc trực tiếp kết quả công cụ",
         "TTS_ROBOT": "Hiệu ứng giọng robot",
         "LTM_AUTO_EXTRACT": "Củng cố trí nhớ từ hội thoại",
@@ -83,7 +84,7 @@ FEATURE_LABELS = {
 LIVE = {"DEBUG_PANEL_ENABLED", "CAMERA_ENABLED", "CAMERA_FACE_ENABLED", "CAMERA_GESTURE_ENABLED",
         "CAMERA_HEAD_CONFIRMATION_ENABLED", "CAMERA_EMOTION_ENABLED",
         "IOT_ENABLED", "IOT_COMMANDS_ENABLED", "IOT_AUTOMATION_ENABLED",
-        "IOT_VOICE_ALERTS_ENABLED", "FAST_COMMANDS"}
+        "IOT_VOICE_ALERTS_ENABLED", "FAST_COMMANDS", "ROUTINE_BATCH_LLM"}
 
 
 def validate_threshold(value):

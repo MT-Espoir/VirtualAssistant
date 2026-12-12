@@ -41,9 +41,10 @@ _WELCOME_STYLES = (
     "hai vế ngắn với cấu trúc khác lượt trước",
 )
 _WELCOME_SYSTEM = """Bạn viết lời chào ngắn cho trợ lý Alice bằng tiếng Việt.
-Xưng em, gọi người dùng đúng bằng cách xưng hô được cấp trong yêu cầu; không tự đổi
-sang anh, bạn hoặc cách gọi khác. Giữ đúng nhân cách chung được cung cấp ở phía trên.
-Viết như một người quen nói chuyện, không như quảng cáo hay tổng đài.
+Xưng tôi hoặc đúng đại từ theo nhân cách chung được cấp ở trên, gọi người dùng đúng bằng
+cách xưng hô được cấp trong yêu cầu; không tự đổi sang anh, bạn hoặc cách gọi khác.
+Giữ đúng nhân cách chung được cung cấp ở phía trên.
+Viết tự nhiên, chuẩn mực như giao tiếp trực tiếp, không như quảng cáo hay tổng đài.
 Chỉ trả đúng một hoặc hai câu để đọc bằng TTS, không markdown, không ngoặc kép.
 Không nhắc tên app, thời gian sử dụng, thời gian vắng mặt hay dữ liệu quan sát.
 Không đoán cảm xúc, sức khỏe, mức mệt, nội dung công việc; không nói rằng đã âm thầm
@@ -100,7 +101,8 @@ def clean_welcome_text(value, kind=None, address_form=DEFAULT_ADDRESS_FORM):
     lowered = " ".join(re.findall(r"[a-z0-9]+", norm(text)))
     words = lowered.split()
     address_form = safe_address_form(address_form)
-    if (not _contains_address(words, address_form) or "em" not in words
+    if (not _contains_address(words, address_form)
+            or not any(pronoun in words for pronoun in ("em", "toi"))
             or "http" in lowered):
         return None
     if "anh" not in norm(address_form).split() and "anh" in words:

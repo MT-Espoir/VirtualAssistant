@@ -5,7 +5,7 @@ Chuyển nguyên khối từ `agent/tools.py` (2026-08-25); thân hàm KHÔNG s�
 dòng nào. `register(reg, ctx)` chỉ là lớp bọc mỏng lấy dependency từ ctx.
 """
 
-from agent.tools import Tool, ToolRegistry
+from agent.tools import Tool, ToolRegistry, is_current_turn_tainted
 from datetime import datetime, timedelta
 from scheduler.alice_bridge import (
     ScheduleHudController,
@@ -78,16 +78,24 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None, 
         return ("Đã hủy lịch nhắc." if scheduler.cancel(task_id)
                 else f"Không tìm thấy lịch nhắc mã '{task_id}'.")
 
-    def schedule_action(command, delay_minutes=None, at=None):
+    def schedule_action(command, delay_minutes=None, at=None, delay_seconds=None):
         if scheduler is None:
             return "Bộ hẹn lệnh chưa sẵn sàng."
-        fire = _parse_fire_time(delay_minutes=delay_minutes, at=at)
+        fire = _parse_fire_time(delay_minutes=delay_minutes, at=at,
+                               delay_seconds=delay_seconds)
         if fire is None:
-            return "Cần cho biết thời điểm: delay_minutes (số phút nữa) hoặc at (HH:MM)."
-        scheduler.add(command, fire, kind="do")
+            return "Cần cho biết thời điểm: delay_seconds, delay_minutes hoặc at (HH:MM)."
+        try:
+            scheduler.add(command, fire, kind="do",
+                          tainted_at_schedule=is_current_turn_tainted())
+        except TypeError:
+            scheduler.add(command, fire, kind="do")
         if hud is not None:
             hud.refresh_if_open()
-        return f"Được, tôi sẽ tự làm giúp bạn lúc {fire.strftime('%H:%M %d/%m')}: {command}."
+        fmt = ("%H:%M:%S %d/%m"
+               if delay_seconds is not None or fire - datetime.now() < timedelta(minutes=2)
+               else "%H:%M %d/%m")
+        return f"Được, tôi sẽ tự làm giúp bạn lúc {fire.strftime(fmt)}: {command}."
 
     def smart_schedule(**kwargs):
         out = run_smart_schedule(core, kwargs, mcp=mcp)
@@ -116,11 +124,12 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None, 
 
     reg.register(Tool(
         name="schedule_action",
-        description="Hẹn TỰ LÀM một lệnh vào giờ sau. Dùng delay_minutes hoặc at.",
+        description="Hẹn TỰ LÀM một lệnh sau delay_seconds/delay_minutes hoặc lúc at.",
         input_schema={
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Lệnh thực thi, vd 'mở youtube'"},
+                "delay_seconds": {"type": "number", "description": "Số giây nữa"},
                 "delay_minutes": {"type": "number", "description": "Số phút nữa"},
                 "at": {"type": "string", "description": "Giờ HH:MM"},
             },
@@ -214,15 +223,26 @@ def _relative_from_text(text, now):
     return now + timedelta(minutes=n)          # mặc định coi là phút
 
 
-def _parse_fire_time(delay_minutes=None, at=None, now=None):
+def _parse_fire_time(delay_minutes=None, at=None, now=None, delay_seconds=None):
     """Tính thời điểm nhắc — CHỊU LỖI với tham số lộn xộn do model sinh ra.
 
-    delay_minutes: số hoặc chuỗi có số ('5', '5 phút'). at: ISO, 'HH:MM', hoặc cả cụm
-    tương đối lọt vào đây ('sau 5 phút', '2 tiếng'). Trả datetime, hoặc None.
+    delay_seconds / delay_minutes: số hoặc chuỗi có số ('5', '5 phút'). at: ISO, 'HH:MM',
+    hoặc cả cụm tương đối lọt vào đây ('sau 5 phút', '2 tiếng'). Trả datetime, hoặc None.
     """
     now = now or datetime.now()
 
+    if delay_seconds is not None:
+        n = _first_number(delay_seconds)
+        if n is not None:
+            return now + timedelta(seconds=n)
+
     if delay_minutes is not None:
+        if isinstance(delay_minutes, str):
+            low = strip_accents(delay_minutes.lower())
+            if "giay" in low or "sec" in low:
+                rel = _relative_from_text(delay_minutes, now)
+                if rel is not None:
+                    return rel
         n = _first_number(delay_minutes)
         if n is not None:
             return now + timedelta(minutes=n)

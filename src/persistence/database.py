@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -151,6 +151,68 @@ CREATE TABLE IF NOT EXISTS salm_app_preferences (
 );
 """
 
+_MIGRATION_5 = """
+CREATE TABLE IF NOT EXISTS salm_session_daily (
+    session_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    metrics_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_salm_session_daily_day ON salm_session_daily(day);
+INSERT OR IGNORE INTO salm_session_daily(
+    session_id, day, schema_version, metrics_json, updated_at
+)
+SELECT 'legacy_base:' || day, day, schema_version, metrics_json, updated_at
+FROM salm_daily;
+"""
+
+_SALM_DAILY_FIELDS = (
+    "work_engagement", "screen_exposure", "unknown_duration",
+    "idle_gap", "confirmed_break",
+)
+_SALM_APP_FIELDS = (
+    "running", "foreground", "interactive", "passive_viewing",
+    "background_audio",
+)
+
+
+def merge_salm_daily_metrics(base, current):
+    """Merge two SALM daily metric snapshots deterministically."""
+    base, current = base or {}, current or {}
+    merged = {
+        f: round(float(base.get(f) or 0) + float(current.get(f) or 0), 3)
+        for f in _SALM_DAILY_FIELDS
+    }
+    apps = {}
+    for app_id in set(base.get("apps") or {}) | set(current.get("apps") or {}):
+        old = (base.get("apps") or {}).get(app_id) or {}
+        new = (current.get("apps") or {}).get(app_id) or {}
+        apps[app_id] = {
+            f: round(float(old.get(f) or 0) + float(new.get(f) or 0), 3)
+            for f in _SALM_APP_FIELDS
+        }
+    merged["apps"] = dict(sorted(apps.items()))
+    old_c, new_c = base.get("circadian") or {}, current.get("circadian") or {}
+    old_b = (list(old_c.get("interactive_seconds_by_half_hour") or []) + [0.0] * 48)[:48]
+    new_b = (list(new_c.get("interactive_seconds_by_half_hour") or []) + [0.0] * 48)[:48]
+    old_off, new_off = old_c.get("timezone_offset_minutes"), new_c.get("timezone_offset_minutes")
+    disagree = old_off is not None and new_off is not None and old_off != new_off
+    merged["circadian"] = {
+        "schema_version": 1,
+        "coverage_seconds": round(
+            float(old_c.get("coverage_seconds") or 0) + float(new_c.get("coverage_seconds") or 0), 3),
+        "interactive_seconds_by_half_hour": [
+            round(float(old_b[i] or 0) + float(new_b[i] or 0), 3) for i in range(48)
+        ],
+        "timezone_offset_minutes": (
+            old_off if new_off is None else new_off
+            if old_off is None or old_off == new_off else None),
+        "timezone_changed": bool(old_c.get("timezone_changed") or new_c.get("timezone_changed") or disagree),
+    }
+    return merged
+
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -269,6 +331,14 @@ class LocalDatabase:
                         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
                         "VALUES(4, ?)", (_now(),))
                     connection.execute("PRAGMA user_version = 4")
+                if current < 5:
+                    for statement in _MIGRATION_5.split(";"):
+                        if statement.strip():
+                            connection.execute(statement)
+                    connection.execute(
+                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+                        "VALUES(5, ?)", (_now(),))
+                    connection.execute("PRAGMA user_version = 5")
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
@@ -298,14 +368,50 @@ class LocalDatabase:
                 (event_uid, day, raw_at, str(record.get("kind") or "unknown"),
                  _canonical(record), source, _now()))
 
-    def replace_salm_daily(self, day, metrics, schema_version=1):
+    def _upsert_session_daily_in_tx(self, connection, session_id, day, metrics, schema_version=3):
+        now_str, day_str = _now(), str(day)
+        connection.execute(
+            "INSERT INTO salm_session_daily(session_id, day, schema_version, metrics_json, updated_at) "
+            "VALUES(?, ?, ?, ?, ?) ON CONFLICT(session_id, day) DO UPDATE SET "
+            "schema_version=excluded.schema_version, metrics_json=excluded.metrics_json, "
+            "updated_at=excluded.updated_at",
+            (str(session_id), day_str, int(schema_version), _canonical(metrics or {}), now_str),
+        )
+        rows = connection.execute(
+            "SELECT schema_version, metrics_json FROM salm_session_daily WHERE day=? ORDER BY session_id",
+            (day_str,),
+        ).fetchall()
+        combined, max_ver = {}, int(schema_version)
+        for r in rows:
+            max_ver = max(max_ver, int(r[0]))
+            combined = merge_salm_daily_metrics(combined, json.loads(r[1]))
+        connection.execute(
+            "INSERT INTO salm_daily(day, schema_version, metrics_json, updated_at) "
+            "VALUES(?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
+            "schema_version=excluded.schema_version, "
+            "metrics_json=excluded.metrics_json, updated_at=excluded.updated_at",
+            (day_str, max_ver, _canonical(combined), now_str),
+        )
+
+    def upsert_salm_session_daily(self, session_id, day, metrics, schema_version=3):
         with self._write() as connection:
+            self._upsert_session_daily_in_tx(connection, session_id, day, metrics, schema_version)
+
+    def replace_salm_daily(self, day, metrics, schema_version=1):
+        day_str, now_str = str(day), _now()
+        with self._write() as connection:
+            connection.execute("DELETE FROM salm_session_daily WHERE day=?", (day_str,))
+            connection.execute(
+                "INSERT INTO salm_session_daily(session_id, day, schema_version, metrics_json, updated_at) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (f"direct:{day_str}", day_str, int(schema_version), _canonical(metrics or {}), now_str),
+            )
             connection.execute(
                 "INSERT INTO salm_daily(day, schema_version, metrics_json, updated_at) "
                 "VALUES(?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
                 "schema_version=excluded.schema_version, "
                 "metrics_json=excluded.metrics_json, updated_at=excluded.updated_at",
-                (str(day), int(schema_version), _canonical(metrics), _now()))
+                (day_str, int(schema_version), _canonical(metrics), now_str))
 
     def salm_events(self):
         with self._connection() as connection:
@@ -345,6 +451,8 @@ class LocalDatabase:
 
     def purge_salm_daily_before(self, cutoff_day):
         with self._write() as connection:
+            connection.execute(
+                "DELETE FROM salm_session_daily WHERE day < ?", (str(cutoff_day),))
             return connection.execute(
                 "DELETE FROM salm_daily WHERE day < ?", (str(cutoff_day),)).rowcount
 
@@ -410,6 +518,7 @@ class LocalDatabase:
         """Xoá activity history nhưng giữ persona, memory và app preferences."""
         with self._write() as connection:
             events = max(0, connection.execute("DELETE FROM salm_events").rowcount)
+            connection.execute("DELETE FROM salm_session_daily")
             daily = max(0, connection.execute("DELETE FROM salm_daily").rowcount)
         return {"events": events, "daily": daily}
 
@@ -1008,16 +1117,19 @@ class LocalDatabase:
             return 0
         with self._write() as connection:
             schema_version = int(payload.get("schema_version") or 1)
-            metrics = payload.get("metrics") or {}
-            if daily_transform is not None:
-                metrics = daily_transform(metrics, schema_version)
-            connection.execute(
-                "INSERT INTO salm_daily(day, schema_version, metrics_json, updated_at) "
-                "VALUES(?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
-                "schema_version=excluded.schema_version, "
-                "metrics_json=excluded.metrics_json, updated_at=excluded.updated_at",
-                (str(payload["day"]), schema_version,
-                 _canonical(metrics), _now()))
+            day_str = str(payload["day"])
+            sessions = payload.get("sessions")
+            if isinstance(sessions, dict) and sessions:
+                for sid, raw_m in sorted(sessions.items()):
+                    m = (daily_transform(raw_m, schema_version)
+                         if daily_transform is not None else (raw_m or {}))
+                    self._upsert_session_daily_in_tx(connection, str(sid), day_str, m, schema_version)
+            else:
+                sid = str(payload.get("session_id") or f"legacy_file:{path.name}")
+                metrics = payload.get("metrics") or {}
+                if daily_transform is not None:
+                    metrics = daily_transform(metrics, schema_version)
+                self._upsert_session_daily_in_tx(connection, sid, day_str, metrics, schema_version)
             self._mark_imported(connection, source_path, fingerprint, 1)
         return 1
 

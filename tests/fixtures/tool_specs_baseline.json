@@ -414,13 +414,17 @@
   },
   {
     "name": "schedule_action",
-    "description": "Hẹn TỰ LÀM một lệnh vào giờ sau. Dùng delay_minutes hoặc at.",
+    "description": "Hẹn TỰ LÀM một lệnh sau delay_seconds/delay_minutes hoặc lúc at.",
     "input_schema": {
       "type": "object",
       "properties": {
         "command": {
           "type": "string",
           "description": "Lệnh thực thi, vd 'mở youtube'"
+        },
+        "delay_seconds": {
+          "type": "number",
+          "description": "Số giây nữa"
         },
         "delay_minutes": {
           "type": "number",

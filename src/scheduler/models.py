@@ -170,6 +170,8 @@ class Reminder:
     snooze_count: int = 0
     status: str = "PENDING"
     fire_at_utc: str = ""
+    next_attempt_utc: Optional[str] = None
+    missed_reason: Optional[str] = None
 
 
 @dataclass

@@ -264,6 +264,14 @@ def _normalize_time_arg(val: Any) -> Any:
     low = normalize_vi(raw)
     if low in _WINDOW_LABELS:
         return {"type": "window", "label": low}
+    m_ruoi = re.match(
+        r"^(\d{1,2})(?:\s*(?:gio|h|g)\s*|\s+)ruoi"
+        r"(?:\s*(chieu|toi|dem|trua|sang|pm|am))?$",
+        low,
+    )
+    if m_ruoi:
+        hh = _apply_vi_period(int(m_ruoi.group(1)), m_ruoi.group(2) or "")
+        return {"type": "clock", "hh": hh, "mm": 30}
     m = re.match(
         r"^(\d{1,2})\s*(?:[:hg]|gio)\s*(\d{1,2})?(?:\s*(?:phut|p))?"
         r"(?:\s*(chieu|toi|dem|trua|sang|pm|am))?$",
@@ -288,9 +296,37 @@ def _clock_minutes(spec: Any) -> Optional[int]:
     return hh * 60 + mm
 
 
+def _resolve_clock_pair_duration(
+    start_norm: Any,
+    end_norm: Any,
+    fallback: Any,
+) -> tuple[Any, Optional[int]]:
+    s_min = _clock_minutes(start_norm)
+    e_min = _clock_minutes(end_norm)
+    if s_min is not None and e_min is not None:
+        if e_min > s_min:
+            return start_norm, e_min - s_min
+        return {**dict(start_norm), "end_time": end_norm}, None
+    return fallback, None
+
+
 _RANGE_STR_RE = re.compile(
     r"^(?:tu\s+)?(.+?)(?:\s*[-–~]\s*|\s+(?:cho\s+den|den|toi|to)\s+)(.+)$"
 )
+_RANGE_START_KEYS = ("start_time", "start", "from")
+_RANGE_END_KEYS = ("end_time", "end", "to")
+_ATTACHED_END_KEYS = (
+    "end_time", "end", "to", "end_hh", "end_hour",
+    "end_mm", "end_minute", "end_min", "end_period", "end_ampm",
+)
+_RANGE_TYPES = ("", "clock", "clock_range", "range", "time_range")
+
+
+def _first_present(d: Dict[str, Any], keys: Sequence[str]) -> Any:
+    for key in keys:
+        if key in d:
+            return d[key]
+    return None
 
 
 def _unwrap_time_range(val: Any) -> tuple[Any, Optional[int]]:
@@ -298,21 +334,46 @@ def _unwrap_time_range(val: Any) -> tuple[Any, Optional[int]]:
     if isinstance(val, dict):
         d = {k: v for k, v in val.items() if v is not None}
         ttype = str(d.get("type") or "").strip().lower()
-        if ("start_time" in d or "start" in d) and ttype in ("", "clock", "clock_range", "range", "time_range"):
-            start_raw = d["start_time"] if "start_time" in d else d["start"]
-            end_raw = d["end_time"] if "end_time" in d else d.get("end")
+        if ttype in _RANGE_TYPES and any(k in d for k in _RANGE_START_KEYS):
+            start_raw = _first_present(d, _RANGE_START_KEYS)
+            end_raw = _first_present(d, _RANGE_END_KEYS)
             start_norm = _normalize_time_arg(start_raw)
             if end_raw is None:
                 return start_norm, None
             end_norm = _normalize_time_arg(end_raw)
-            s_min = _clock_minutes(start_norm)
-            e_min = _clock_minutes(end_norm)
-            if s_min is not None and e_min is not None:
-                dur = e_min - s_min
-                if dur > 0:
-                    return start_norm, dur
-                return {**dict(start_norm), "end_time": end_norm}, None
-            return d, None
+            return _resolve_clock_pair_duration(start_norm, end_norm, d)
+        if ttype in _RANGE_TYPES and any(
+            k in d for k in ("end_time", "end", "to", "end_hh", "end_hour")
+        ):
+            start_dict = {k: v for k, v in d.items() if k not in _ATTACHED_END_KEYS}
+            if ttype in ("clock_range", "range", "time_range"):
+                start_dict["type"] = "clock"
+            start_norm = _normalize_time_arg(start_dict)
+            end_raw = _first_present(d, _RANGE_END_KEYS)
+            if end_raw is not None:
+                end_norm = _normalize_time_arg(end_raw)
+            else:
+                end_dict: Dict[str, Any] = {
+                    "hh": d["end_hh"] if "end_hh" in d else d.get("end_hour"),
+                }
+                end_mm = _first_present(d, ("end_mm", "end_minute", "end_min"))
+                if end_mm is not None:
+                    end_dict["mm"] = end_mm
+                end_per = _first_present(d, ("end_period", "end_ampm"))
+                if end_per is not None:
+                    end_dict["period"] = end_per
+                end_norm = _normalize_time_arg(end_dict)
+            return _resolve_clock_pair_duration(start_norm, end_norm, d)
+        str_cand = d.get("time") or d.get("clock") or d.get("value")
+        if (
+            isinstance(str_cand, str)
+            and ttype in ("", "clock", "window")
+            and "hh" not in d
+            and "hour" not in d
+        ):
+            parsed, inferred_dur = _unwrap_time_range(str_cand)
+            if isinstance(parsed, dict):
+                return parsed, inferred_dur
     elif isinstance(val, str):
         norm_str = normalize_vi(val)
         m_rng = _RANGE_STR_RE.fullmatch(norm_str)
@@ -328,17 +389,136 @@ def _unwrap_time_range(val: Any) -> tuple[Any, Optional[int]]:
     return _normalize_time_arg(val), None
 
 
+_PERIOD_PAT = r"(?:chieu|toi|dem|trua|sang|pm|am)\b"
+_EXPLICIT_CLOCK_PAT = (
+    rf"(?:"
+    rf"\d{{1,2}}:\d{{2}}(?:\s*{_PERIOD_PAT})?"
+    rf"|\d{{1,2}}\s*(?:gio|h|g)(?:\b|(?=\d|ruoi\b))(?:\s*(?:\d{{1,2}}(?:\s*(?:phut|p)\b)?|ruoi\b))?(?:\s*{_PERIOD_PAT})?"
+    rf"|\d{{1,2}}\s+ruoi\b(?:\s*{_PERIOD_PAT})?"
+    rf"|\d{{1,2}}\s*{_PERIOD_PAT}"
+    rf")"
+)
+_TEXT_RANGE_RE = re.compile(
+    rf"(?<![\d/])"
+    rf"(?:"
+    rf"\btu\s+(?P<start_bare>\d{{1,2}})"
+    rf"|(?:\btu\s+)?(?P<start>{_EXPLICIT_CLOCK_PAT})"
+    rf")"
+    rf"(?:\s*[-–~]\s*|\s+(?:cho\s+den|den|toi|to)\s+)"
+    rf"(?P<end>{_EXPLICIT_CLOCK_PAT})"
+    rf"(?![\d/])"
+)
+
+
+def _parse_vi_clock_token(tok: str) -> Optional[tuple[int, int, str]]:
+    """Parse a normalized Vietnamese clock token into (raw_hh, mm, period)."""
+    s = tok.strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?:\s*(chieu|toi|dem|trua|sang|pm|am))?", s)
+    if m:
+        return int(m.group(1)), int(m.group(2)), m.group(3) or ""
+    m = re.fullmatch(
+        r"(\d{1,2})\s*(?:gio|h|g)\s*(?:(\d{1,2})(?:\s*(?:phut|p))?|(ruoi))?"
+        r"(?:\s*(chieu|toi|dem|trua|sang|pm|am))?",
+        s,
+    )
+    if m:
+        mm = 30 if m.group(3) else int(m.group(2) or 0)
+        return int(m.group(1)), mm, m.group(4) or ""
+    m = re.fullmatch(r"(\d{1,2})\s+ruoi(?:\s*(chieu|toi|dem|trua|sang|pm|am))?", s)
+    if m:
+        return int(m.group(1)), 30, m.group(2) or ""
+    m = re.fullmatch(r"(\d{1,2})(?:\s*(chieu|toi|dem|trua|sang|pm|am))?", s)
+    if m:
+        return int(m.group(1)), 0, m.group(2) or ""
+    return None
+
+
+def enrich_smart_schedule_args_from_text(
+    raw_args: Dict[str, Any],
+    user_text: str,
+) -> Dict[str, Any]:
+    """Preserve explicit user time-range duration when LLM omits duration_min on smart_schedule."""
+    if not isinstance(raw_args, dict) or not user_text:
+        return raw_args
+    intent = raw_args.get("intent")
+    if intent not in ("add_task", "add_event", "move_item"):
+        return raw_args
+    if raw_args.get("duration_min") is not None:
+        return raw_args
+    if raw_args.get("end_time") is not None or raw_args.get("new_end_time") is not None:
+        return raw_args
+
+    raw_time = (
+        raw_args.get("new_time")
+        if intent == "move_item" and raw_args.get("new_time") is not None
+        else raw_args.get("time")
+    )
+    norm_time, inferred_dur = _unwrap_time_range(raw_time)
+    if inferred_dur is not None:
+        return raw_args
+    args_start_min = _clock_minutes(norm_time)
+    if args_start_min is None:
+        return raw_args
+
+    norm_text = normalize_vi(user_text)
+    valid_ranges: List[tuple[int, int]] = []
+    for match in _TEXT_RANGE_RE.finditer(norm_text):
+        start_tok = match.group("start_bare") or match.group("start")
+        end_tok = match.group("end")
+        if not start_tok or not end_tok:
+            continue
+        parsed_start = _parse_vi_clock_token(start_tok)
+        parsed_end = _parse_vi_clock_token(end_tok)
+        if parsed_start is None or parsed_end is None:
+            continue
+
+        s_hh_raw, s_mm, s_period = parsed_start
+        e_hh_raw, e_mm, e_period = parsed_end
+        s_hh = _apply_vi_period(s_hh_raw, s_period)
+        e_hh = _apply_vi_period(e_hh_raw, e_period)
+        if not (0 <= s_hh <= 23 and 0 <= s_mm <= 59 and 0 <= e_hh <= 23 and 0 <= e_mm <= 59):
+            continue
+
+        s_min = s_hh * 60 + s_mm
+        if (
+            not s_period
+            and e_period in ("chieu", "toi", "pm")
+            and 1 <= s_hh_raw <= e_hh_raw <= 11
+        ):
+            pm_start = (s_hh_raw + 12) * 60 + s_mm
+            if args_start_min == pm_start:
+                s_min = pm_start
+
+        e_min = e_hh * 60 + e_mm
+        if e_min <= s_min and not e_period and 1 <= e_hh_raw <= 11:
+            cand_end = (e_hh_raw + 12) * 60 + e_mm
+            if cand_end > s_min:
+                e_min = cand_end
+
+        if 0 <= s_min < e_min < 24 * 60:
+            valid_ranges.append((s_min, e_min))
+
+    if len(valid_ranges) == 1 and valid_ranges[0][0] == args_start_min:
+        raw_args["duration_min"] = valid_ranges[0][1] - valid_ranges[0][0]
+    return raw_args
+
+
 _TARGET_TEXT_KEYS = (
     "title", "keyword", "keywords", "query", "name", "item", "item_title",
     "event", "task", "text", "q",
 )
 _LAST_REF_ALIASES = frozenset({"last", "previous", "vua roi", "vua xong", "gan nhat"})
+_WILDCARD_TARGET_KEYWORDS = frozenset({"*", "**", ".*", "all", "any", "tat ca", "toan bo"})
+
+
+def _is_wildcard_keyword(text: str) -> bool:
+    return normalize_vi(text) in _WILDCARD_TARGET_KEYWORDS or text.strip() in _WILDCARD_TARGET_KEYWORDS
 
 
 def _normalize_target_arg(val: Any) -> Any:
     if isinstance(val, str):
         kw = val.strip()
-        return {"title_keywords": [kw]} if kw else None
+        return {"title_keywords": [kw]} if kw and not _is_wildcard_keyword(kw) else None
     if isinstance(val, dict):
         out: Dict[str, Any] = {}
         kws = val.get("title_keywords")
@@ -358,6 +538,7 @@ def _normalize_target_arg(val: Any) -> Any:
                     kws = [str(x).strip() for x in raw if str(x).strip()]
                     if kws:
                         break
+        kws = [k for k in kws if not _is_wildcard_keyword(k)]
         if kws:
             out["title_keywords"] = kws
         if val.get("date") is not None:
@@ -384,28 +565,45 @@ def build_task_intent(raw_args: Dict[str, Any]) -> TaskIntent:
             data[key] = norm_t
             if inferred_dur is not None and data.get("duration_min") is None:
                 data["duration_min"] = inferred_dur
+    for end_key in ("new_end_time", "end_time"):
+        if end_key in data:
+            target_time_key = (
+                "new_time"
+                if (end_key == "new_end_time" or data.get("new_time") is not None)
+                else "time"
+            )
+            s_min = _clock_minutes(data.get(target_time_key))
+            e_min = _clock_minutes(_normalize_time_arg(data[end_key]))
+            if s_min is not None and e_min is not None and e_min > s_min:
+                data.pop(end_key)
+                if data.get("duration_min") is None:
+                    data["duration_min"] = e_min - s_min
     if "target_query" in data:
         data["target_query"] = _normalize_target_arg(data["target_query"])
     if data.get("intent") in ("list_schedule", "query_free_slots") and data.get("date") is None:
         tq_existing = data.get("target_query")
         if isinstance(tq_existing, dict) and tq_existing.get("date") is not None:
             data["date"] = tq_existing["date"]
-    if data.get("intent") in ("move_item", "cancel_item", "complete_task"):
+    intent_name = data.get("intent")
+    if intent_name in ("move_item", "cancel_item", "complete_task"):
         tq_existing = data.get("target_query")
+        can_pop_date_to_target = (
+            data.get("date") is not None
+            and (intent_name != "move_item" or data.get("new_date") is not None)
+        )
         if not tq_existing:
             tq: Dict[str, Any] = {}
             title_val = str(data.get("title") or "").strip()
-            if title_val:
+            if title_val and not _is_wildcard_keyword(title_val):
                 tq["title_keywords"] = [title_val]
-            if data.get("date") is not None and data.get("new_date") is not None:
+            if can_pop_date_to_target:
                 tq["date"] = data.pop("date")
             if tq:
                 data["target_query"] = tq
         elif (
             isinstance(tq_existing, dict)
             and tq_existing.get("date") is None
-            and data.get("date") is not None
-            and data.get("new_date") is not None
+            and can_pop_date_to_target
         ):
             tq_existing["date"] = data.pop("date")
     return TaskIntent.model_validate(data)
@@ -415,12 +613,19 @@ def _build_intent_for_core(
     core: Optional[SchedulerService],
     raw_args: Dict[str, Any],
 ) -> TaskIntent:
-    """Build TaskIntent, filling target_query={'reference': 'last'} on move_item if memory is valid."""
+    """Build TaskIntent, filling target_query={'reference': 'last'} when memory is valid."""
     args = dict(raw_args or {})
+    intent_name = args.get("intent")
+    has_explicit_target = bool(args.get("target_query")) or bool(str(args.get("title") or "").strip())
+    has_source_date = (
+        args.get("date") is not None
+        if intent_name in ("cancel_item", "complete_task")
+        else (args.get("date") is not None and args.get("new_date") is not None)
+    )
     if (
-        args.get("intent") == "move_item"
-        and not args.get("target_query")
-        and not str(args.get("title") or "").strip()
+        intent_name in ("move_item", "cancel_item", "complete_task")
+        and not has_explicit_target
+        and not has_source_date
         and core is not None
         and core.target_resolver.has_valid_memory()
     ):
@@ -507,7 +712,7 @@ def run_smart_schedule(
             f"Tham số lịch chưa hợp lệ ({loc}: {err.get('msg', exc)}). "
             "Dùng date={'type':'absolute','iso':'YYYY-MM-DD'} hoặc {'type':'day_offset','n':0}; "
             "time/new_time={'type':'clock','hh':0..23,'mm':0..59}; duration_min=150; "
-            "target_query={'title_keywords':['từ khóa']}."
+            "target_query={'title_keywords':['từ khóa']} hoặc {'date':{'type':'absolute','iso':'YYYY-MM-DD'}} hoặc {'reference':'last'}."
         )
 
     commit = intent.intent in MUTATING_INTENTS

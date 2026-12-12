@@ -515,3 +515,158 @@ def test_audit_undo_restores_state_and_refuses_after_subsequent_edit(tmp_path: P
     current = svc.list_items(status="SCHEDULED")[0]
     assert current.title == "Khám sức khỏe tổng quát"
     assert current.start_utc == format_utc(_utc(future_day, 11, 0))
+
+
+def test_reminder_dnd_backoff_prevents_hot_loop_and_catches_up(tmp_path: Path):
+    """DND during 10 minutes calls on_fire <= 11 times (60s backoff), 0 TTS, then catches up once."""
+    store, svc = _make_service(tmp_path, misfire_grace_min=30)
+    day = date(2026, 12, 8)
+    item = svc.create_item(
+        kind="TASK",
+        title="Họp nhanh",
+        context_tag="work",
+        start_utc=_utc(day, 9, 0),
+        end_utc=_utc(day, 9, 15),
+        reminder_offsets=[0],
+        now_utc=_utc(day, 8, 0),
+    )
+
+    dnd = True
+    tts_calls = []
+    fire_calls = []
+
+    def on_fire(rem, itm):
+        fire_calls.append(rem.id)
+        if dnd:
+            return False
+        tts_calls.append(itm.title)
+        return True
+
+    engine = ReminderEngine(store, on_fire=on_fire, config=SchedulerConfig(misfire_grace_min=30))
+    now = _utc(day, 9, 0)
+    end = _utc(day, 9, 10)
+    while now <= end:
+        engine.process_due(now_utc=now)
+        nxt = engine.next_fire_utc()
+        assert nxt is not None and nxt > now
+        now = nxt
+
+    assert len(fire_calls) <= 11
+    assert tts_calls == []
+    rem = _get_reminders_for_item(store, item.id)[0]
+    assert rem.status == "PENDING"
+    assert rem.next_attempt_utc is not None
+
+    dnd = False
+    res = engine.process_due(now_utc=now)
+    assert len(res["fired"]) == 1
+    assert res["fired"][0].status == "FIRED"
+    assert res["fired"][0].next_attempt_utc is None
+    assert tts_calls == ["Họp nhanh"]
+
+
+def test_reminder_dnd_exceeding_grace_marks_missed_dnd_silent(tmp_path: Path):
+    """DND past misfire_grace_min marks MISSED(missed_reason='dnd') and notifies silently without TTS summary."""
+    store, svc = _make_service(tmp_path, misfire_grace_min=30)
+    day = date(2026, 12, 8)
+    item = svc.create_item(
+        kind="TASK",
+        title="Uống thuốc",
+        context_tag="personal",
+        start_utc=_utc(day, 9, 0),
+        end_utc=_utc(day, 9, 15),
+        reminder_offsets=[0],
+        now_utc=_utc(day, 8, 0),
+    )
+
+    dnd_missed = []
+    missed_summaries = []
+    engine = ReminderEngine(
+        store,
+        on_fire=lambda _r, _i: False,
+        on_missed_summary=lambda txt, rems: missed_summaries.append(txt),
+        on_dnd_missed=lambda rem, itm: dnd_missed.append((rem.id, itm.title, rem.missed_reason)),
+        config=SchedulerConfig(misfire_grace_min=30),
+    )
+
+    engine.process_due(now_utc=_utc(day, 9, 0))
+    res = engine.process_due(now_utc=_utc(day, 9, 31))
+    assert res["fired"] == []
+    assert res["missed"] == []
+    assert missed_summaries == []
+    assert len(dnd_missed) == 1
+    assert dnd_missed[0][1:] == ("Uống thuốc", "dnd")
+    rem = _get_reminders_for_item(store, item.id)[0]
+    assert rem.status == "MISSED"
+    assert rem.missed_reason == "dnd"
+
+
+def test_reminder_async_dispatcher_drop_and_present_cas(tmp_path: Path):
+    """_fire_core_reminder only commits FIRED after present() speaks; on_drop backs off PENDING."""
+    import app as alice_app
+    from features.salm.intervention import InterventionGate, ProactiveDispatcher
+    from utils.events import AssistantBus
+
+    store, svc = _make_service(tmp_path, misfire_grace_min=30)
+    now0 = datetime.now(timezone.utc).replace(microsecond=0)
+    item = svc.create_item(
+        kind="TASK",
+        title="Kiểm tra mail",
+        context_tag="work",
+        start_utc=now0,
+        end_utc=now0 + timedelta(minutes=15),
+        reminder_offsets=[0],
+        now_utc=now0 - timedelta(hours=1),
+    )
+
+    gate = InterventionGate()
+    dispatcher = ProactiveDispatcher(gate)
+    bus = AssistantBus()
+    spoken = []
+
+    class FakeSynth:
+        def speak_sync(self, text):
+            spoken.append(text)
+        def stop(self):
+            pass
+
+    engine = ReminderEngine(
+        store,
+        on_fire=lambda r, i: alice_app._fire_core_reminder(
+            dispatcher, FakeSynth(), bus, svc, r, i, reminder_engine=engine
+        ),
+        config=SchedulerConfig(misfire_grace_min=30),
+    )
+    res = engine.process_due(now_utc=now0)
+    assert res["fired"] == []
+    rem = _get_reminders_for_item(store, item.id)[0]
+    assert rem.status == "PENDING"
+
+    # Drop queued item via gate closing before dispatcher runs
+    gate.set_work_mode(True)
+    dispatcher.start()
+    try:
+        import time
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            rem = _get_reminders_for_item(store, item.id)[0]
+            if rem.next_attempt_utc is not None:
+                break
+            time.sleep(0.02)
+        assert spoken == []
+        assert rem.status == "PENDING"
+        assert rem.next_attempt_utc is not None
+
+        # Now open gate, fire at next_attempt_utc and let present() run
+        gate.set_work_mode(False)
+        engine.process_due(now_utc=parse_utc(rem.next_attempt_utc))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            rem = _get_reminders_for_item(store, item.id)[0]
+            if rem.status == "FIRED":
+                break
+            time.sleep(0.02)
+        assert rem.status == "FIRED"
+        assert len(spoken) == 1
+    finally:
+        dispatcher.stop()

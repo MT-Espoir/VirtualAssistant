@@ -67,6 +67,10 @@ class RateTracker:
     def block_rpm(self, now):
         self._rpm_until = now + 60
 
+    def block_error(self, now, seconds=60.0):
+        if seconds and seconds > 0:
+            self._rpm_until = max(self._rpm_until, now + float(seconds))
+
     def block_rpd(self, now):
         self._rpd_blocked_date = self._today(now)
 
@@ -230,8 +234,9 @@ class RotatingGeminiClient:
     """Hiện thực LLMClient: chọn model khả dụng đầu tiên; xoay khi hết lượt/lỗi."""
 
     def __init__(self, api_key, model_specs, http_post=None, timeout=60,
-                 max_tokens=1024, now=time.time):
+                 max_tokens=1024, now=time.time, error_cooldown_s=60.0):
         self._now = now
+        self._error_cooldown_s = max(0.0, float(error_cooldown_s))
         self._entries = [
             (GeminiModelClient(name, api_key, http_post, timeout, max_tokens),
              RateTracker(rpm, rpd))
@@ -254,8 +259,11 @@ class RotatingGeminiClient:
                 logger.warning("Gemini %s hết lượt (%s) — xoay sang model khác.",
                                client.model, e.scope)
                 last_err = e
-            except Exception as e:   # lỗi khác: thử model kế, giữ lỗi cuối
-                logger.error("Gemini %s lỗi: %s — thử model khác.", client.model, e)
+            except Exception as e:   # lỗi khác (5xx/timeout/mạng): tạm cooldown và thử model kế
+                if self._error_cooldown_s > 0:
+                    tracker.block_error(self._now(), self._error_cooldown_s)
+                logger.error("Gemini %s lỗi: %s — tạm bỏ qua %.0fs và thử model khác.",
+                             client.model, e, self._error_cooldown_s)
                 last_err = e
         raise RuntimeError(f"Tất cả model Gemini đều hết lượt hoặc lỗi (gần nhất: {last_err}).")
 
@@ -281,5 +289,13 @@ def build_rotating_gemini(config):
     specs = parse_model_specs(config.GEMINI_MODELS)
     if not specs:
         raise RuntimeError("GEMINI_MODELS trống hoặc không hợp lệ.")
-    return RotatingGeminiClient(config.GEMINI_API_KEY, specs,
-                                timeout=config.LLM_TIMEOUT, max_tokens=config.LLM_MAX_TOKENS)
+    req_timeout = getattr(config, "GEMINI_REQUEST_TIMEOUT", None)
+    timeout = req_timeout if req_timeout and req_timeout > 0 else config.LLM_TIMEOUT
+    error_cooldown_s = getattr(config, "GEMINI_ERROR_COOLDOWN_SECONDS", 60.0)
+    return RotatingGeminiClient(
+        config.GEMINI_API_KEY,
+        specs,
+        timeout=timeout,
+        max_tokens=config.LLM_MAX_TOKENS,
+        error_cooldown_s=error_cooldown_s,
+    )

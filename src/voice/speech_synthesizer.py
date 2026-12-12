@@ -10,7 +10,7 @@ import queue
 import contextvars
 
 from utils.logger import get_logger
-from utils.telemetry import mark, measured, get_session, annotate
+from utils.telemetry import mark, measure, measured, get_session, annotate
 
 
 class _TracedText(str):
@@ -136,6 +136,10 @@ class SpeechSynthesizer:
         # nốt các đoạn còn lại (giữ barge-in hoạt động khi câu dài bị chia nhiều đoạn).
         self._speak_gen = 0
         self._giong_rieng = giong_rieng
+        self._stream_channel = None
+        self._activity_lock = threading.Lock()
+        self._activity_listeners = []
+        self._activity_count = 0
 
         # Initialize the appropriate TTS engine
         if self.engine_type == "pyttsx3":
@@ -163,11 +167,75 @@ class SpeechSynthesizer:
         # `piper` (giọng riêng) dùng CHUNG đường phát này: nó cũng sinh ra file rồi phát,
         # chỉ khác chỗ sinh. Nhờ vậy barge-in, hiệu ứng robot, chỉnh tốc độ dùng lại được hết.
         elif self.engine_type in ("gtts", "piper", "vieneu"):
-            pygame.mixer.init()
+            self._init_mixer()
             
         # Start the speaking thread
         self._start_speaking_thread()
     
+    def _init_mixer(self):
+        if getattr(self, "engine_type", None) == "vieneu":
+            for kwargs in (
+                {"frequency": 48000, "size": -16, "channels": 1, "buffer": 4096},
+                {"frequency": 48000, "size": -16, "channels": 1, "buffer": 2048},
+                {"frequency": 48000, "size": -16, "channels": 1},
+            ):
+                try:
+                    pygame.mixer.init(**kwargs)
+                    return
+                except pygame.error:
+                    pass
+            pygame.mixer.init()
+        else:
+            try:
+                pygame.mixer.init(buffer=2048)
+            except pygame.error:
+                pygame.mixer.init()
+
+    def add_activity_listener(self, callback):
+        if callback is None:
+            return
+        listeners = getattr(self, "_activity_listeners", None)
+        if listeners is None:
+            listeners = []
+            self._activity_listeners = listeners
+        lock = getattr(self, "_activity_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._activity_lock = lock
+        with lock:
+            if callback not in listeners:
+                listeners.append(callback)
+
+    def _begin_tts_activity(self):
+        lock = getattr(self, "_activity_lock", None)
+        if lock is None:
+            return
+        with lock:
+            count = getattr(self, "_activity_count", 0) + 1
+            self._activity_count = count
+            notify = count == 1
+            listeners = tuple(getattr(self, "_activity_listeners", ())) if notify else ()
+        for cb in listeners:
+            try:
+                cb(True)
+            except Exception:
+                logger.debug("TTS activity listener failed", exc_info=True)
+
+    def _end_tts_activity(self):
+        lock = getattr(self, "_activity_lock", None)
+        if lock is None:
+            return
+        with lock:
+            count = max(0, getattr(self, "_activity_count", 0) - 1)
+            self._activity_count = count
+            notify = count == 0
+            listeners = tuple(getattr(self, "_activity_listeners", ())) if notify else ()
+        for cb in listeners:
+            try:
+                cb(False)
+            except Exception:
+                logger.debug("TTS activity listener failed", exc_info=True)
+
     @property
     def _phat_qua_file(self):
         """Engine này có sinh ra FILE rồi phát không? (gtts và các giọng riêng đều vậy.)
@@ -229,11 +297,15 @@ class SpeechSynthesizer:
     @measured("voice", "tts_complete")
     def _speak_queued_text(self, text):
         annotate(backend=self.engine_type)
-        if self.engine_type == "pyttsx3":
-            self.engine.say(text)
-            self.engine.runAndWait()
-        elif self._phat_qua_file:
-            self._speak_with_gtts(text)
+        self._begin_tts_activity()
+        try:
+            if self.engine_type == "pyttsx3":
+                self.engine.say(text)
+                self.engine.runAndWait()
+            elif self._phat_qua_file:
+                self._speak_with_gtts(text)
+        finally:
+            self._end_tts_activity()
 
     def _play_processed(self, mp3_path):
         """Phát file có xử lý mẫu: đổi tốc độ (speed) và/hoặc giọng robot.
@@ -265,6 +337,178 @@ class SpeechSynthesizer:
             logger.warning("Không xử lý được âm thanh (%s) — phát giọng thường.", e)
             return False
 
+    def _can_stream_local(self):
+        voice = getattr(self, "_giong_rieng", None)
+        return (voice is not None
+                and getattr(voice, "san_sang", True) is not False
+                and callable(getattr(voice, "stream_pcm", None)))
+
+    def _get_stream_channel(self):
+        ch = getattr(self, "_stream_channel", None)
+        if ch is None:
+            if pygame.mixer.get_init() is None:
+                self._init_mixer()
+            ch = pygame.mixer.Channel(0)
+            self._stream_channel = ch
+        return ch
+
+    def _to_mixer_sound(self, pcm_int16, src_rate):
+        import numpy as np
+        import pygame.sndarray
+
+        mixer_cfg = pygame.mixer.get_init()
+        if mixer_cfg is None:
+            self._init_mixer()
+            mixer_cfg = pygame.mixer.get_init()
+        mixer_rate, _fmt, mixer_channels = mixer_cfg
+
+        samples = np.asarray(pcm_int16, dtype=np.int16).reshape(-1)
+        if getattr(self, "speed", 1.0) != 1.0:
+            from voice.robot_effect import resample_speed
+            samples = resample_speed(samples, self.speed)
+        if getattr(self, "robot", False):
+            from voice.robot_effect import ring_modulate
+            samples = ring_modulate(samples, src_rate, getattr(self, "robot_carrier", 80))
+
+        if src_rate != mixer_rate and samples.size > 0:
+            new_len = max(1, int(round(len(samples) * mixer_rate / float(src_rate))))
+            x_old = np.arange(len(samples), dtype=np.float32)
+            x_new = np.linspace(0, len(samples) - 1, new_len, dtype=np.float32)
+            samples = np.interp(x_new, x_old, samples.astype(np.float32)).astype(np.int16)
+
+        if mixer_channels > 1 and samples.ndim == 1:
+            samples = np.repeat(samples[:, None], mixer_channels, axis=1)
+
+        return pygame.sndarray.make_sound(np.ascontiguousarray(samples))
+
+    def _speak_stream(self, text, gen):
+        """Phát luồng PCM liên tục cho giọng local hỗ trợ `stream_pcm` (VieNeu)."""
+        import numpy as np
+
+        mark("tts_synthesis_started")
+        pcm_q = queue.Queue()
+        ctx = contextvars.copy_context()
+
+        def _produce():
+            try:
+                with measure("voice", "tts_synthesis"):
+                    annotate(backend=self.engine_type)
+                    for pcm, sr in self._giong_rieng.stream_pcm(
+                        text, should_stop=lambda: self._speak_gen != gen
+                    ):
+                        if self._speak_gen != gen:
+                            break
+                        pcm_q.put(("pcm", pcm, sr))
+            except Exception as e:
+                logger.error("Giọng riêng lỗi khi stream (%s) — tắt đường stream.", e)
+                pcm_q.put(("err", e, None))
+                return
+            pcm_q.put(("done", None, None))
+
+        worker = threading.Thread(target=ctx.run, args=(_produce,), daemon=True)
+        worker.start()
+
+        channel = None
+        started_playback = False
+        marked_ready = False
+        lead_buf = []
+        lead_samples = 0
+        lead_rate = None
+
+        def _play_chunk(pcm_chunk, sr):
+            nonlocal channel, started_playback
+            if self._speak_gen != gen:
+                return False
+            sound = self._to_mixer_sound(pcm_chunk, sr)
+            if channel is None:
+                channel = self._get_stream_channel()
+                channel.set_volume(getattr(self, "volume", 1.0))
+            if not started_playback:
+                channel.play(sound)
+                mark("playback_requested")
+                started_playback = True
+                return True
+            while channel.get_busy() and channel.get_queue() is not None:
+                if self._speak_gen != gen:
+                    channel.stop()
+                    return False
+                time.sleep(0.01)
+            if self._speak_gen != gen:
+                channel.stop()
+                return False
+            if channel.get_busy():
+                channel.queue(sound)
+            else:
+                channel.play(sound)
+            return True
+
+        try:
+            deferred = None
+            while True:
+                if self._speak_gen != gen:
+                    if channel is not None:
+                        channel.stop()
+                    return True
+                if deferred is not None:
+                    kind, payload, sr = deferred
+                    deferred = None
+                else:
+                    try:
+                        kind, payload, sr = pcm_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                if kind == "err":
+                    self._giong_rieng = None
+                    if not started_playback:
+                        return False
+                    break
+                if kind == "done":
+                    if lead_buf:
+                        merged = np.concatenate(lead_buf) if len(lead_buf) > 1 else lead_buf[0]
+                        lead_buf.clear()
+                        _play_chunk(merged, lead_rate)
+                    break
+                if not marked_ready:
+                    mark("first_audio_ready")
+                    marked_ready = True
+                if not started_playback:
+                    lead_buf.append(payload)
+                    lead_samples += len(payload)
+                    lead_rate = sr
+                    # Đệm nhẹ ~160ms đầu để Sound kế tiếp kịp vào channel.queue(), tránh khựng.
+                    if lead_samples < int(sr * 0.16):
+                        continue
+                    merged = np.concatenate(lead_buf) if len(lead_buf) > 1 else lead_buf[0]
+                    lead_buf.clear()
+                    lead_samples = 0
+                    if not _play_chunk(merged, lead_rate):
+                        return True
+                else:
+                    parts = [payload]
+                    while True:
+                        try:
+                            nxt_kind, nxt_payload, nxt_sr = pcm_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if nxt_kind == "pcm" and nxt_sr == sr:
+                            parts.append(nxt_payload)
+                        else:
+                            deferred = (nxt_kind, nxt_payload, nxt_sr)
+                            break
+                    merged = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                    if not _play_chunk(merged, sr):
+                        return True
+
+            if channel is not None:
+                while channel.get_busy():
+                    if self._speak_gen != gen:
+                        channel.stop()
+                        break
+                    time.sleep(0.01)
+            return started_playback or marked_ready
+        finally:
+            worker.join(timeout=1.0)
+
     def _speak_with_gtts(self, text):
         """Phát text (có thể DÀI) qua gTTS: dọn markdown, chia đoạn, phát nối nhau.
 
@@ -274,11 +518,24 @@ class SpeechSynthesizer:
         chừng (barge-in) huỷ cả phần còn lại nhờ đối chiếu token thế hệ phát.
         """
         gen = self._speak_gen
-        chunks = split_text_for_tts(clean_for_speech(text))
+        cleaned = clean_for_speech(text)
+        if not cleaned:
+            return
+        if self._can_stream_local():
+            if self._speak_stream(cleaned, gen):
+                return
+            if self._speak_gen != gen or self.engine_type in {"vieneu", "piper"}:
+                return
+        chunks = split_text_for_tts(cleaned)
         if not chunks:
             return
 
+        mark("tts_synthesis_started")
         path = self._gtts_synth(chunks[0], gen)
+        if path:
+            # Đoạn đầu đã thành file PCM/mp3: backend hiện tại không streaming nên đây là
+            # mốc sớm nhất có âm thanh để phát (R3.C).
+            mark("first_audio_ready")
         for i in range(len(chunks)):
             if self._speak_gen != gen:            # đã bị stop() -> bỏ phần còn lại
                 self._discard(path)
@@ -328,6 +585,7 @@ class SpeechSynthesizer:
         self._giong_rieng = None          # hỏng THẬT một lần thì thôi, khỏi thử lại mỗi câu
         return None
 
+    @measured("voice", "tts_synthesis")
     def _gtts_synth(self, text, gen):
         """Tổng hợp MỘT đoạn thành file mp3 tạm. Trả đường dẫn, hoặc None nếu lỗi cả 2 lần."""
         rieng = self._giong_rieng_synth(text)
@@ -406,14 +664,22 @@ class SpeechSynthesizer:
             
         if self.engine_type == "pyttsx3":
             self.is_speaking = True
-            self.engine.say(text)
-            self.engine.runAndWait()
-            self.is_speaking = False
+            self._begin_tts_activity()
+            try:
+                self.engine.say(text)
+                self.engine.runAndWait()
+            finally:
+                self.is_speaking = False
+                self._end_tts_activity()
             return True
         elif self._phat_qua_file:
             self.is_speaking = True
-            self._speak_with_gtts(text)
-            self.is_speaking = False
+            self._begin_tts_activity()
+            try:
+                self._speak_with_gtts(text)
+            finally:
+                self.is_speaking = False
+                self._end_tts_activity()
             return True
         
         return False
@@ -442,6 +708,12 @@ class SpeechSynthesizer:
                     pygame.mixer.music.stop()
             except pygame.error:
                 pass  # Ignore errors when stopping
+            try:
+                ch = getattr(self, "_stream_channel", None)
+                if ch is not None and ch.get_busy():
+                    ch.stop()
+            except pygame.error:
+                pass
         
         self.is_speaking = False
         self.stop_requested = False
@@ -506,6 +778,12 @@ class SpeechSynthesizer:
         elif self._phat_qua_file:
             try:
                 pygame.mixer.music.set_volume(volume)
+            except pygame.error:
+                pass
+            try:
+                ch = getattr(self, "_stream_channel", None)
+                if ch is not None:
+                    ch.set_volume(volume)
             except pygame.error:
                 pass
                 

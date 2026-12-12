@@ -12,8 +12,10 @@ qua hợp đồng ở `features/contract.py`, và `features/registry.py::build_r
 chúng lại theo danh mục `features/catalog.py`.
 """
 
+import contextvars
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable, Dict, List
@@ -27,6 +29,21 @@ from utils.text_norm import strip_accents
 from voice.recovery import voice_unsure
 
 logger = get_logger(__name__)
+
+_TURN_TAINTED = contextvars.ContextVar("current_turn_tainted", default=False)
+
+
+def is_current_turn_tainted() -> bool:
+    return bool(_TURN_TAINTED.get())
+
+
+@contextmanager
+def turn_taint_scope(tainted: bool):
+    token = _TURN_TAINTED.set(bool(tainted))
+    try:
+        yield
+    finally:
+        _TURN_TAINTED.reset(token)
 
 
 @dataclass
@@ -207,6 +224,29 @@ def _classify_output(tool, output) -> ActionResult:
                         layer="local", legacy=True)
 
 
+def _user_requested_readonly_admin(name: str, arguments: dict, user_text: str) -> bool:
+    """True only when user_text explicitly asks for a read-only admin inspection."""
+    if not isinstance(user_text, str) or not user_text.strip():
+        return False
+    t = strip_accents(user_text).lower()
+    if name == "list_processes":
+        return bool(
+            re.search(r"\b(?:tien trinh|process(?:es)?|task manager)\b", t)
+            or re.search(
+                r"\b(?:ngon|ton|muon|chiem|an|dung nhieu|qua tai|nang)\s+(?:nhieu\s+)?(?:ram|cpu|bo nho)\b",
+                t,
+            )
+        )
+    if name == "audio_device":
+        if (arguments or {}).get("action", "list") != "list":
+            return False
+        return bool(
+            re.search(r"\b(?:thiet bi am thanh|thiet bi phat|loa|tai nghe)\b", t)
+            and re.search(r"\b(?:xem|danh sach|liet ke|co nhung|dang dung)\b", t)
+        )
+    return False
+
+
 class ToolRegistry:
     def __init__(self):
         self._tools: Dict[str, Tool] = {}
@@ -259,7 +299,8 @@ class ToolRegistry:
         return [t.spec() for t in self._tools.values() if self.is_enabled(t.name)]
 
     def tu_choi(self, name: str, arguments: dict, nhiem: bool = False,
-                tu_dong: bool = False) -> str:
+                tu_dong: bool = False, user_text: str = None,
+                same_turn_nhiem: bool = False) -> str:
         """Lý do lời gọi này KHÔNG được phép chạy, hoặc None nếu được phép.
 
         Tách hẳn khỏi `gate()` vì đây là câu hỏi khác: `gate()` hỏi *có phải hỏi người
@@ -287,8 +328,16 @@ class ToolRegistry:
         if not self.is_enabled(name):
             return "Tính năng này đang tắt trong bảng điều khiển."
         if nhiem and tool.admin:
-            return ("lượt này đã đọc nội dung từ bên ngoài nên tôi không tự ý đụng vào máy; "
-                    "bạn nói lại giúp tôi ở lượt sau nhé")
+            if (not same_turn_nhiem and not tu_dong
+                    and not _co(tool.destructive, arguments or {})
+                    and _user_requested_readonly_admin(name, arguments, user_text)):
+                pass
+            elif same_turn_nhiem:
+                return ("lượt này đã đọc nội dung từ bên ngoài nên tôi không tự ý đụng vào máy; "
+                        "bạn nói lại giúp tôi ở lượt sau nhé")
+            else:
+                return ("phần hội thoại gần đây có đọc nội dung từ bên ngoài nên tôi tạm "
+                        "khóa thao tác quản trị máy để an toàn")
         if tu_dong and not tool.tu_dong:
             return f"tôi không được tự ý làm việc '{name}' khi bạn chưa bảo"
         if tool.cam is not None:
@@ -351,11 +400,15 @@ class ToolRegistry:
             # còn đọc; hỏi luôn thì họ bấm "có" theo phản xạ).
             if preview is None:
                 preview = mo_ta_ra_ngoai(args)
-        # Lệnh giọng rủi ro cao (lưu bền, gửi ra ngoài, khó hoàn tác) mà STT chưa đủ chắc,
-        # hoặc kết quả model đến sau deadline của lượt giọng: hỏi xác nhận (R3.2, R3.4).
+        # Lệnh giọng rủi ro cao mà STT chưa đủ chắc, hoặc lệnh có tác động (lưu bền, khó
+        # hoàn tác, hoặc lượt đã nhiễm có nguy cơ rò rỉ) đến sau deadline của lượt giọng:
+        # hỏi xác nhận (R3.2, R3.4). Không áp `voice_late` cho tool `exfil` chỉ đọc ở
+        # lượt sạch (tìm địa điểm/web) vì độ trễ API model thường > 1,5s.
         voice = None
-        if can_duyet or is_persistent or tool.exfil:
-            voice = "unsure" if voice_unsure(user_text) else "late" if voice_late else None
+        if (can_duyet or is_persistent or tool.exfil) and voice_unsure(user_text):
+            voice = "unsure"
+        elif (can_duyet or is_persistent) and voice_late:
+            voice = "late"
         can_duyet = can_duyet or voice is not None
         if not can_duyet:
             return None
@@ -377,7 +430,7 @@ class ToolRegistry:
     @measured("tool", "tool_call")
     def run(self, name: str, arguments: dict, confirmed: bool = False,
             nhiem: bool = False, tu_dong: bool = False,
-            user_text: str = None) -> str:
+            user_text: str = None, same_turn_nhiem: bool = False) -> str:
         """Thực thi tool. Ném KeyError nếu không có tool tên đó.
 
         Chưa `confirmed` mà `gate()` bảo cần duyệt -> ném `NeedsConfirmation`, handler
@@ -402,7 +455,8 @@ class ToolRegistry:
             tool = self._tools[name]
             # Từ chối xét TRƯỚC `confirmed`: đây là thứ một câu "có" không mở được, nên nó
             # phải đứng trên cả đường đã-được-duyệt.
-            ly_do = self.tu_choi(name, arguments, nhiem=nhiem, tu_dong=tu_dong)
+            ly_do = self.tu_choi(name, arguments, nhiem=nhiem, tu_dong=tu_dong,
+                                 user_text=user_text, same_turn_nhiem=same_turn_nhiem)
             if ly_do is not None:
                 raise ActionRefused(name, arguments, ly_do)
             if not confirmed:

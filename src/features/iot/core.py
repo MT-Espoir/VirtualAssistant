@@ -12,6 +12,10 @@ from features.iot.storage import iso, utc_now
 
 logger = logging.getLogger(__name__)
 
+OFF_TIMER_MAX_RETRIES = 3
+OFF_TIMER_RETRY_BACKOFF_S = 60
+OFF_TIMER_ACK_TIMEOUT_S = 10
+
 
 def _parsed_time(raw):
     if not raw:
@@ -39,6 +43,7 @@ class IoTCore:
         self._alert_active = set()
         self._timer_failure_reported = set()
         self._legacy_pending = {}
+        self._pending_off_deadlines = {}
         self._automation = store.automations()
         self.mqtt_connected = False
         self.enabled = True
@@ -181,7 +186,12 @@ class IoTCore:
             command = self.store.command(data["request_id"])
             if command is None or command["device_id"] != device.device_id:
                 return False
-            return self.store.acknowledge_command(data["request_id"], status, data)
+            ok = self.store.acknowledge_command(data["request_id"], status, data)
+            if ok and status == "ir_sent":
+                state = self._room_state(device.room_id)
+                if state.get("pending_off_request_id") == data["request_id"]:
+                    self._complete_off_timer(device.room_id, utc_now())
+            return ok
 
         if suffix == "ac/result":
             if retained or value not in (
@@ -197,6 +207,10 @@ class IoTCore:
                     "correlation": "single_gateway_command_only_no_request_id",
                     "physical_ac_state_verified": False,
                 })
+                if status == "node_result_ok_uncorrelated":
+                    state = self._room_state(device.room_id)
+                    if state.get("pending_off_request_id") == pending["request_id"]:
+                        self._complete_off_timer(device.room_id, utc_now())
             return True
         return False
 
@@ -243,15 +257,60 @@ class IoTCore:
                      "climate.power" in d.capabilities), None)
 
     def _room_state(self, room_id):
-        return self._automation.setdefault(room_id, {
+        state = self._automation.setdefault(room_id, {
             "room_id": room_id, "run_until": None, "cooldown_until": None,
             "manual_lockout_until": None, "timer_source": None,
+            "pending_off_request_id": None, "pending_off_retries": 0,
+            "pending_off_next_retry_at": None, "pending_off_state": None,
         })
+        state.setdefault("pending_off_request_id", None)
+        state.setdefault("pending_off_retries", 0)
+        state.setdefault("pending_off_next_retry_at", None)
+        state.setdefault("pending_off_state", None)
+        return state
 
     def _save_room_state(self, room_id):
         state = self._room_state(room_id)
-        self.store.save_automation(room_id, state["run_until"], state["cooldown_until"],
-                                   state["manual_lockout_until"], state["timer_source"])
+        self.store.save_automation(
+            room_id, state["run_until"], state["cooldown_until"],
+            state["manual_lockout_until"], state["timer_source"],
+            pending_off_request_id=state["pending_off_request_id"],
+            pending_off_retries=state["pending_off_retries"],
+            pending_off_next_retry_at=state["pending_off_next_retry_at"],
+            pending_off_state=state["pending_off_state"],
+        )
+
+    @staticmethod
+    def _clear_pending_off(state):
+        state["pending_off_request_id"] = None
+        state["pending_off_retries"] = 0
+        state["pending_off_next_retry_at"] = None
+        state["pending_off_state"] = None
+
+    def _complete_off_timer(self, room_id, now):
+        state = self._room_state(room_id)
+        state["run_until"] = None
+        state["timer_source"] = None
+        state["cooldown_until"] = iso(now + timedelta(hours=2))
+        self._clear_pending_off(state)
+        self._pending_off_deadlines.pop(room_id, None)
+        self._hot_since.pop(room_id, None)
+        self._save_room_state(room_id)
+
+    def _fail_off_timer_unknown(self, room_id):
+        state = self._room_state(room_id)
+        state["run_until"] = None
+        state["timer_source"] = None
+        self._clear_pending_off(state)
+        self._pending_off_deadlines.pop(room_id, None)
+        self._hot_since.pop(room_id, None)
+        self._save_room_state(room_id)
+        self.store.add_alert(
+            room_id,
+            "ac_off_timer_unknown",
+            f"Hẹn giờ tắt máy lạnh phòng {room_id} không nhận được xác nhận sau "
+            f"{OFF_TIMER_MAX_RETRIES} lần thử lại; trạng thái máy lạnh hiện chưa rõ.",
+        )
 
     def _send_power(self, room_id, power, source, *, temperature_c=None, mode=None):
         if not self.enabled or not self.settings.commands_enabled:
@@ -370,6 +429,8 @@ class IoTCore:
             if power == "off":
                 state["run_until"] = None
                 state["timer_source"] = None
+                self._clear_pending_off(state)
+                self._pending_off_deadlines.pop(room_id, None)
                 self._timer_failure_reported.discard(room_id)
                 self._save_room_state(room_id)
             elif timer_minutes is not None:
@@ -395,6 +456,37 @@ class IoTCore:
                 state = self._room_state(room_id)
                 run_until = _parsed_time(state["run_until"])
                 if run_until is not None and now >= run_until:
+                    req_id = state.get("pending_off_request_id")
+                    if req_id:
+                        cmd = self.store.command(req_id)
+                        cmd_status = cmd["status"] if cmd else "ack_timeout_unknown"
+                        if cmd_status in ("ir_sent", "node_result_ok_uncorrelated"):
+                            self._complete_off_timer(room_id, now)
+                            continue
+                        if cmd_status in ("pending", "queued_for_mqtt", "received"):
+                            deadline = self._pending_off_deadlines.setdefault(
+                                room_id, now + timedelta(seconds=OFF_TIMER_ACK_TIMEOUT_S)
+                            )
+                            if now > deadline:
+                                self.store.update_command(req_id, "ack_timeout_unknown")
+                                cmd_status = "ack_timeout_unknown"
+                        if cmd_status in ("ack_timeout_unknown", "failed"):
+                            self._pending_off_deadlines.pop(room_id, None)
+                            retries = int(state.get("pending_off_retries") or 0)
+                            if retries < OFF_TIMER_MAX_RETRIES:
+                                state["pending_off_retries"] = retries + 1
+                                state["pending_off_request_id"] = None
+                                state["pending_off_next_retry_at"] = iso(
+                                    now + timedelta(seconds=OFF_TIMER_RETRY_BACKOFF_S)
+                                )
+                                state["pending_off_state"] = "awaiting_result"
+                                self._save_room_state(room_id)
+                            else:
+                                self._fail_off_timer_unknown(room_id)
+                        continue
+                    next_retry = _parsed_time(state.get("pending_off_next_retry_at"))
+                    if next_retry is not None and now < next_retry:
+                        continue
                     try:
                         result = self._send_power(
                             room_id, "off", state["timer_source"] or "auto_timer")
@@ -407,10 +499,12 @@ class IoTCore:
                     logger.info("A/C off timer published for room %s: request %s, status %s",
                                 room_id, result["request_id"], result["status"])
                     self._timer_failure_reported.discard(room_id)
-                    state["run_until"] = None
-                    state["timer_source"] = None
-                    state["cooldown_until"] = iso(now + timedelta(hours=2))
-                    self._hot_since.pop(room_id, None)
+                    state["pending_off_request_id"] = result["request_id"]
+                    state["pending_off_state"] = "awaiting_result"
+                    state["pending_off_next_retry_at"] = None
+                    self._pending_off_deadlines[room_id] = now + timedelta(
+                        seconds=OFF_TIMER_ACK_TIMEOUT_S
+                    )
                     self._save_room_state(room_id)
                     continue
                 if not self.enabled or not self.settings.automation_enabled or run_until is not None:

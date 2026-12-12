@@ -31,6 +31,24 @@ class _StubDep:
         return lambda *a, **k: None
 
 
+class _StubBrowser(_StubDep):
+    """Browser stub hỗ trợ dry-run preview cho `browser_close_tab` trong eval."""
+    connection_id = "eval-browser"
+
+    def send_command(self, **kwargs):
+        if kwargs.get("action") == "CLOSE_TAB_BY_KEYWORD" and kwargs.get("dryRun") is True:
+            kw = str(kwargs.get("keyword") or "tab").strip() or "tab"
+            return {
+                "type": "STATUS",
+                "action": "CLOSE_TAB_BY_KEYWORD",
+                "dryRun": True,
+                "tabIds": [1],
+                "previewToken": "eval-preview-token",
+                "targets": [{"id": 1, "domain": f"{kw}.example"}],
+            }
+        return None
+
+
 def _build_parts():
     # Bọc CountingLLM MỘT lần rồi dùng CHUNG cho agent lẫn router -> số call đếm được gồm
     # cả lượt classify của router (nếu chỉ bọc cho agent sẽ đếm thiếu 1 call/lượt).
@@ -38,7 +56,8 @@ def _build_parts():
     # Truyền phụ thuộc giả để MỌI nhóm tool được đăng ký (web/system/screen/browser/
     # schedule/weather) -> LLM thấy đúng bộ tool như lúc chạy thật.
     registry, report = build_registry(FeatureContext(
-        actions=AssistantActions(), scheduler=_StubDep(), browser=_StubDep(),
+        actions=AssistantActions(), activity_insights=_StubDep(),
+        scheduler=_StubDep(), browser=_StubBrowser(),
         screen=_StubDep(), tasks=_StubDep(), routines=_StubDep(),
         places=_StubDep(), location=_StubDep(), profile=_StubDep(),
         contacts=_StubDep(), bus=_StubDep(), camera=_StubDep(), iot=_StubDep()))

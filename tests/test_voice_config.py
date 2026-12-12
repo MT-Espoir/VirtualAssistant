@@ -281,3 +281,218 @@ def test_khong_khai_thi_van_rong(monkeypatch):
     assert _get_path("MEMORY_PATH") == ""
     monkeypatch.setenv("MEMORY_PATH", "   ")
     assert _get_path("MEMORY_PATH") == ""
+
+
+# --- streaming PCM + enroll voice 1 lần cho VieNeu ------------------------------------
+
+def test_vieneu_enrolls_voice_once_and_streams_pcm(monkeypatch):
+    import numpy as np
+    from voice import vieneu_voice
+
+    calls = []
+
+    class _FakeVieneu:
+        sample_rate = 48000
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def add_voice(self, name, ref_audio):
+            calls.append(("add_voice", name, ref_audio))
+            return "enrolled_" + name
+
+        def infer(self, text, **kwargs):
+            calls.append(("infer", text, kwargs))
+            return np.zeros(4800, dtype=np.float32)
+
+        def infer_stream(self, text, **kwargs):
+            calls.append(("infer_stream", text, kwargs))
+            yield np.array([0.5, -0.5], dtype=np.float32)
+            yield np.array([0.25, -0.25], dtype=np.float32)
+
+    fake_module = ModuleType("vieneu")
+    fake_module.Vieneu = _FakeVieneu
+    monkeypatch.setitem(sys.modules, "vieneu", fake_module)
+
+    v = vieneu_voice.VieneuVoice(vcfg.NoiConfig(engine="vieneu", vieneu_ref_audio="ref.wav"))
+    v._nap()
+    assert v.san_sang is True
+
+    chunks = list(v.stream_pcm("Câu một. Câu hai."))
+    assert len(chunks) == 2
+    assert chunks[0][1] == 48000 and chunks[0][0].dtype == np.int16
+    assert calls[0] == ("add_voice", "alice_clone", "ref.wav")
+    assert calls[1][2] == {"voice": "enrolled_alice_clone"}
+    assert calls[2][0] == "infer_stream"
+    assert calls[2][2]["voice"] == "enrolled_alice_clone"
+    assert "ref_audio" not in calls[2][2]
+
+
+def test_vieneu_stream_stops_on_barge_in(monkeypatch):
+    import numpy as np
+    from voice import vieneu_voice
+
+    v = vieneu_voice.VieneuVoice(vcfg.NoiConfig(engine="vieneu", vieneu_ref_audio="ref.wav"))
+    v._voice_name = "alice_clone"
+
+    class _StreamTTS:
+        sample_rate = 48000
+
+        def infer_stream(self, text, **kwargs):
+            yield np.ones(10, dtype=np.float32)
+            yield np.ones(10, dtype=np.float32)
+            yield np.ones(10, dtype=np.float32)
+
+    v._tts = _StreamTTS()
+    seen = []
+    for pcm, sr in v.stream_pcm("Một. Hai. Ba.", should_stop=lambda: len(seen) >= 1):
+        seen.append((pcm, sr))
+    assert len(seen) == 1
+
+
+def test_speech_synth_streams_full_text_without_splitting_sentences(monkeypatch):
+    import numpy as np
+    from voice import speech_synthesizer as ss
+
+    synth = ss.SpeechSynthesizer.__new__(ss.SpeechSynthesizer)
+    synth.engine_type = "vieneu"
+    synth._speak_gen = 0
+    synth.robot = False
+    synth.speed = 1.0
+    synth.volume = 0.8
+    synth._stream_channel = None
+
+    captured_texts = []
+    played = []
+
+    class _StreamVoice:
+        san_sang = True
+
+        def stream_pcm(self, text, should_stop=None):
+            captured_texts.append(text)
+            # 2 chunks (100ms + 100ms @ 48kHz) -> kiểm tra gom lead buffer >=160ms rồi queue()
+            yield np.ones(4800, dtype=np.int16), 48000
+            yield np.ones(4800, dtype=np.int16), 48000
+            yield np.ones(4800, dtype=np.int16), 48000
+
+    class _FakeChannel:
+        def __init__(self):
+            self._queued = None
+            self._busy = False
+
+        def set_volume(self, v):
+            played.append(("vol", v))
+
+        def play(self, sound):
+            played.append(("play", len(sound)))
+            self._busy = True
+
+        def queue(self, sound):
+            played.append(("queue", len(sound)))
+            self._busy = False  # xong phát sau khi queue được tiêu thụ
+
+        def get_busy(self):
+            return self._busy
+
+        def get_queue(self):
+            return self._queued
+
+        def stop(self):
+            self._busy = False
+
+    fake_ch = _FakeChannel()
+    synth._giong_rieng = _StreamVoice()
+    monkeypatch.setattr(synth, "_get_stream_channel", lambda: fake_ch)
+    monkeypatch.setattr(synth, "_to_mixer_sound", lambda pcm, sr: pcm)
+    monkeypatch.setattr(ss, "gTTS", lambda **_kw: (_ for _ in ()).throw(AssertionError("no cloud")))
+
+    long_text = (
+        "Chào cậu chủ. "
+        + "Đây là câu rất dài vượt quá hai trăm ký tự để kiểm chứng không bị chặt giữa cụm từ " * 3
+        + "Hết câu."
+    )
+    synth._speak_with_gtts(long_text)
+    assert len(captured_texts) == 1
+    assert captured_texts[0] == ss.clean_for_speech(long_text)
+    assert [p[0] for p in played] == ["vol", "play", "queue"]
+    assert played[1][1] == 9600   # 2 chunk đầu gộp ~200ms (>=160ms) trước khi play()
+
+
+def test_speech_synth_stream_failure_does_not_fallback_to_cloud(monkeypatch):
+    from voice import speech_synthesizer as ss
+
+    synth = ss.SpeechSynthesizer.__new__(ss.SpeechSynthesizer)
+    synth.engine_type = "vieneu"
+    synth._speak_gen = 0
+    synth.robot = False
+    synth.speed = 1.0
+    synth.volume = 1.0
+    synth._stream_channel = None
+
+    class _BrokenStreamVoice:
+        san_sang = True
+
+        def stream_pcm(self, text, should_stop=None):
+            raise RuntimeError("boom")
+            yield  # pragma: no cover
+
+    synth._giong_rieng = _BrokenStreamVoice()
+    monkeypatch.setattr(ss, "gTTS", lambda **_kw: (_ for _ in ()).throw(AssertionError("no cloud")))
+
+    synth._speak_with_gtts("Xin chào.")
+    assert synth._giong_rieng is None
+
+
+def test_speech_synth_stream_emits_telemetry_landmarks(tmp_path, monkeypatch):
+    import json
+    import numpy as np
+    import pytest
+    pytest.importorskip("opentelemetry.sdk")
+    from utils.telemetry import Session, measure, use_session, mark
+    from voice import speech_synthesizer as ss
+
+    synth = ss.SpeechSynthesizer.__new__(ss.SpeechSynthesizer)
+    synth.engine_type = "vieneu"
+    synth._speak_gen = 0
+    synth.robot = False
+    synth.speed = 1.0
+    synth.volume = 1.0
+    synth._stream_channel = None
+
+    class _StreamVoice:
+        san_sang = True
+
+        def stream_pcm(self, text, should_stop=None):
+            yield np.ones(9600, dtype=np.int16), 48000
+
+    class _FakeChannel:
+        def set_volume(self, _v):
+            pass
+
+        def play(self, _s):
+            pass
+
+        def get_busy(self):
+            return False
+
+        def get_queue(self):
+            return None
+
+        def stop(self):
+            pass
+
+    synth._giong_rieng = _StreamVoice()
+    monkeypatch.setattr(synth, "_get_stream_channel", lambda: _FakeChannel())
+    monkeypatch.setattr(synth, "_to_mixer_sound", lambda pcm, sr: pcm)
+
+    session = Session(tmp_path, mode="runtime")
+    with use_session(session):
+        with measure("voice", "turn", scenario="test"):
+            mark("response_ready")
+            synth._speak_with_gtts("Xin chào.")
+    session.close()
+    spans = [json.loads(x) for x in (session.directory / "spans.jsonl").read_text(encoding="utf-8").splitlines()]
+    turn_row = next(r for r in spans if r["attributes"]["alice.phase"] == "turn")
+    assert [e["name"] for e in turn_row["events"]] == [
+        "response_ready", "tts_synthesis_started", "first_audio_ready", "playback_requested"
+    ]

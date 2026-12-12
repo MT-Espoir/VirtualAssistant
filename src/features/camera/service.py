@@ -7,9 +7,12 @@ import time
 from collections import deque
 
 from features.camera.face_auth import (MATCH_THRESHOLD, FaceEngine,
-                                       OwnerTemplateStore, detect_yunet,
+                                       OwnerTemplateStore,
+                                       configure_opencv_threads, detect_yunet,
                                        match_score, model_path)
-from features.camera.pipeline import FramePacket, LatestFrame, PresenceOutbox, utc_now
+from features.camera.pipeline import (DetectionPacket, FramePacket,
+                                      LatestDetection, LatestFrame,
+                                      PresenceOutbox, utc_now)
 from features.camera.head_motion import HeadMotionTracker
 from features.camera.hand_motion import HandTemporalTracker
 from features.camera.hand_preview import draw_hand_skeleton
@@ -49,6 +52,8 @@ class CameraService:
         self._pause_epoch = 0
         self._lock = threading.RLock()
         self._frames = LatestFrame()
+        self._detections = LatestDetection()
+        self._cpu_yield = threading.Event()
         self._outbox = PresenceOutbox(iot_client, room_id, self._debug)
         self._threads = []
         self._state = "stopped"
@@ -71,7 +76,8 @@ class CameraService:
         self._preview_faces = ()
         self._preview_faces_at = 0.0
         self._capture_fps = 0.0
-        self._requested_fps = 40
+        self._requested_fps = 15
+        self._last_hand_seen_at = 0.0
         self._last_presence_inference_monotonic = 0.0
         self._presence_latency_ms = None
         self._presence_state = "starting"
@@ -111,6 +117,8 @@ class CameraService:
         self._gesture_error = None
         self._gesture_at = 0.0
         self._gesture_fps = 0.0
+        self._degraded = False
+        self._stuck_threads = ()
 
     def start(self):
         if any(thread.is_alive() for thread in self._threads):
@@ -119,6 +127,8 @@ class CameraService:
         self._paused.clear()
         with self._lock:
             self._state = "starting"
+            self._degraded = False
+            self._stuck_threads = ()
         self._outbox.start()
         self._threads = [
             threading.Thread(target=self._capture_loop, name="alice-webcam", daemon=True),
@@ -131,18 +141,23 @@ class CameraService:
         for thread in self._threads:
             thread.start()
 
-    def stop(self):
+    def stop(self, timeout=2.0):
         with self._lock:
             self._state = "stopping"
         self._cancel_visual_confirmation()
         self._stop.set()
         self._paused.clear()
         self._frames.clear()
+        self._detections.clear()
+        deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in self._threads:
-            thread.join(timeout=5)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        stuck = tuple(thread.name for thread in self._threads if thread.is_alive())
         self._outbox.stop()
         with self._lock:
-            self._state = "stopped"
+            self._degraded = bool(stuck)
+            self._stuck_threads = stuck
+            self._state = "degraded" if stuck else "stopped"
             self._present = None
             self._face_in_frame = None
             self._face_count = None
@@ -154,6 +169,7 @@ class CameraService:
             self._preview_mode = None
             self._preview_faces = ()
             self._capture_fps = 0.0
+            self._last_hand_seen_at = 0.0
             self._face_suggestion = "unknown"
             self._face_score = None
             self._face_match_quality = "unknown"
@@ -162,12 +178,15 @@ class CameraService:
             self._clear_gesture_locked("stopped")
             self._proximity.reset()
             self._head_motion.reset()
+        if stuck:
+            logger.warning("CameraService stop degraded; stuck threads: %s", ", ".join(stuck))
 
     def pause(self):
         self._pause_epoch += 1
         self._paused.set()
         self._cancel_visual_confirmation()
         self._frames.clear()
+        self._detections.clear()
         with self._lock:
             self._generation += 1
             self._state = "paused"
@@ -182,6 +201,7 @@ class CameraService:
             self._preview_mode = None
             self._preview_faces = ()
             self._capture_fps = 0.0
+            self._last_hand_seen_at = 0.0
             self._face_suggestion = "unknown"
             self._face_score = None
             self._face_match_quality = "unknown"
@@ -203,6 +223,13 @@ class CameraService:
             self._state = "starting"
         self._paused.clear()
         self._debug("Camera resumed by user")
+
+    def set_cpu_yield(self, active):
+        """Throttle camera capture and pause non-critical AI workers during TTS."""
+        if active:
+            self._cpu_yield.set()
+        else:
+            self._cpu_yield.clear()
 
     def set_preview_enabled(self, enabled):
         with self._lock:
@@ -277,7 +304,7 @@ class CameraService:
         with self._lock:
             fresh = self._gesture_at and time.monotonic() - self._gesture_at <= 2
             state = ("stale" if self._gesture_state == "ready" and not fresh
-                     else self._gesture_state)
+                     and not self._cpu_yield.is_set() else self._gesture_state)
             return {
                 "enabled": self.camera_role == "workstation_facing" and self._gesture_enabled, "state": state,
                 "quality": self._gesture_quality if fresh else "unknown",
@@ -318,7 +345,9 @@ class CameraService:
                 raise RuntimeError("Emotion requires the visible debug panel")
             self._emotion_epoch += 1
             self._emotion_enabled = bool(enabled)
-            self._clear_emotion_locked("loading" if enabled else "disabled")
+            initial_state = ("disabled" if not enabled else
+                             "loading" if self._emotion_debug_visible else "standby")
+            self._clear_emotion_locked(initial_state)
         self._debug("Emotion enabled" if enabled else "Emotion disabled")
 
     def _clear_emotion_locked(self, state):
@@ -435,7 +464,10 @@ class CameraService:
                     "last_seen_at": self._last_seen_at, "last_error": self._last_error,
                     "presence_latency_ms": self._presence_latency_ms,
                     "presence_state": self._presence_state,
+                    "cpu_yield": self._cpu_yield.is_set(),
                     "identity_recognition": self._face_enabled, "face_auth": face,
+                    "degraded": self._degraded,
+                    "stuck_threads": list(self._stuck_threads),
                 },
                 "preview_jpeg": self._preview_jpeg, "preview_at": self._preview_at,
                 "preview_mode": self._preview_mode,
@@ -466,6 +498,7 @@ class CameraService:
 
     def _offline(self, state, error=None):
         self._frames.clear()
+        self._detections.clear()
         self._cancel_visual_confirmation()
         with self._lock:
             self._generation += 1
@@ -499,6 +532,7 @@ class CameraService:
     def _capture_loop(self):
         try:
             import cv2
+            configure_opencv_threads(1)
         except ImportError:
             self._offline("error", "opencv-python unavailable")
             self._debug("OpenCV unavailable", level="ERROR")
@@ -533,11 +567,15 @@ class CameraService:
                 continue
             # Ask the driver for compressed 640x480 capture. Unsupported settings
             # are advisory; the measured FPS below reports what it actually gives.
-            for prop, value in (
-                    (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
-                    (cv2.CAP_PROP_FRAME_WIDTH, 640),
-                    (cv2.CAP_PROP_FRAME_HEIGHT, 480),
-                    (cv2.CAP_PROP_FPS, self._requested_fps)):
+            props = [
+                (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
+                (cv2.CAP_PROP_FRAME_WIDTH, 640),
+                (cv2.CAP_PROP_FRAME_HEIGHT, 480),
+                (cv2.CAP_PROP_FPS, self._requested_fps),
+            ]
+            if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+                props.append((cv2.CAP_PROP_BUFFERSIZE, 1))
+            for prop, value in props:
                 try:
                     capture.set(prop, value)
                 except (AttributeError, ValueError, OSError):
@@ -591,8 +629,13 @@ class CameraService:
                         self._capture_fps = measured_fps
                     self._frames.publish(FramePacket(sequence, generation, stamp,
                                                      captured, frame))
-                    # Bound a fast driver without forcing every webcam down to 10 FPS.
-                    self._stop.wait(max(0.0, 1 / self._requested_fps -
+                    with self._lock:
+                        high_rate = (self._preview_enabled or
+                                     (self._last_hand_seen_at and
+                                      captured - self._last_hand_seen_at <= 2.0))
+                    target_fps = (4 if self._cpu_yield.is_set() else
+                                  self._requested_fps if high_rate else 10)
+                    self._stop.wait(max(0.0, 1.0 / target_fps -
                                         (time.monotonic() - read_started)))
             finally:
                 try:
@@ -667,6 +710,7 @@ class CameraService:
     def _presence_loop(self):
         try:
             import cv2
+            configure_opencv_threads(1)
             cascade_type = getattr(cv2, "CascadeClassifier", None)
             cascade_file = os.path.join(getattr(getattr(cv2, "data", None), "haarcascades", ""),
                                         "haarcascade_frontalface_default.xml")
@@ -704,6 +748,11 @@ class CameraService:
         previous = None
         inference_errors = 0
         while not self._stop.is_set():
+            interval = 1.5 if self._cpu_yield.is_set() else 0.50
+            remaining = interval - (time.monotonic() - last_run)
+            if remaining > 0:
+                self._stop.wait(min(remaining, 0.2))
+                continue
             packet = self._frames.wait_next(sequence)
             if packet is None:
                 continue
@@ -716,7 +765,7 @@ class CameraService:
                 previous = None
                 generation = packet.generation
             now = time.monotonic()
-            if now - last_run < 0.45 or now - packet.captured_monotonic > 1:
+            if now - packet.captured_monotonic > 1:
                 continue
             last_run = now
             try:
@@ -780,6 +829,11 @@ class CameraService:
                             self._head_motion.unavailable()
                         elif self.camera_role == "workstation_facing":
                             self._head_motion.observe(None, packet.generation, inferred)
+                shared_rows = (None if provider == "opencv-haar" else
+                               (() if rows is None else rows))
+                self._detections.publish(DetectionPacket(
+                    packet=packet, rows=shared_rows, provider=provider,
+                    inferred_monotonic=inferred))
                 if proximity is not None:
                     current = (proximity["band"], proximity["observation_state"],
                                proximity["calibration"])
@@ -882,7 +936,7 @@ class CameraService:
                 continue
             if engine is None:
                 try:
-                    engine = FaceEngine()
+                    engine = FaceEngine(load_detector=False)
                     template = self._store.load()
                     with self._lock:
                         if self._face_state == "loading":
@@ -897,12 +951,29 @@ class CameraService:
                     continue
             with self._lock:
                 enrolling = self._face_state == "enrolling"
+                use_shared = self._presence_state == "ready"
             if template is None and not enrolling:
                 self._stop.wait(0.3)
                 continue
-            packet = self._frames.wait_next(sequence)
-            if packet is None or self._paused.is_set():
+            if self._cpu_yield.is_set() and not enrolling:
+                self._stop.wait(0.15)
                 continue
+            interval = (0.55 if enrolling else
+                        0.70 if len(votes) < 3 else 1.50)
+            remaining = interval - (time.monotonic() - last_run)
+            if remaining > 0:
+                self._stop.wait(min(remaining, 0.2))
+                continue
+            if use_shared:
+                det = self._detections.wait_next(sequence)
+                if det is None or self._paused.is_set():
+                    continue
+                packet, shared_faces = det.packet, det.rows
+            else:
+                packet = self._frames.wait_next(sequence)
+                if packet is None or self._paused.is_set():
+                    continue
+                shared_faces = None
             sequence = packet.sequence
             if packet.generation != last_generation:
                 votes.clear()
@@ -912,11 +983,13 @@ class CameraService:
                     self._enroll_samples.clear()
                 last_generation = packet.generation
             now = time.monotonic()
-            if now - last_run < 0.65 or now - packet.captured_monotonic > 1:
+            if now - packet.captured_monotonic > 1:
+                continue
+            if self._cpu_yield.is_set() and not enrolling:
                 continue
             last_run = now
             try:
-                quality, embedding = engine.embedding(packet.pixels)
+                quality, embedding = engine.embedding(packet.pixels, faces=shared_faces)
                 inferred = time.monotonic()
                 with self._lock:
                     if (self._stop.is_set() or self._paused.is_set() or
@@ -980,19 +1053,35 @@ class CameraService:
         previous = (None, None)
         while not self._stop.is_set():
             with self._lock:
-                enabled = self._emotion_enabled and (self._emotion_debug_visible or self._emotion_control_visible)
+                enabled = self._emotion_enabled
+                debug_visible = self._emotion_debug_visible
                 epoch = self._emotion_epoch
+                use_shared = self._presence_state == "ready"
             if not enabled:
                 engine = None
                 previous = (None, None)
                 self._stop.wait(0.25)
                 continue
+            if not debug_visible:
+                engine = None
+                previous = (None, None)
+                with self._lock:
+                    if (epoch == self._emotion_epoch and self._emotion_enabled and
+                            not self._emotion_debug_visible and
+                            self._emotion_state != "standby"):
+                        self._clear_emotion_locked("standby")
+                self._stop.wait(0.3)
+                continue
+            if self._cpu_yield.is_set():
+                self._stop.wait(0.2)
+                continue
             if engine is None:
                 try:
                     from features.camera.emotion import EmotionEngine
-                    engine = EmotionEngine()
+                    engine = EmotionEngine(load_detector=False)
                     with self._lock:
-                        if epoch != self._emotion_epoch or not self._emotion_enabled:
+                        if (epoch != self._emotion_epoch or not self._emotion_enabled or
+                                not self._emotion_debug_visible):
                             engine = None
                             continue
                         self._emotion_state = "waiting_camera"
@@ -1009,24 +1098,35 @@ class CameraService:
                     self._debug("Emotion model unavailable", {
                         "error": type(exc).__name__, "detail": str(exc)[:140]}, "ERROR")
                     continue
-            packet = self._frames.wait_next(sequence)
-            if packet is None or self._paused.is_set():
+            remaining = 1.0 - (time.monotonic() - last_run)
+            if remaining > 0:
+                self._stop.wait(min(remaining, 0.2))
                 continue
+            if use_shared:
+                det = self._detections.wait_next(sequence)
+                if det is None or self._paused.is_set():
+                    continue
+                packet, shared_faces = det.packet, det.rows
+            else:
+                packet = self._frames.wait_next(sequence)
+                if packet is None or self._paused.is_set():
+                    continue
+                shared_faces = None
             sequence = packet.sequence
             if packet.generation != generation:
                 generation = packet.generation
                 last_run = 0.0
                 previous = (None, None)
             now = time.monotonic()
-            if now - last_run < 1.0 or now - packet.captured_monotonic > 1:
+            if now - packet.captured_monotonic > 1:
                 continue
             with self._lock:
                 if (epoch != self._emotion_epoch or not self._emotion_enabled or
-                        not (self._emotion_debug_visible or self._emotion_control_visible)):
+                        not self._emotion_debug_visible or self._cpu_yield.is_set()):
                     continue
             last_run = now
             try:
-                quality, label, confidence = engine.estimate(packet.pixels)
+                quality, label, confidence = engine.estimate(packet.pixels, faces=shared_faces)
                 inferred = time.monotonic()
                 latency = round((inferred - packet.captured_monotonic) * 1000)
                 with self._lock:
@@ -1100,11 +1200,29 @@ class CameraService:
         previous = (None, None)
         try:
             while not self._stop.is_set():
+                if self._paused.is_set() or not self._gesture_enabled or self._cpu_yield.is_set():
+                    debounce.reset()
+                    temporal.reset()
+                    previous = (None, None)
+                    last_run = 0.0
+                    self._stop.wait(0.15)
+                    continue
+                with self._lock:
+                    preview_enabled = self._preview_enabled
+                    hand_recent = (self._last_hand_seen_at and
+                                   time.monotonic() - self._last_hand_seen_at <= 2.0)
+                    present = self._present
+                interval = (0.09 if (preview_enabled or hand_recent) else
+                            0.50 if present is False else 0.22)
+                remaining = interval - (time.monotonic() - last_run)
+                if remaining > 0:
+                    self._stop.wait(min(remaining, 0.15))
+                    continue
                 packet = self._frames.wait_next(sequence)
                 if packet is None:
                     continue
                 sequence = packet.sequence
-                if self._paused.is_set() or not self._gesture_enabled:
+                if self._paused.is_set() or not self._gesture_enabled or self._cpu_yield.is_set():
                     debounce.reset()
                     temporal.reset()
                     previous = (None, None)
@@ -1117,7 +1235,7 @@ class CameraService:
                     previous = (None, None)
                     last_run = 0.0
                 now = time.monotonic()
-                if now - last_run < 0.05 or now - packet.captured_monotonic > 0.75:
+                if now - packet.captured_monotonic > 0.75:
                     continue
                 last_run = now
                 try:
@@ -1157,6 +1275,8 @@ class CameraService:
                         self._gesture_sequence = packet.sequence
                         self._gesture_at = inferred
                         self._gesture_fps = measured_gesture_fps
+                        if count > 0:
+                            self._last_hand_seen_at = inferred
                         faces = (self._preview_faces if
                                  inferred - self._preview_faces_at <= 0.75 else ())
                         handler = self._gesture_handler

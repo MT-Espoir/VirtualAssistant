@@ -242,7 +242,8 @@ class PlacesService:
         if self._http_get is not None:
             return self._http_get(url, params)
         import requests
-        return requests.get(url, params=params, timeout=25, headers={"User-Agent": _UA})
+        return requests.get(url, params=params, timeout=min(float(self.timeout or 8), 8.0),
+                            headers={"User-Agent": _UA})
 
     # ---------- nguồn ----------
     def _read_maps(self, query, center, limit, radius_km=None):
@@ -263,7 +264,12 @@ class PlacesService:
         if not ql:
             return "EMPTY", [], {"reason": "không dựng được truy vấn OSM"}
         try:
-            return parse_overpass(self._fetch(_OVERPASS_URL, {"data": ql}).json())
+            resp = self._fetch(_OVERPASS_URL, {"data": ql})
+            status = getattr(resp, "status_code", 200)
+            if status >= 400:
+                logger.warning("places: Overpass HTTP %s", status)
+                return "SOURCE_UNAVAILABLE", [], {"error": f"HTTP {status}"}
+            return parse_overpass(resp.json())
         except Exception as e:
             logger.warning("places: Overpass lỗi: %s", e)
             return "SOURCE_UNAVAILABLE", [], {"error": str(e)}

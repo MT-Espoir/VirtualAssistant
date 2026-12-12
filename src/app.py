@@ -58,10 +58,11 @@ from voice.wake_word import (in_follow_up_window, match_wake_word, parse_wake_wo
 from voice.recovery import VoiceUtterance, assess_voice_utterance, voice_unsure, with_text
 from agent.agent import CONFIRMATION_TTL_S
 from features import fast as feature_fast
-from voice.fast_commands import (explicit_ui_target, match_avatar_command,
+from voice.fast_commands import (explicit_ui_target, has_ui_action_or_target,
+                                 match_avatar_command,
                                  match_hud_command, match_mode_command,
                                  match_confirmation, match_persona_command,
-                                 match_routine_command)
+                                 match_routine_command, split_compound_clauses)
 from services.scheduler import ReminderScheduler
 from scheduler.alice_bridge import ScheduleHudController
 from scheduler.reminders import ReminderEngine
@@ -75,6 +76,7 @@ from ui.avatar_face import guess_emotion
 from utils.config import config
 from utils.logger import get_logger
 from utils.telemetry import annotate, mark, measure, measured
+from utils.text_norm import norm as _norm_text
 
 logger = get_logger(__name__)
 _NO_INPUT = object()
@@ -390,9 +392,107 @@ def _next_input(voice_io, bus):
 _AGENT_LOCK = threading.Lock()
 
 
+def _resolve_ui_command(text, bus):
+    """Giải đích UI (`hud` | `avatar`) và payload lệnh giao diện, hoặc (None, None)."""
+    named_target = explicit_ui_target(text)
+    current_target = (bus.current_ui_target()
+                      if hasattr(bus, "current_ui_target") else "avatar")
+    # Tên đích rõ ràng luôn thắng lịch sử. Nếu câu chỉ còn "phóng to nó lên",
+    # bề mặt gần nhất/đang mở quyết định trước khi luật avatar chung được xét.
+    if named_target == "hud":
+        return match_hud_command(text), "explicit_hud"
+    if named_target == "avatar":
+        return match_avatar_command(text), "explicit_avatar"
+    ui_cmd = (match_hud_command(text, contextual_target=current_target == "hud")
+              or match_avatar_command(text))
+    ui_resolution = ("active_hud_surface" if current_target == "hud" and
+                     ui_cmd and ui_cmd.get("target") == "hud"
+                     else "default_avatar")
+    return ui_cmd, ui_resolution
+
+
+def _try_early_ui_clause(text, bus, proactive, schedule_hud):
+    """Lệnh mở/đóng bảng điều khiển hoặc bảng lịch (chạy trước thinking/FAST_COMMANDS)."""
+    if proactive:
+        return None
+    control_action = match_control_panel_command(text)
+    if control_action is not None:
+        bus.emit_control(control_action)
+        return (("Đã mở bảng điều khiển." if control_action == "show"
+                 else "Đã đóng bảng điều khiển."), "neutral", None, "fast_local")
+    sched_hud_cmd = match_schedule_hud_command(text)
+    if sched_hud_cmd is not None and schedule_hud is not None:
+        if sched_hud_cmd["action"] == "hide":
+            schedule_hud.hide_hud()
+            return "Đã đóng bảng lịch.", "neutral", None, "fast_local"
+        schedule_hud.open_hud(view=sched_hud_cmd.get("view", "today"))
+        return "Đã mở bảng lịch lên màn hình.", "neutral", None, "fast_local"
+    return None
+
+
+def _try_fast_or_ui_clause(agent, text, bus, fast_match, parent_task_id, compound=False,
+                           origin="interactive", scheduled_tainted=None):
+    """Thử khớp và thực thi một vế fast-path tool hoặc lệnh UI; None nếu để LLM xử lý."""
+    fast = fast_match(text) if (fast_match and config.FAST_COMMANDS) else None
+    if fast is not None and agent.registry.has(fast[0]):
+        channel = ("browser_media" if fast[0] == "browser_media_control" else
+                   "iot" if fast[0] in {"control_room_ac", "configure_climate_automation"} else "fast_local")
+        if origin == "scheduled_do":
+            with _AGENT_LOCK:
+                eff_taint = (True if scheduled_tainted is None else bool(scheduled_tainted)) or (
+                    getattr(agent, "_nhiem", 0) > 0
+                )
+                noi = _run_fast(agent, fast, nhiem=eff_taint, fail_closed_on_confirm=True)
+        else:
+            noi = _run_fast(agent, fast)
+        if noi is not None:                     # None = tool cần duyệt -> để agent đi hỏi
+            task = _record_task(agent, Task("fast", [noi], parent_task_id=parent_task_id))
+            if getattr(noi, "follow_up", None) is not None:
+                threading.Thread(target=_follow_up_action, args=(agent, task, noi),
+                                 daemon=True, name="action-follow-up").start()
+            return noi.render, _result_emotion(noi), task, channel
+        return None
+    if config.FAST_COMMANDS and fast is None:
+        if compound and not has_ui_action_or_target(text):
+            return None
+        ui_cmd, ui_resolution = _resolve_ui_command(text, bus)
+        if ui_cmd is not None:
+            bus.emit_ui(**ui_cmd)
+            bus.emit_debug("ui", "Áp lệnh giao diện không qua LLM",
+                           dict(ui_cmd, resolved_by=ui_resolution),
+                           level="SUCCESS")
+            print(f"⚡ (giao diện, không qua LLM) {ui_cmd}")
+            return _ui_ack(ui_cmd), "happy", None, "fast_local"
+    return None
+
+
+def _run_agent(agent, text, parent_task_id=None, prefix_acks=(),
+               origin="interactive", scheduled_tainted=None):
+    """Chạy agent.run và gắn kèm các câu xác nhận của vế local/fast (nếu có)."""
+    try:
+        annotate(channel="agent")
+        with _AGENT_LOCK:                       # chống 2 agent.run song song
+            if origin == "interactive":
+                reply = agent.run(text, parent_task_id=parent_task_id)
+            else:
+                reply = agent.run(text, parent_task_id=parent_task_id,
+                                  origin=origin, scheduled_tainted=scheduled_tainted)
+        combined = " ".join(part for part in [*prefix_acks, reply.text] if part).strip()
+        return combined, reply.emotion, reply.task
+    except Exception as e:
+        annotate(outcome="failed", error_type=type(e).__name__)
+        logger.error("Lỗi khi chạy agent: %s", e)
+        err = "Xin lỗi, có lỗi khi xử lý yêu cầu."
+        failed = ActionResult(err, name="agent.run", status="failed",
+                              reason="handler_exception", layer="local")
+        combined = " ".join([*prefix_acks, err]).strip()
+        return combined, "sad", _record_task(
+            agent, Task("agent", [failed], parent_task_id=parent_task_id))
+
+
 @measured("unknown", "response_ready")
 def _dispatch(agent, text, bus, fast_match=None, proactive=False, parent_task_id=None,
-              schedule_hud=None):
+              schedule_hud=None, origin="interactive", scheduled_tainted=None):
     """Xử lý MỘT câu lệnh -> (response, emotion, task). KHÔNG tự nói (người gọi lo phần NÓI).
 
     Cùng đường với lượt thường: fast-path giao diện/cuộn/chụp, hoặc agent. Tách ra để
@@ -402,80 +502,139 @@ def _dispatch(agent, text, bus, fast_match=None, proactive=False, parent_task_id
     `parent_task_id`: câu này là một bước của routine/lịch.
     """
     bus.emit_debug("agent", f"Xử lý yêu cầu: {text}", {"proactive": proactive})
-    control_action = match_control_panel_command(text)
-    if control_action is not None and not proactive:
-        annotate(channel="fast_local")
-        bus.emit_control(control_action)
-        return ("Đã mở bảng điều khiển." if control_action == "show"
-                else "Đã đóng bảng điều khiển."), "neutral", None
-    sched_hud_cmd = match_schedule_hud_command(text)
-    if sched_hud_cmd is not None and not proactive and schedule_hud is not None:
-        annotate(channel="fast_local")
-        if sched_hud_cmd["action"] == "hide":
-            schedule_hud.hide_hud()
-            return "Đã đóng bảng lịch.", "neutral", None
-        schedule_hud.open_hud(view=sched_hud_cmd.get("view", "today"))
-        return "Đã mở bảng lịch lên màn hình.", "neutral", None
+    clauses = split_compound_clauses(text) if not proactive else [text]
+
+    if len(clauses) >= 2:
+        acks, remaining = [], []
+        last_emotion, last_task, last_channel = "neutral", None, "fast_local"
+        for clause in clauses:
+            hit = _try_early_ui_clause(clause, bus, proactive, schedule_hud)
+            if hit is None:
+                hit = _try_fast_or_ui_clause(agent, clause, bus, fast_match,
+                                             parent_task_id, compound=True)
+            if hit is not None:
+                resp, emo, task, ch = hit
+                if resp:
+                    acks.append(resp)
+                last_emotion, last_task, last_channel = emo, task, ch
+            else:
+                remaining.append(clause)
+        if acks and not remaining:
+            annotate(channel=last_channel)
+            return " ".join(acks), last_emotion, last_task
+        if acks and remaining:
+            bus.emit(state="thinking", text="")
+            return _run_agent(agent, "; ".join(remaining),
+                              parent_task_id=parent_task_id, prefix_acks=acks)
+
+    early = _try_early_ui_clause(text, bus, proactive, schedule_hud)
+    if early is not None:
+        resp, emo, task, ch = early
+        annotate(channel=ch)
+        return resp, emo, task
     # Scheduled action vẫn được thực thi trong DND, nhưng không được lộ trạng thái UI
     # trước gate. Phần thông báo kết quả sẽ đi qua ProactiveDispatcher sau đó.
     if not proactive:
         bus.emit(state="thinking", text="")
-    # Lệnh TOOL tất định (âm lượng/media/cuộn/chụp) ưu tiên TRƯỚC lệnh giao diện avatar:
-    # cụm cỡ chữ chung ("to lên/nhỏ hơn") vừa là chỉnh avatar vừa xuất hiện trong "âm lượng
-    # video to lên" -> phải để fast_command (đòi từ khoá đặc thù 'âm lượng') giành trước.
-    fast = fast_match(text) if (fast_match and config.FAST_COMMANDS) else None
-    ui_cmd = None
-    ui_resolution = None
-    if config.FAST_COMMANDS and fast is None:
-        named_target = explicit_ui_target(text)
-        current_target = (bus.current_ui_target()
-                          if hasattr(bus, "current_ui_target") else "avatar")
-        # Tên đích rõ ràng luôn thắng lịch sử. Nếu câu chỉ còn "phóng to nó lên",
-        # bề mặt gần nhất/đang mở quyết định trước khi luật avatar chung được xét.
-        if named_target == "hud":
-            ui_cmd = match_hud_command(text)
-            ui_resolution = "explicit_hud"
-        elif named_target == "avatar":
-            ui_cmd = match_avatar_command(text)
-            ui_resolution = "explicit_avatar"
+    local = _try_fast_or_ui_clause(agent, text, bus, fast_match, parent_task_id, compound=False,
+                                   origin=origin, scheduled_tainted=scheduled_tainted)
+    if local is not None:
+        resp, emo, task, ch = local
+        annotate(channel=ch)
+        return resp, emo, task
+    return _run_agent(agent, text, parent_task_id=parent_task_id,
+                      origin=origin, scheduled_tainted=scheduled_tainted)
+
+
+_ROUTINE_BARRIER_NORM_RE = re.compile(
+    r"\b(?:xoa|tat may|khoi dong lai|gui mail|gui email|gui thu|huy|kill|don rac|reboot|shutdown)\b"
+)
+_ROUTINE_BARRIER_ACCENTED_RE = re.compile(
+    r"\b(?:xóa|xoá|đóng|gửi|hủy|huỷ|tắt máy)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_barrier_routine_step(step):
+    """Bước có khả năng chạm cổng xác nhận/hành động rủi ro -> giữ riêng lượt để tạm dừng đúng chỗ."""
+    raw = step or ""
+    if _ROUTINE_BARRIER_ACCENTED_RE.search(raw):
+        return True
+    return bool(_ROUTINE_BARRIER_NORM_RE.search(_norm_text(raw)))
+
+
+def _is_local_routine_step(step, agent, bus, fast_match, schedule_hud=None):
+    """Kiểm tra bước routine có xử lý cục bộ (UI/fast-path) mà không cần LLM hay không."""
+    clauses = split_compound_clauses(step)
+    compound = len(clauses) >= 2
+    registry = getattr(agent, "registry", None)
+    for clause in clauses:
+        if match_control_panel_command(clause) is not None:
+            return True
+        if schedule_hud is not None and match_schedule_hud_command(clause) is not None:
+            return True
+        if config.FAST_COMMANDS:
+            fast = fast_match(clause) if fast_match else None
+            if fast is not None and registry is not None and registry.has(fast[0]):
+                return True
+            if fast is None and (not compound or has_ui_action_or_target(clause)):
+                if _resolve_ui_command(clause, bus)[0] is not None:
+                    return True
+    return False
+
+
+def _can_batch_routine(agent):
+    """Chỉ gom bước LLM khi bề mặt tool thấy được nhiều nhóm (`AllTools`/`IndexedTools`), không dùng cho `Router`."""
+    if not config.ROUTINE_BATCH_LLM:
+        return False
+    if not callable(getattr(agent, "run", None)):
+        return False
+    surface = getattr(agent, "surface", None)
+    if surface is None or hasattr(surface, "classify"):
+        return False
+    return True
+
+
+def _group_routine_steps(todo, first_step, agent, bus, fast_match, schedule_hud=None):
+    """Gom các bước LLM liên tiếp (không phải local fast-path/barrier) thành batch; trả list (kind, start, end, steps)."""
+    if not _can_batch_routine(agent):
+        return [("single", first_step + i, first_step + i, [step])
+                for i, step in enumerate(todo)]
+
+    groups, buf, buf_start = [], [], first_step
+
+    def _flush():
+        if not buf:
+            return
+        if len(buf) == 1:
+            groups.append(("single", buf_start, buf_start, list(buf)))
         else:
-            ui_cmd = (match_hud_command(text, contextual_target=current_target == "hud")
-                      or match_avatar_command(text))
-            ui_resolution = ("active_hud_surface" if current_target == "hud" and
-                             ui_cmd and ui_cmd.get("target") == "hud"
-                             else "default_avatar")
-    if fast is not None and agent.registry.has(fast[0]):
-        annotate(channel=("browser_media" if fast[0] == "browser_media_control" else
-                          "iot" if fast[0] in {"control_room_ac", "configure_climate_automation"} else "fast_local"))
-        noi = _run_fast(agent, fast)
-        if noi is not None:                     # None = tool cần duyệt -> để agent đi hỏi
-            # Lỗi thì đừng tỏ ra vui: cảm xúc cũng là một cách báo kết quả.
-            task = _record_task(agent, Task("fast", [noi], parent_task_id=parent_task_id))
-            if getattr(noi, "follow_up", None) is not None:
-                threading.Thread(target=_follow_up_action, args=(agent, task, noi),
-                                 daemon=True, name="action-follow-up").start()
-            return noi.render, _result_emotion(noi), task
-    if ui_cmd is not None:
-        annotate(channel="fast_local")
-        bus.emit_ui(**ui_cmd)
-        bus.emit_debug("ui", "Áp lệnh giao diện không qua LLM",
-                       dict(ui_cmd, resolved_by=ui_resolution),
-                       level="SUCCESS")
-        print(f"⚡ (giao diện, không qua LLM) {ui_cmd}")
-        return _ui_ack(ui_cmd), "happy", None
-    try:
-        annotate(channel="agent")
-        with _AGENT_LOCK:                       # chống 2 agent.run song song
-            reply = agent.run(text, parent_task_id=parent_task_id)
-        return reply.text, reply.emotion, reply.task
-    except Exception as e:
-        annotate(outcome="failed", error_type=type(e).__name__)
-        logger.error("Lỗi khi chạy agent: %s", e)
-        text = "Xin lỗi, có lỗi khi xử lý yêu cầu."
-        failed = ActionResult(text, name="agent.run", status="failed",
-                              reason="handler_exception", layer="local")
-        return text, "sad", _record_task(
-            agent, Task("agent", [failed], parent_task_id=parent_task_id))
+            groups.append(("batch", buf_start, buf_start + len(buf) - 1, list(buf)))
+        buf.clear()
+
+    for i, step in enumerate(todo):
+        step_num = first_step + i
+        if (_is_local_routine_step(step, agent, bus, fast_match, schedule_hud=schedule_hud)
+                or _is_barrier_routine_step(step)):
+            _flush()
+            groups.append(("single", step_num, step_num, [step]))
+        else:
+            if not buf:
+                buf_start = step_num
+            buf.append(step)
+    _flush()
+    return groups
+
+
+def _format_routine_batch_prompt(name, batch_steps):
+    """Dựng prompt gộp nhiều bước routine vào một lượt Agent để gọi tool song song."""
+    lines = "\n".join(f"{i}. {step}" for i, step in enumerate(batch_steps, 1))
+    return (
+        f"Thực hiện tất cả các bước sau của routine '{name}'. "
+        "Hãy gọi toàn bộ công cụ cần thiết trong CÙNG một lượt nếu chúng độc lập nhau, "
+        "không bỏ sót bước nào, rồi tổng hợp kết quả ngắn gọn thành một câu trả lời tự nhiên:\n"
+        f"{lines}"
+    )
 
 
 def _routine_tail(name, root, steps):
@@ -498,9 +657,10 @@ def _routine_tail(name, root, steps):
             f"hoặc chưa rõ kết quả."), "sad"
 
 
-def _run_routine(agent, routines, name, bus, synth, voice_io, fast_match=None):
-    """Chạy một routine: lặp từng bước qua _dispatch, ĐỌC kết quả mỗi bước. Bước lỗi -> tiếp
-    tục. Bỏ qua bước 'chạy routine ...' để chống đệ quy (v1).
+def _run_routine(agent, routines, name, bus, synth, voice_io, fast_match=None,
+                 schedule_hud=None):
+    """Chạy một routine: lặp từng bước (hoặc gom batch bước LLM liên tiếp), ĐỌC kết quả.
+    Bước lỗi -> tiếp tục. Bỏ qua bước 'chạy routine ...' để chống đệ quy (v1).
 
     Trả trạng thái tạm dừng (xem `_routine_steps`) hoặc None khi đã chạy hết.
     """
@@ -510,11 +670,12 @@ def _run_routine(agent, routines, name, bus, synth, voice_io, fast_match=None):
         return None
     todo = [s for s in r["steps"] if not match_routine_command(s)]  # chống đệ quy
     return _routine_steps(agent, r["name"], Task("routine"), [], todo,
-                          bus, synth, voice_io, fast_match)
+                          bus, synth, voice_io, fast_match,
+                          schedule_hud=schedule_hud)
 
 
 def _routine_steps(agent, name, root, steps, todo, bus, synth, voice_io, fast_match,
-                   first_step=1):
+                   first_step=1, schedule_hud=None):
     """Chạy các bước `todo` của routine `name`, gom task con vào `steps`.
 
     `first_step`: số thứ tự (đếm từ 1) của bước đầu trong `todo`, để câu kết nêu đúng bước.
@@ -523,31 +684,53 @@ def _routine_steps(agent, name, root, steps, todo, bus, synth, voice_io, fast_ma
     hiểu là câu trả lời và làm lời hỏi bị hủy ngầm. Vòng nghe giữ trạng thái này và gọi
     `_resume_routine` sau lượt người dùng trả lời (spec R1 §6 E7).
     """
-    for i, step in enumerate(todo):
+    consumed = 0
+    for kind, start, end, chunk_steps in _group_routine_steps(
+            todo, first_step, agent, bus, fast_match, schedule_hud=schedule_hud):
+        consumed += len(chunk_steps)
         try:
-            response, emotion, task = _dispatch(agent, step, bus, fast_match,
-                                                parent_task_id=root.task_id)
+            if kind == "single":
+                dispatch_kw = {"parent_task_id": root.task_id}
+                if schedule_hud is not None:
+                    dispatch_kw["schedule_hud"] = schedule_hud
+                response, emotion, task = _dispatch(
+                    agent, chunk_steps[0], bus, fast_match, **dispatch_kw)
+            else:
+                if bus is not None and hasattr(bus, "emit_debug"):
+                    bus.emit_debug(
+                        "agent",
+                        f"Gom bước {start}-{end} của routine '{name}' vào một lượt LLM",
+                        {"steps": chunk_steps},
+                    )
+                if bus is not None and hasattr(bus, "emit"):
+                    bus.emit(state="thinking", text="")
+                response, emotion, task = _run_agent(
+                    agent,
+                    _format_routine_batch_prompt(name, chunk_steps),
+                    parent_task_id=root.task_id,
+                )
         except Exception as e:                 # phòng fast-path ném lỗi -> không vỡ cả routine
-            logger.error("Bước routine lỗi (%s): %s", step, e)
+            logger.error("Bước routine lỗi (%s): %s", "; ".join(chunk_steps), e)
             task = Task("routine", [ActionResult(
                 "", name="routine.step", status="failed", reason="handler_exception",
                 layer="local")])
             response = None
         if task is not None:
             task.parent_task_id = root.task_id
-            task.routine_step = first_step + i
+            task.routine_step = start if kind == "single" else f"{start}-{end}"
             steps.append(task)
         if response:
             _say(synth, bus, response, emotion or guess_emotion(response))
             if voice_io:
                 _flush_mic_after_speaking(voice_io[0])
         if agent.pending is not None:
-            rest = todo[i + 1:]
+            rest = todo[consumed:]
             if rest:
                 _say(synth, bus, f"Routine {name} tạm dừng ở đây để chờ bạn trả lời; "
                                  f"còn {len(rest)} bước sau.", "neutral")
             return {"name": name, "root": root, "steps": steps, "todo": rest,
-                    "waiting": task, "next_step": first_step + i + 1}
+                    "waiting": task, "next_step": first_step + consumed,
+                    "schedule_hud": schedule_hud}
     _finish_routine(agent, root, steps)
     _say(synth, bus, *_routine_tail(name, root, steps))
     return None
@@ -562,7 +745,8 @@ def _finish_routine(agent, root, steps, cancelled_reason=None):
     _record_task(agent, root)
 
 
-def _resume_routine(agent, paused, turn_task, bus, synth, voice_io, fast_match=None):
+def _resume_routine(agent, paused, turn_task, bus, synth, voice_io, fast_match=None,
+                    schedule_hud=None):
     """Sau lượt trả lời lời hỏi của routine: chạy tiếp, dừng, hoặc bỏ. Trả trạng thái mới.
 
     Chỉ chạy tiếp khi chính lượt này giải quyết lời hỏi (`turn_task` là task đang chờ).
@@ -590,9 +774,10 @@ def _resume_routine(agent, paused, turn_task, bus, synth, voice_io, fast_match=N
         _finish_routine(agent, paused["root"], paused["steps"] + [skipped])
         _say(synth, bus, tail, "neutral")
         return None
+    hud = schedule_hud if schedule_hud is not None else paused.get("schedule_hud")
     return _routine_steps(agent, paused["name"], paused["root"], paused["steps"],
                           paused["todo"], bus, synth, voice_io, fast_match,
-                          first_step=paused["next_step"])
+                          first_step=paused["next_step"], schedule_hud=hud)
 
 
 def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
@@ -845,7 +1030,8 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                         answered_at = _reply_and_idle(synth, bus, voice_io, "Routine đang tắt trong bảng điều khiển.")
                         continue
                     paused_routine = _run_routine(agent, routines, rname, bus, synth,
-                                                  voice_io, fast_match)
+                                                  voice_io, fast_match,
+                                                  schedule_hud=schedule_hud)
                     answered_at = time.monotonic()
                     bus.emit(state="idle")
                     continue
@@ -867,7 +1053,8 @@ def _assistant_loop(agent, bus, synth, voice_io, routines=None, fast_match=None,
                 _flush_mic_after_speaking(voice_io[0])
             if paused_routine is not None:
                 paused_routine = _resume_routine(agent, paused_routine, turn_task, bus,
-                                                 synth, voice_io, fast_match)
+                                                 synth, voice_io, fast_match,
+                                                 schedule_hud=schedule_hud)
             answered_at = time.monotonic()      # mở cửa sổ nối lời cho lượt kế
             bus.emit(state="idle")
 
@@ -1027,7 +1214,7 @@ _TELEMETRY_STATUSES = frozenset({"verified", "dispatched", "unknown", "failed", 
 
 
 @measured("tool", "fast_handler")
-def _run_fast(agent, fast):
+def _run_fast(agent, fast, *, nhiem=False, fail_closed_on_confirm=False):
     """Chạy thẳng một tool (fast-path), không qua LLM. Trả `ActionResult` mà câu của nó
     là lời để nói (spec R1 §6 E3).
 
@@ -1041,8 +1228,14 @@ def _run_fast(agent, fast):
         # Fast path chỉ chờ read-back 150 ms; phần còn lại hậu kiểm ở nền (spec §12, D7).
         tool_args = dict(tool_args, _readback_s=FAST_MEDIA_READBACK_S)
     try:
-        out = agent.registry.run_result(tool_name, tool_args)
+        out = (agent.registry.run_result(tool_name, tool_args, nhiem=True)
+               if nhiem else agent.registry.run_result(tool_name, tool_args))
     except NeedsConfirmation:
+        if fail_closed_on_confirm:
+            return ActionResult(
+                "Tôi chưa thực hiện vì lệnh hẹn yêu cầu xác nhận hoặc không đủ quyền an toàn.",
+                name=tool_name, status="refused", reason="policy_refused", layer="local",
+            )
         annotate(outcome="awaiting_confirmation")
         logger.info("Fast-path %s cần xác nhận -> nhường cho đường LLM.", tool_name)
         return None
@@ -1125,31 +1318,45 @@ def _global_proactive_blocked(dispatcher):
     return bool(gate is not None and gate.reasons("global"))
 
 
-def _submit_proactive_speech(dispatcher, synth, bus, text, emotion, kind):
+def _submit_proactive_speech(dispatcher, synth, bus, text, emotion, kind,
+                             on_delivered=None, on_drop=None):
     """Đưa một lời chủ động qua gate duy nhất; gate đóng thì bỏ, không xếp backlog."""
     cancelled = threading.Event()
+    finished = threading.Event()
+    done_lock = threading.Lock()
+
+    def finish_once(cb, *args):
+        with done_lock:
+            if finished.is_set():
+                return
+            finished.set()
+        if cb is not None:
+            cb(*args)
 
     def present():
         if cancelled.is_set() or _global_proactive_blocked(dispatcher):
+            finish_once(on_drop, "dnd")
             return
         resolved = text() if callable(text) else text
-        # LLM có thể trả sau khi work-mode/meeting/direct reply đã đóng gate.
         if cancelled.is_set() or _global_proactive_blocked(dispatcher):
+            finish_once(on_drop, "dnd")
             return
         _say(synth, bus, resolved, emotion, proactive=True)
         bus.emit(state="idle", proactive=True)
+        finish_once(on_delivered)
 
     def cancel():
         cancelled.set()
         if synth is not None:
             synth.stop()
 
-    return dispatcher.submit(Intervention(
-        kind=kind,
-        scope="global",
-        present=present,
-        cancel=cancel,
-    ))
+    accepted = bool(dispatcher.submit(Intervention(
+        kind=kind, scope="global", present=present, cancel=cancel,
+        on_drop=lambda: finish_once(on_drop, "dnd"),
+    )))
+    if not accepted:
+        finish_once(on_drop, "dnd")
+    return accepted
 
 
 def _start_with_greeting(dispatcher, synth, bus, on_complete,
@@ -1224,7 +1431,8 @@ def _stale_reminder(agent, bus, message):
 
 
 def _fire_core_reminder(dispatcher, synth, bus, scheduler_service, reminder, item,
-                        closing_event=None, schedule_hud=None):
+                        closing_event=None, schedule_hud=None,
+                        reminder_engine=None, agent=None):
     """Phát nhắc nhở từ ReminderEngine qua InterventionGate; trả False nếu bị gate chặn."""
     scheduler_service.target_resolver.remember(item_id=item.id, reminder_id=reminder.id)
     if schedule_hud is not None:
@@ -1234,8 +1442,20 @@ def _fire_core_reminder(dispatcher, synth, bus, scheduler_service, reminder, ite
     if _global_proactive_blocked(dispatcher):
         return False
     print(f"\n🔔 Nhắc: {item.title}")
-    return bool(_submit_proactive_speech(
-        dispatcher, synth, bus, _frame_reminder(item.title), "happy", "scheduled_reminder"))
+    if reminder_engine is None:
+        return bool(_submit_proactive_speech(
+            dispatcher, synth, bus, _frame_reminder(item.title), "happy", "scheduled_reminder"))
+
+    def _on_drop(_reason="dnd"):
+        if reminder_engine.defer_due_to_dnd(reminder.id) == "missed_dnd":
+            _stale_reminder(agent, bus, item.title)
+
+    _submit_proactive_speech(
+        dispatcher, synth, bus, _frame_reminder(item.title), "happy", "scheduled_reminder",
+        on_delivered=lambda: reminder_engine.mark_fired(reminder.id),
+        on_drop=_on_drop,
+    )
+    return "deferred_async"
 
 
 def _handle_missed_core_reminders(dispatcher, synth, bus, scheduler_service,
@@ -1256,7 +1476,7 @@ def _handle_missed_core_reminders(dispatcher, synth, bus, scheduler_service,
 
 
 def _run_scheduled(bus, synth, agent, dispatcher, message, kind, fast_match=None,
-                   task_id=None):
+                   task_id=None, tainted_at_schedule=True):
     """Callback khi một mục lịch tới hạn. kind='do' -> THỰC THI lệnh qua _dispatch (có khoá
     trong _dispatch chống chạy song song vòng lặp chính); 'remind' -> chỉ đọc lời nhắc.
 
@@ -1266,8 +1486,10 @@ def _run_scheduled(bus, synth, agent, dispatcher, message, kind, fast_match=None
     if kind == "do":
         print(f"\n⏰ Thực thi theo lịch: {message}")
         root = Task("schedule", task_id=task_id)       # id cấp lúc hẹn, qua được restart
-        response, emotion, task = _dispatch(agent, message, bus, fast_match, proactive=True,
-                                            parent_task_id=root.task_id)
+        response, emotion, task = _dispatch(
+            agent, message, bus, fast_match, proactive=True, parent_task_id=root.task_id,
+            origin="scheduled_do", scheduled_tainted=tainted_at_schedule,
+        )
         _finish_schedule(agent, root, task)
         _submit_proactive_speech(dispatcher, synth, bus, response,
                                  emotion or guess_emotion(response), "scheduled_result")
@@ -1596,6 +1818,8 @@ def main():
                             proximity_handler=return_coordinator.observe_camera,
                             debug_sink=emit_debug_if_enabled,
                             preview_enabled=False)
+    if synth is not None and camera is not None:
+        synth.add_activity_listener(camera.set_cpu_yield)
     iot_voice_alerts = (VoiceAlertPoller(
         iot_client,
         lambda message: (_submit_proactive_speech(
@@ -1670,8 +1894,9 @@ def main():
                   task_sink=_make_task_sink(database))
 
     # Giờ đã có agent -> nối callback lịch (remind đọc / do thực thi) rồi chạy scheduler.
-    scheduler.notify = lambda msg, kind="remind", task_id=None: _run_scheduled(
-        bus, synth, agent, proactive_dispatcher, msg, kind, fast_match, task_id=task_id)
+    scheduler.notify = lambda msg, kind="remind", task_id=None, tainted_at_schedule=True: _run_scheduled(
+        bus, synth, agent, proactive_dispatcher, msg, kind, fast_match,
+        task_id=task_id, tainted_at_schedule=tainted_at_schedule)
     _set_correction_sink(lambda text: _submit_proactive_speech(
         proactive_dispatcher, synth, bus, text, "neutral", "action_correction"))
     # Lời nhắc lỡ trong lúc không làm phiền: chỉ hiện chữ, không đọc thành tiếng (D6).
@@ -1681,7 +1906,11 @@ def main():
             lambda rem, item: _fire_core_reminder(
                 proactive_dispatcher, synth, bus, scheduler_service, rem, item,
                 closing_event=app_closing, schedule_hud=schedule_hud,
+                reminder_engine=reminder_engine, agent=agent,
             )
+        )
+        reminder_engine.on_dnd_missed = (
+            lambda _rem, item: _stale_reminder(agent, bus, item.title)
         )
         reminder_engine.on_missed_summary = (
             lambda summary_text, missed_rems=None: _handle_missed_core_reminders(

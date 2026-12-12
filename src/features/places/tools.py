@@ -75,6 +75,30 @@ def register(reg, ctx):
                                 source=out.get("source"), speak_limit=speak_limit,
                                 top_reason=reason)
 
+    def _fallback_research(need_text, area=None):
+        """Dự phòng qua SearXNG/web research khi cả Maps lẫn OSM đều không khả dụng."""
+        if not (str(getattr(config, "SEARXNG_URL", "") or "").strip()
+                or str(getattr(config, "BRAVE_API_KEY", "") or "").strip()):
+            return None
+        from features.places.deep_research import research, say_research
+        area_val = (area or "").strip() or location.coarse("province") or None
+        # Không truyền `places` vào bước resolve để tránh lặp lại chính Maps/OSM đang lỗi.
+        rout = research(need_text, area=area_val, places=None,
+                        origin=location.coords(), browser_search=_browser_search,
+                        cache=_claim_cache())
+        if rout.get("outcome") not in ("OK", "NO_CONSENSUS"):
+            return None
+        ok = rout["outcome"] == "OK"
+        session["results"] = rout["results"] if ok else []
+        session["query"] = None
+        session["area"] = area_val if ok else None
+        session["center"] = None
+        session["radius_km"] = None
+        session["rank_ctx"] = {}
+        if bus is not None:
+            bus.emit_places(rout["results"] if ok else [], need=need_text)
+        return say_research(rout, need_text, speak_limit=speak_limit)
+
     def find_nearby(query=None, near=None, radius_km=None):
         if not query or not str(query).strip():
             return "Bạn muốn tìm loại địa điểm nào quanh đó?"
@@ -85,15 +109,22 @@ def register(reg, ctx):
             r = float(radius_km) if radius_km else None
         except (TypeError, ValueError):
             r = None
-        out = places.find_nearby(str(query).strip(), coords, radius_km=r)
-        return _remember(out, str(query).strip(), area=None if not near else label,
+        qtext = str(query).strip()
+        out = places.find_nearby(qtext, coords, radius_km=r)
+        area_label = None if not near else label
+        if out.get("outcome") == "SOURCE_UNAVAILABLE":
+            fb = _fallback_research(qtext, area=(near or "").strip() or label)
+            if fb is not None:
+                return fb
+        return _remember(out, qtext, area=area_label,
                          center=coords, radius_km=r or places.radius_km)
 
     def find_place(name=None, in_area=None):
         if not name or not str(name).strip():
             return "Bạn muốn tìm chỗ nào?"
         area = (in_area or "").strip()
-        out = places.find_place(str(name).strip(), origin=location.coords(),
+        qname = str(name).strip()
+        out = places.find_place(qname, origin=location.coords(),
                                 area=area or None)
         if out.get("diagnostics", {}).get("unknown_area"):
             return (f"Tôi chưa xác định được '{area}' nằm ở đâu. Bạn nói rõ quận hoặc "
@@ -102,7 +133,11 @@ def register(reg, ctx):
                 and out.get("diagnostics", {}).get("reason"):
             return ("Tôi chưa biết bạn đang ở đâu để tra. Bạn cho tôi biết quận/thành phố "
                     "nhé, hoặc nói rõ tìm ở khu vực nào.")
-        return _remember(out, str(name).strip(), area=out.get("area"))
+        if out.get("outcome") == "SOURCE_UNAVAILABLE":
+            fb = _fallback_research(qname, area=area or out.get("area"))
+            if fb is not None:
+                return fb
+        return _remember(out, qname, area=out.get("area"))
 
     def _browser_search(query, limit=8):
         """Dự phòng cho discovery: đọc trang kết quả trong TRÌNH DUYỆT THẬT -> [url].
@@ -280,6 +315,9 @@ def register(reg, ctx):
             "required": ["query"],
         },
         handler=find_nearby,
+        confirm_message=lambda query=None, near=None, **_: (
+            f"tìm {query}" + (f" ở {near}" if near else " quanh đây")
+            if query else "tìm địa điểm gần đây"),
         speakable=True,
         untrusted_output=True,   # nội dung do bên ngoài kiểm soát
         exfil=True,
@@ -301,6 +339,9 @@ def register(reg, ctx):
             "required": ["name"],
         },
         handler=find_place,
+        confirm_message=lambda name=None, in_area=None, **_: (
+            f"tìm địa điểm '{name}'" + (f" ở {in_area}" if in_area else "")
+            if name else "tìm địa điểm"),
         speakable=True,
         untrusted_output=True,   # nội dung do bên ngoài kiểm soát
         exfil=True,
@@ -330,6 +371,9 @@ def register(reg, ctx):
             "required": ["need"],
         },
         handler=research_places,
+        confirm_message=lambda need=None, in_area=None, **_: (
+            f"tìm trên mạng về '{need}'" + (f" ở {in_area}" if in_area else "")
+            if need else "tìm địa điểm theo mô tả trên mạng"),
         speakable=True,
         untrusted_output=True,   # nội dung do bên ngoài kiểm soát
         exfil=True,
@@ -370,6 +414,9 @@ def register(reg, ctx):
             "required": ["change"],
         },
         handler=refine_places,
+        confirm_message=lambda change=None, **_: (
+            f"lọc lại danh sách địa điểm ({_REFINE_LABEL.get(change, change)})"
+            if change else "lọc lại danh sách địa điểm"),
         speakable=True,
         untrusted_output=True,   # nội dung do bên ngoài kiểm soát
         exfil=True,

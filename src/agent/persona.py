@@ -54,7 +54,7 @@ def parse_trait_nudges(text, step=_NUDGE_STEP):
 _DEFAULT_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)),
                              "memory", "data", "persona.json")
 
-_STRONG_PROVIDERS = ("gemini", "claude")
+_STRONG_PROVIDERS = ("gemini", "claude", "openrouter")
 
 
 def _clamp(x, lo, hi):

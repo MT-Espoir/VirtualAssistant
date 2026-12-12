@@ -496,3 +496,16 @@ def test_co_ket_qua_ngay_thi_KHONG_noi_them():
     svc = PlacesService(bridge=bridge, source="maps")
     out = svc.find_nearby("quán cà phê", HANOI, radius_km=1.0)
     assert out["outcome"] == "OK" and bridge.calls == 1
+
+
+def test_osm_http_502_tra_source_unavailable_nhanh():
+    class _ErrResp:
+        status_code = 502
+
+        def json(self):
+            raise AssertionError("không được parse JSON khi HTTP 502")
+
+    svc = PlacesService(bridge=None, source="osm", http_get=lambda _u, _p: _ErrResp())
+    out = svc.find_nearby("box karaoke", HANOI)
+    assert out["outcome"] == "SOURCE_UNAVAILABLE"
+    assert out["diagnostics"]["page_diag"]["error"] == "HTTP 502"

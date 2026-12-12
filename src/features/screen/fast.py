@@ -1,6 +1,7 @@
 """Fast-path của feature `screen` — cuộn và chụp màn hình."""
 
 from utils.text_norm import norm
+from voice.fast_commands import is_simple_fast_clause
 
 # Khớp nếu text (đã chuẩn hoá) CHỨA một trong các cụm khoá. Đặt cụm dài/đặc thù trước.
 _RULES = [
@@ -18,7 +19,8 @@ def match_screen(text):
     if not t:
         return None
     for kws, tool, args in _RULES:
-        if any(k in t for k in kws):
+        hit = [k for k in kws if k in t]
+        if hit and is_simple_fast_clause(text, hit):
             return tool, dict(args)
     return None
 

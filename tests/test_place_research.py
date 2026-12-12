@@ -106,11 +106,11 @@ def _listicle(names):
 
 
 def _fake_web(pages):
+    import json
+
     def get(url):
-        if "duckduckgo" in url:
-            import urllib.parse
-            return _Resp("".join("uddg=%s " % urllib.parse.quote(u, safe="")
-                                 for u in pages))
+        if "format=json" in url:
+            return _Resp(json.dumps({"results": [{"url": u} for u in pages]}))
         return _Resp(pages[url])
     return get
 

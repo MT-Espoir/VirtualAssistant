@@ -38,6 +38,11 @@ MODES = {"runtime", "offline", "live_readonly", "calibration"}
 PHASES = {"turn", "response_ready", "fast_handler", "tool_call", "agent_run", "llm_call", "browser_roundtrip", "iot_roundtrip", "iot_server", "capture", "stt", "tts_complete", "voice_recovery", "matcher", "noop", "postcondition", "tts_synthesis", "voice_bootstrap", "iot_ack"}
 SCENARIOS = {"interactive", "local_volume_parser", "browser_pause_parser", "iot_timer_parser", "noisy_recovery_rules", "extension_disconnected", "gateway_token_missing", "gateway_status_readonly", "local_llm_readonly", "llm_readonly", "instrumentation_overhead", "smoke", "test", "runtime_volume", "runtime_browser", "voice_replay", "voice_acoustic", "iot_off_once", "voice_fixture"}
 _SAFE_TOKEN = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+# Landmark là tên do code đặt, không bao giờ là nội dung. Đường phản hồi audio (R3.C):
+# response_ready -> tts_synthesis_started -> first_audio_ready -> playback_requested.
+LANDMARKS = frozenset({"input_ready", "response_ready", "playback_requested",
+                       "tts_driver_started", "packet_sent", "vad_end_proxy", "effect_verified",
+                       "node_result_observed", "tts_synthesis_started", "first_audio_ready"})
 
 
 def environment_metadata():
@@ -101,7 +106,7 @@ class Measurement:
     def mark(self, name, seconds_ago=0.0):
         # Landmarks are code-defined names, never content. These are software
         # observations, not proof that a human heard sound or saw a screen.
-        if self.span and name not in self.landmarks and name in {"input_ready", "response_ready", "playback_requested", "tts_driver_started", "packet_sent", "vad_end_proxy", "effect_verified", "node_result_observed"}:
+        if self.span and name not in self.landmarks and name in LANDMARKS:
             offset = (time.perf_counter_ns() - self.started) / 1e9 - seconds_ago
             if offset >= 0:
                 self.landmarks.add(name)
@@ -146,7 +151,7 @@ class Session:
                            "duration_s": span.attributes["alice.duration.s"],
                            "attributes": attributes,
                            "events": [{"name": e.name, "attributes": {"alice.offset.s": e.attributes["alice.offset.s"]}} for e in span.events
-                                      if e.name in {"input_ready", "response_ready", "playback_requested", "tts_driver_started", "packet_sent", "vad_end_proxy", "effect_verified", "node_result_observed"}
+                                      if e.name in LANDMARKS
                                       and isinstance(e.attributes.get("alice.offset.s"), (int, float))]}
                     owner.submitted += 1
                     try:

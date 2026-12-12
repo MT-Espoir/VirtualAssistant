@@ -22,7 +22,7 @@ from scheduler.models import (
     format_utc,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MIN_SQLITE_VERSION = (3, 31, 0)
 
 _MIGRATION_1 = """
@@ -275,6 +275,17 @@ class SchedulerStore:
                     )
                     self._seed_defaults_in_tx(conn)
                     conn.execute("PRAGMA user_version = 1")
+                if current < 2:
+                    cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
+                    if "next_attempt_utc" not in cols:
+                        conn.execute("ALTER TABLE reminders ADD COLUMN next_attempt_utc TEXT")
+                    if "missed_reason" not in cols:
+                        conn.execute("ALTER TABLE reminders ADD COLUMN missed_reason TEXT")
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, ?)",
+                        (_now_utc_str(),),
+                    )
+                    conn.execute("PRAGMA user_version = 2")
                 conn.execute("COMMIT")
             except Exception:
                 try:
@@ -411,6 +422,7 @@ class SchedulerStore:
 
     @staticmethod
     def row_to_reminder(row: sqlite3.Row) -> Reminder:
+        keys = row.keys()
         return Reminder(
             id=int(row["id"]),
             item_id=int(row["item_id"]),
@@ -421,6 +433,8 @@ class SchedulerStore:
             snooze_count=int(row["snooze_count"]),
             status=row["status"],
             fire_at_utc=row["fire_at_utc"],
+            next_attempt_utc=row["next_attempt_utc"] if "next_attempt_utc" in keys else None,
+            missed_reason=row["missed_reason"] if "missed_reason" in keys else None,
         )
 
     @staticmethod

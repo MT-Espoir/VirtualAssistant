@@ -8,6 +8,7 @@ Tách logic thuần (add/cancel/due/persist) khỏi thread để unit test dễ:
 `due(now)` là hàm thuần theo mốc thời gian truyền vào.
 """
 
+import inspect
 import json
 import os
 import threading
@@ -49,19 +50,24 @@ class ReminderScheduler:
         self._tasks = {}                 # id -> {"id","message","fire_at"(iso)}
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wakeup = threading.Event()
         self._thread = None
         self._load()
 
     # ------------------------- thao tác dữ liệu ------------------------- #
-    def add(self, message: str, fire_at: datetime, kind: str = "remind") -> dict:
+    def add(self, message: str, fire_at: datetime, kind: str = "remind",
+            tainted_at_schedule: bool = None) -> dict:
         at = _local_naive(fire_at).isoformat()
         # `due_at` là giờ hẹn gốc, không đổi; `fire_at` là lần thử kế tiếp.
         # `task_id`: task gốc của lần thực thi về sau, cấp ngay lúc hẹn và lưu đĩa để task
         # con sau restart vẫn nối đúng gốc (spec §3.5, §13).
         task = {"id": uuid.uuid4().hex[:6], "message": message,
                 "fire_at": at, "due_at": at, "kind": kind, "task_id": str(uuid.uuid4())}
+        if kind == "do":
+            task["tainted_at_schedule"] = False if tainted_at_schedule is None else bool(tainted_at_schedule)
         with self._lock:
             self._commit({**self._tasks, task["id"]: task})
+        self._wakeup.set()
         logger.info("Đặt nhắc %s lúc %s: %s", task["id"], task["fire_at"], message)
         return task
 
@@ -90,8 +96,12 @@ class ReminderScheduler:
         now = now or datetime.now()
         for task in self.due(now):
             try:
-                delivered = self.notify(task["message"], task.get("kind", "remind"),
-                                        task_id=task.get("task_id"))
+                kind = task.get("kind", "remind")
+                kwargs = {"task_id": task.get("task_id")}
+                if kind == "do" and self._accepts_kwarg("tainted_at_schedule"):
+                    # Legacy reminders.json items missing this key fail closed as tainted.
+                    kwargs["tainted_at_schedule"] = bool(task.get("tainted_at_schedule", True))
+                delivered = self.notify(task["message"], kind, **kwargs)
             except Exception as e:  # notify lỗi không được làm chết scheduler
                 logger.error("Lỗi khi nhắc: %s", e)
                 if self._retry(task, now):
@@ -100,6 +110,13 @@ class ReminderScheduler:
                 if delivered is False and self._postpone(task, now):
                     continue
             self.cancel(task["id"])
+
+    def _accepts_kwarg(self, name: str) -> bool:
+        try:
+            params = inspect.signature(self.notify).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in params)
 
     def _postpone(self, task, now) -> bool:
         """Hoãn lời nhắc bị gate chặn tới vòng quét sau. False = không hoãn nữa.
@@ -152,10 +169,32 @@ class ReminderScheduler:
 
     def stop(self):
         self._stop.set()
+        self._wakeup.set()
+
+    def _next_wait_seconds(self, now=None) -> float:
+        poll = max(0.05, float(self.poll_interval))
+        now_dt = _local_naive(now or datetime.now())
+        with self._lock:
+            if not self._tasks:
+                return poll
+            soonest = None
+            for task in self._tasks.values():
+                try:
+                    dt = datetime.fromisoformat(task["fire_at"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if soonest is None or dt < soonest:
+                    soonest = dt
+        if soonest is None:
+            return poll
+        return max(0.05, min(poll, (soonest - now_dt).total_seconds()))
 
     def _run(self):
-        # _stop.wait trả True khi được stop, False khi hết timeout -> lặp
-        while not self._stop.wait(self.poll_interval):
+        while not self._stop.is_set():
+            self._wakeup.clear()
+            self._wakeup.wait(self._next_wait_seconds())
+            if self._stop.is_set():
+                break
             try:
                 self._fire_due()
             except Exception as e:

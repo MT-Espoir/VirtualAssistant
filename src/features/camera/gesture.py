@@ -121,7 +121,14 @@ class HandGestureEngine:
         self.last_landmarks = ()
         stamp = max(int(timestamp_ms), self._last_timestamp_ms + 1)
         self._last_timestamp_ms = stamp
-        rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+        height, width = bgr_frame.shape[:2]
+        aspect = width / max(height, 1)
+        if width > 320:
+            small_h = max(1, round(height * 320 / width))
+            work = cv2.resize(bgr_frame, (320, small_h))
+        else:
+            work = bgr_frame
+        rgb = cv2.cvtColor(work, cv2.COLOR_BGR2RGB)
         image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         result = self._landmarker.detect_for_video(image, stamp)
         if include_landmarks:
@@ -134,7 +141,6 @@ class HandGestureEngine:
         if count != 1:
             return "multiple_hands", "unknown", count, None, {}
         world = result.hand_world_landmarks[0] if result.hand_world_landmarks else None
-        aspect = bgr_frame.shape[1] / max(bgr_frame.shape[0], 1)
         features = extract_hand_features(result.hand_landmarks[0], world, aspect)
         if features is None:
             return "unclassified_pose", "unknown", count, None, {}

@@ -24,6 +24,9 @@ class _BrokenDatabase:
     def salm_daily(self, *args, **kwargs):
         raise OSError("database unavailable")
 
+    def upsert_salm_session_daily(self, *args, **kwargs):
+        raise OSError("database unavailable")
+
     def record_outcome(self, *args, **kwargs):
         raise OSError("database unavailable")
 
@@ -34,7 +37,7 @@ class _BrokenDatabase:
 def test_database_bootstraps_versioned_schema_with_integrity(tmp_path):
     database = LocalDatabase(tmp_path / "alice.db")
 
-    assert database.schema_version() == 4
+    assert database.schema_version() == 5
     assert database.integrity_check() == "ok"
     assert database.counts() == {
         "salm_events": 0,
@@ -62,7 +65,7 @@ def test_schema_v2_backfills_expiry_for_existing_inferred_profile_facts(tmp_path
     exported = json.loads(
         migrated.export_user_memory(tmp_path / "memory.json").read_text(encoding="utf-8"))
 
-    assert migrated.schema_version() == 4
+    assert migrated.schema_version() == 5
     assert exported["facts"][0]["expires_at"] is not None
 
 
@@ -236,7 +239,7 @@ def test_schema_v4_migrates_existing_v3_without_touching_activity(tmp_path):
 
     migrated = LocalDatabase(path)
 
-    assert migrated.schema_version() == 4
+    assert migrated.schema_version() == 5
     assert migrated.salm_daily("2030-01-01")["metrics"]["work_engagement"] == 7
     assert migrated.list_salm_app_preferences() == []
 
@@ -465,3 +468,41 @@ def test_forget_failed_in_database_is_reported_and_not_resurrected(tmp_path, mon
     monkeypatch.undo()
     assert "Đã quên" in profile.forget("trà")
     assert UserProfile(profile_path, database=database).data["notes"] == []
+
+
+def test_f02_salm_daily_fallback_preserves_prior_sum_and_avoids_double_count(tmp_path, monkeypatch):
+    """F02: DB=100 + session=5 falling back to JSON must yield 105 on re-import, never 5 or 110."""
+    salm_dir = tmp_path / "salm"
+    db_path = tmp_path / "alice.db"
+    database = LocalDatabase(db_path)
+    s1 = SalmStorage(salm_dir, database=database, session_id="sess-1")
+    s1.write_daily({"2030-01-12": DailyMetrics(work_engagement=100)})
+    assert database.salm_daily("2030-01-12")["metrics"]["work_engagement"] == 100
+
+    s2 = SalmStorage(salm_dir, database=database, session_id="sess-2")
+    monkeypatch.setattr(database, "upsert_salm_session_daily",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    s2.write_daily({"2030-01-12": DailyMetrics(work_engagement=5)})
+    monkeypatch.undo()
+    assert (salm_dir / "daily-2030-01-12.json").is_file()
+
+    # Re-import across restarts must preserve 100 + 5 = 105 without overwriting or double counting
+    SalmStorage(salm_dir, database=database, session_id="sess-3")
+    assert database.salm_daily("2030-01-12")["metrics"]["work_engagement"] == 105
+    SalmStorage(salm_dir, database=database, session_id="sess-4")
+    assert database.salm_daily("2030-01-12")["metrics"]["work_engagement"] == 105
+
+
+def test_schema_v5_backfills_v4_salm_daily_contributions(tmp_path):
+    path = tmp_path / "alice.db"
+    database = LocalDatabase(path)
+    database.replace_salm_daily("2030-01-05", {"work_engagement": 40})
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP TABLE salm_session_daily")
+        connection.execute("DELETE FROM schema_migrations WHERE version=5")
+        connection.execute("PRAGMA user_version=4")
+
+    migrated = LocalDatabase(path)
+    assert migrated.schema_version() == 5
+    migrated.upsert_salm_session_daily("sess-new", "2030-01-05", {"work_engagement": 15})
+    assert migrated.salm_daily("2030-01-05")["metrics"]["work_engagement"] == 55

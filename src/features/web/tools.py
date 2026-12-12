@@ -137,6 +137,12 @@ def _register_web_search_tools(reg: ToolRegistry, browser, actions):
         # Đọc DOM cần mở tab + chờ render -> cho timeout rộng hơn lệnh thường.
         resp = browser.send_command(timeout=25, **cmd)
         results, err = parse_search_results(resp)
+        if err and isinstance(resp, dict) and resp.get("reason") == "data_scope_not_authorized":
+            from research.acquire import searxng_search_items
+            sx_results, sx_err = searxng_search_items(query, limit=5)
+            if not sx_err:
+                session["results"] = sx_results
+                return summarize_search_results(sx_results, query)
         if err:
             return err
         session["results"] = results

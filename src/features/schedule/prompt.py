@@ -14,7 +14,8 @@ CASE_SCHEDULE = (
     "Đừng bịa giờ; dùng bảng 14 ngày. "
     "Xem lịch/sắp tới: gọi CẢ smart_schedule(list_schedule) (chứa EVENT) LẪN gws_calendar_* nếu có; "
     "Google lỗi vẫn KHÔNG dừng, báo lịch nội bộ (kèm list_reminders/list_tasks nếu có). "
-    "Đổi giờ 12h ('11:30 đến 2 giờ'->14:00): quy 24h rồi gọi thẳng move_item."
+    "Khoảng 'từ A đến B': truyền duration_min (phút) hoặc {start_time,end_time}; "
+    "giờ 12h ('11:30 đến 2 giờ'->14:00) quy 24h rồi gọi thẳng move_item."
 )
 
 # Dòng mô tả case gửi cho BỘ PHÂN LOẠI (prompt ROUTER), khác `CASE_*` ở trên là

@@ -40,10 +40,10 @@ class _Web:
         self.calls = []
 
     def __call__(self, url):
+        import json
         self.calls.append(url)
-        if "duckduckgo" in url:
-            return _Resp("".join("uddg=%s " % urllib.parse.quote(u, safe="")
-                                 for u in self.pages))
+        if "format=json" in url:
+            return _Resp(json.dumps({"results": [{"url": u} for u in self.pages]}))
         return _Resp(self.pages[url])
 
 

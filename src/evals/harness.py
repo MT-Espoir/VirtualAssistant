@@ -52,12 +52,14 @@ class RecordingRegistry:
         return self._inner.gate(name, arguments, nhiem=nhiem,
                                 user_text=user_text, voice_late=voice_late)
 
-    def tu_choi(self, name, arguments, nhiem=False, tu_dong=False):
+    def tu_choi(self, name, arguments, nhiem=False, tu_dong=False,
+                user_text=None, same_turn_nhiem=False):
         """Cùng lý do với `gate`: eval phải thấy đúng luật từ chối của bản thật."""
-        return self._inner.tu_choi(name, arguments, nhiem=nhiem, tu_dong=tu_dong)
+        return self._inner.tu_choi(name, arguments, nhiem=nhiem, tu_dong=tu_dong,
+                                   user_text=user_text, same_turn_nhiem=same_turn_nhiem)
 
     def run(self, name, arguments, confirmed=False, nhiem=False, tu_dong=False,
-            user_text=None):
+            user_text=None, same_turn_nhiem=False):
         self.calls.append((name, dict(arguments or {})))
         # Trả câu NHƯ THỂ thành công để model coi bước đã xong (giảm gọi lặp vô ích —
         # production tool trả xác nhận thật; stub "trống nghĩa" khiến model tưởng chưa xong).

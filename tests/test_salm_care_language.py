@@ -290,3 +290,13 @@ def test_policy_fallback_reply_uses_current_profile_address(tmp_path):
 
     assert result.committed and "cậu chủ" in result.reply
     assert "anh" not in result.reply.lower()
+
+
+def test_care_language_accepts_formal_butler_pronoun_toi():
+    assert clean_care_language(
+        "Rõ thưa cậu chủ, tôi xin phép lùi lại thêm 10 phút trước khi nhắc lại ạ.",
+        purpose="validated_reply",
+        address_form="cậu chủ",
+        action="snooze",
+        minutes=10,
+    )

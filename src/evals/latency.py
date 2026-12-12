@@ -42,7 +42,14 @@ def summarize(run_directory):
                                        ("input_to_verified", "input_ready", "effect_verified"),
                                        ("input_to_node_result", "input_ready", "node_result_observed"),
                                        ("vad_to_playback_proxy", "vad_end_proxy", "playback_requested"),
-                                       ("vad_to_tts_driver_proxy", "vad_end_proxy", "tts_driver_started")):
+                                       ("vad_to_tts_driver_proxy", "vad_end_proxy", "tts_driver_started"),
+                                       # R3.C: tách chờ trước tổng hợp, tổng hợp đoạn đầu và
+                                       # phát; first_audio_ready là file/PCM đoạn đầu đã có,
+                                       # không phải âm thanh tới tai.
+                                       ("response_to_synthesis_start", "response_ready", "tts_synthesis_started"),
+                                       ("first_chunk_synthesis", "tts_synthesis_started", "first_audio_ready"),
+                                       ("first_audio_to_playback", "first_audio_ready", "playback_requested"),
+                                       ("response_to_playback_proxy", "response_ready", "playback_requested")):
                 if first in events and last in events and events[last] >= events[first]:
                     groups[(group[0], phase, *group[2:])].append((events[last] - events[first], attrs.get("alice.outcome", "unknown")))
     summaries = []

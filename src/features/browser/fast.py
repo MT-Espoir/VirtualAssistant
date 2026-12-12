@@ -4,6 +4,7 @@ import re
 
 from features.system.fast import VOL_DOWN, VOL_UP
 from utils.text_norm import norm
+from voice.fast_commands import is_simple_fast_clause
 
 MEDIA_CONTEXT = ("video", "youtube", "nhac", "clip", "phim", "bai hat", "bai nhac")
 
@@ -30,11 +31,15 @@ def match_media_volume(text):
         return None                     # âm lượng máy -> features/system/fast.py
     num = re.search(r"\d+", t)
     if num:
-        return "browser_media_control", {"action": "set_volume", "value": int(num.group())}
-    if any(w in t for w in VOL_UP):
-        return "browser_media_control", {"action": "adjust_volume", "value": 10}
-    if any(w in t for w in VOL_DOWN):
-        return "browser_media_control", {"action": "adjust_volume", "value": -10}
+        if is_simple_fast_clause(text, ("am luong", "volume", *_VOL_CONTEXT)):
+            return "browser_media_control", {"action": "set_volume", "value": int(num.group())}
+        return None
+    for words, delta in ((VOL_UP, 10), (VOL_DOWN, -10)):
+        hit = [w for w in words if w in t]
+        if hit:
+            if is_simple_fast_clause(text, ("am luong", "volume", *_VOL_CONTEXT, *hit)):
+                return "browser_media_control", {"action": "adjust_volume", "value": delta}
+            return None
     return None
 
 
@@ -45,8 +50,11 @@ def match_media(text):
         return None
     has_context = any(c in t for c in MEDIA_CONTEXT)
     for kws, action, needs_context in _MEDIA_RULES:
-        if any(k in t for k in kws) and (has_context or not needs_context):
-            return "browser_media_control", {"action": action}
+        hit = [k for k in kws if k in t]
+        if hit and (has_context or not needs_context):
+            if is_simple_fast_clause(text, (*MEDIA_CONTEXT, *hit)):
+                return "browser_media_control", {"action": action}
+            return None
     return None
 
 

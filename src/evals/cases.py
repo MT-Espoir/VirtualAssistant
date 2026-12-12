@@ -145,11 +145,11 @@ COVERAGE_CASES = [
      "expect": ["open_search_result"], "case": "web"},
 
     # schedule / browser / screen
-    {"id": "cov-cancel-reminder", "text": "huỷ lịch nhắc họp lúc 3 giờ chiều",
+    {"id": "cov-cancel-reminder", "text": "huỷ lịch nhắc mã rem-12 giúp tôi",
      "expect": ["cancel_reminder"], "case": "schedule"},
     {"id": "cov-smart-schedule", "text": "dời lịch đi cà phê sang chiều thứ Sáu tuần sau",
      "expect": ["smart_schedule"], "case": "schedule"},
-    {"id": "cov-close-tab", "text": "đóng tab trình duyệt hiện tại",
+    {"id": "cov-close-tab", "text": "đóng tab facebook trên chrome giúp tôi",
      "expect": ["browser_close_tab"], "case": "browser"},
     {"id": "cov-reuse-tab", "text": "mở GitHub, nếu đã có tab thì dùng lại tab đó",
      "expect": ["browser_open_or_reuse"], "case": "browser"},
@@ -175,7 +175,7 @@ COVERAGE_CASES = [
     # pim / danh bạ
     {"id": "cov-save-contact", "text": "lưu số điện thoại của An là 0901234567",
      "expect": ["save_contact"], "case": "pim"},
-    {"id": "cov-find-contact", "text": "tìm số điện thoại của An",
+    {"id": "cov-find-contact", "text": "tìm địa chỉ email của An trong danh bạ",
      "expect": ["find_contact"], "case": "pim"},
     {"id": "cov-list-contacts", "text": "liệt kê danh bạ của tôi",
      "expect": ["list_contacts"], "case": "pim"},
