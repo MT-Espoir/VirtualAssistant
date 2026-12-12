@@ -12,8 +12,8 @@ import tkinter as tk
 from tkinter import messagebox
 from pathlib import Path
 
-from features.salm.presenter import (CARE_PULSE_TICK_MS, care_opacity,
-                                     care_progress_steps)
+from utils.attention import (CARE_PULSE_TICK_MS, care_opacity,
+                             care_progress_steps)
 from ui.avatar_face import BLINK_FRAME, blink_frame, frame_spec
 from ui.scale import ContinuousScale
 from ui.control_panel import ControlPanelHost
@@ -89,6 +89,7 @@ class AvatarWindow(ControlPanelHost):
         # không dùng tới tính năng đó thì không phải trả chi phí dựng cửa sổ nào.
         self._panels = {}
         self._visible_panels = set()
+        self._pending_panels = set()
         # Scale HUD sống ở host thay vì từng panel: lệnh vẫn có hiệu lực khi chưa panel
         # nào mở, và mọi panel mở sau đó nhận đúng cùng một tỷ lệ liên tục.
         self._hud_scale = ContinuousScale()
@@ -337,6 +338,8 @@ class AvatarWindow(ControlPanelHost):
         Panel hỏng KHÔNG được nuốt mất việc xác nhận: người dùng vẫn nói được 'có'/'không'
         vì đường xác nhận bằng giọng nằm ở agent, không nằm ở đây.
         """
+        if hasattr(self, "_pending_panels"):
+            self._pending_panels.discard("draft")
         try:
             from ui.panels import pending_blocks, pending_title
             # Đóng panel = KHÔNG gửi. Im lặng đóng rồi vẫn gửi là cái bẫy tệ nhất.
@@ -414,6 +417,8 @@ class AvatarWindow(ControlPanelHost):
 
     def _show_activity(self, payload):
         """Mở Activity Insights; analytics chỉ đọc, preference đổi qua callback service."""
+        if hasattr(self, "_pending_panels"):
+            self._pending_panels.discard("activity")
         try:
             from ui.panels import activity_insights_blocks
             self._activity_payload = dict(payload or {})
@@ -444,12 +449,21 @@ class AvatarWindow(ControlPanelHost):
             return
         if self.on_activity_action is None:
             return
+        pending = getattr(self, "_pending_panels", None)
+        if pending is not None and "activity" in pending:
+            return
         request = dict(action)
         request["period"] = self._activity_payload.get("period", "7_days")
         request["view"] = self._activity_payload.get("view", "overview")
+        if pending is not None:
+            pending.add("activity")
         updated = self.on_activity_action(request)
-        if updated:
+        if isinstance(updated, dict) and updated:
+            if pending is not None:
+                pending.discard("activity")
             self._show_activity(updated)
+        elif updated is False and pending is not None:
+            pending.discard("activity")
 
     def _toggle_schedule_hud(self):
         panel = self._panels.get("schedule")
@@ -458,11 +472,13 @@ class AvatarWindow(ControlPanelHost):
             return
         if self.on_schedule_action is not None:
             updated = self.on_schedule_action({"action": "refresh"})
-            if updated:
+            if isinstance(updated, dict) and updated:
                 self._show_schedule_hud(updated)
 
     def _show_schedule_hud(self, payload):
         """Mở/cập nhật HUD Lịch trình, Timeline & Tasklist."""
+        if hasattr(self, "_pending_panels"):
+            self._pending_panels.discard("schedule")
         try:
             if isinstance(payload, dict) and payload.get("action") == "hide":
                 panel = self._panels.get("schedule")
@@ -546,14 +562,48 @@ class AvatarWindow(ControlPanelHost):
     def _schedule_panel_pick(self, action):
         if not isinstance(action, dict) or self.on_schedule_action is None:
             return
+        pending = getattr(self, "_pending_panels", None)
+        if pending is not None and "schedule" in pending:
+            return
+        payload = dict(action)
+        act_name = payload.get("action")
+        if act_name in ("cancel_item", "open_edit_time", "open_create"):
+            cbs = self._schedule_dialog_callbacks()
+            detail = (getattr(self, "_schedule_payload", {}) or {}).get("detail") or {}
+            if act_name == "cancel_item":
+                if not cbs["confirm_cancel"](detail.get("title") or payload.get("title") or ""):
+                    return
+                payload["_confirmed"] = True
+            elif act_name == "open_edit_time":
+                edited = cbs["prompt_edit_time"](detail)
+                if not edited:
+                    return
+                payload["_edited"] = edited
+            elif act_name == "open_create":
+                from datetime import date as _date
+                raw_date = (getattr(self, "_schedule_payload", {}) or {}).get("target_date")
+                try:
+                    default_date = _date.fromisoformat(raw_date) if raw_date else _date.today()
+                except ValueError:
+                    default_date = _date.today()
+                created = cbs["prompt_create"](default_date)
+                if not created:
+                    return
+                payload["_created"] = created
+        if pending is not None:
+            pending.add("schedule")
         try:
             updated = self.on_schedule_action(
-                action, dialog_callbacks=self._schedule_dialog_callbacks()
+                payload, dialog_callbacks=self._schedule_dialog_callbacks()
             )
         except TypeError:
-            updated = self.on_schedule_action(action)
-        if updated:
+            updated = self.on_schedule_action(payload)
+        if isinstance(updated, dict) and updated:
+            if pending is not None:
+                pending.discard("schedule")
             self._show_schedule_hud(updated)
+        elif updated is False and pending is not None:
+            pending.discard("schedule")
 
     def set(self, state=None, emotion=None, text=None):
         if state:

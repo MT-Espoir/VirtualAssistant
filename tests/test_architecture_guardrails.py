@@ -38,17 +38,17 @@ LOC_LIMITS = {
     "src/scheduler/store.py": 570,         # PR-0.2: v2 reminders DND columns
     "src/components/personality/personality_learner.py": 565,
     "src/scheduler/reminders.py": 627,     # PR-0.2: CAS mark_fired & DND backoff
-    "src/scheduler/hud_controller.py": 729,
+    "src/scheduler/hud_controller.py": 734,
     "src/ui/hud.py": 742,
     "src/features/salm/runtime.py": 746,
-    "src/ui/avatar.py": 754,
+    "src/ui/avatar.py": 804,               # PR-1.3: modal dialog capture + pending debounce
     "src/voice/speech_synthesizer.py": 808,
     "src/scheduler/llm_adapter.py": 939,
     "src/persistence/database.py": 1187,   # PR-0.4: F02 schema v5 salm_session_daily
     "src/agent/agent.py": 1159,            # PR-0.3: scheduled_do isolation
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
     "src/scheduler/service.py": 1923,
-    "src/app.py": 2274,                    # PR-0.2/0.3: DND & scheduled_do wiring
+    "src/app.py": 2096,                    # PR-1.1/1.2/1.3: extracted audio/attention + UiCommandQueue
 }
 
 # Legacy cross-layer imports present at GĐ 0 start (pair-based, cleared in GĐ 1-2).
@@ -60,7 +60,6 @@ IMPORT_ALLOWLIST = {
     ("agent.agent", "features.iot.fast"),
     ("agent.agent", "scheduler.alice_bridge"),
     ("agent.agent", "scheduler.llm_contract"),
-    ("ui.avatar", "features.salm.presenter"),
 }
 
 _LAYER_BLACKLIST = {
@@ -78,6 +77,17 @@ _ALLOWED_SQLITE_CONNECT = {
     "src/features/iot/storage.py",
     "src/features/camera/call_budget.py",
 }
+
+_ALLOWED_RUNTIME_FILES = {
+    "__init__.py",
+    "turn.py",
+    "audio.py",
+    "attention.py",
+    "ui_commands.py",
+    "lifecycle.py",
+}
+_ABSTRACT_SUFFIX_RE = re.compile(r".*(Bus|Runner|Registry|Gate|Hook|Projector)$")
+_LEGACY_ABSTRACT_ALLOWLIST = {("src/evals/harness.py", "RecordingRegistry")}
 
 _ALLOWED_ATTENTION_KINDS = {
     "scheduled_reminder",
@@ -266,3 +276,192 @@ def test_dry_single_source_of_truth_and_no_untracked_xfail():
                 if not reason_ok:
                     bad_xfail.append(f"{_rel(path)}:{node.lineno}")
     assert not bad_xfail, "Untracked xfail without ADR-xx reason:\n" + "\n".join(bad_xfail)
+
+
+def _body_lines(fn: ast.AST) -> int:
+    body = list(getattr(fn, "body", []) or [])
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return 0
+    end = getattr(fn, "end_lineno", body[-1].end_lineno or body[-1].lineno)
+    return max(0, end - body[0].lineno + 1)
+
+
+def _max_nesting(node: ast.AST, depth: int = 0) -> int:
+    best = depth
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
+            best = max(best, _max_nesting(child, depth + 1))
+            if isinstance(child, ast.If):
+                cur = child
+                while len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                    cur = cur.orelse[0]
+                    best = max(best, _max_nesting(cur, depth + 1))
+        else:
+            best = max(best, _max_nesting(child, depth))
+    return best
+
+
+def _arg_count(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    args = fn.args
+    pos = list(args.posonlyargs) + list(args.args)
+    if pos and pos[0].arg in ("self", "cls"):
+        pos = pos[1:]
+    return len(pos) + len(args.kwonlyargs) + (1 if args.vararg else 0) + (1 if args.kwarg else 0)
+
+
+def _call_name(node: ast.Call) -> str:
+    return ast.unparse(node.func)
+
+
+def _has_positive_const_kw_or_arg(node: ast.Call, kw_name: str, arg_idx: int) -> bool:
+    for kw in node.keywords:
+        if kw.arg == kw_name:
+            return not (isinstance(kw.value, ast.Constant) and (kw.value.value is None or kw.value.value == 0))
+    if len(node.args) > arg_idx:
+        arg = node.args[arg_idx]
+        return not (isinstance(arg, ast.Constant) and (arg.value is None or arg.value == 0))
+    return False
+
+
+def test_yagni_runtime_budget_and_no_single_use_abstractions():
+    rt_dir = SRC_DIR / "runtime"
+    if rt_dir.exists():
+        found = {p.name for p in rt_dir.glob("*.py")}
+        assert found <= _ALLOWED_RUNTIME_FILES, f"Unexpected runtime files: {found - _ALLOWED_RUNTIME_FILES}"
+
+    all_src = [(p, p.read_text(encoding="utf-8")) for p in _iter_py(SRC_DIR, skip_legacy=True)]
+    violations = []
+    for path, text in all_src:
+        rel = _rel(path)
+        tree = ast.parse(text, filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            if (rel, node.name) in _LEGACY_ABSTRACT_ALLOWLIST:
+                continue
+            bases = {ast.unparse(b).split(".")[-1] for b in node.bases}
+            is_abs = bool(bases & {"Protocol", "ABC"}) or bool(_ABSTRACT_SUFFIX_RE.match(node.name))
+            if not is_abs:
+                continue
+            pat = re.compile(rf"\b{re.escape(node.name)}\b")
+            users = {_rel(p2) for p2, t2 in all_src if _rel(p2) != rel and pat.search(t2)}
+            if len(users) < 2:
+                violations.append(f"{rel}:{node.lineno} class {node.name} has {len(users)} external file user(s)")
+    assert not violations, "Single-use abstractions:\n" + "\n".join(violations)
+
+
+def test_yagni_thread_queue_and_no_busy_sleep():
+    targets = []
+    rt_dir = SRC_DIR / "runtime"
+    if rt_dir.exists():
+        targets.extend(_iter_py(rt_dir))
+    events_py = SRC_DIR / "utils" / "events.py"
+    if events_py.exists():
+        targets.append(events_py)
+
+    runtime_threads = 0
+    violations = []
+    for path in targets:
+        rel = _rel(path)
+        in_runtime = rel.startswith("src/runtime/")
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.While):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and _call_name(sub) in ("time.sleep", "sleep"):
+                        violations.append(f"{rel}:{sub.lineno} busy sleep in while")
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and _call_name(sub) in ("threading.Thread", "Thread"):
+                        violations.append(f"{rel}:{sub.lineno} Thread created in loop")
+            if isinstance(node, ast.Call):
+                cname = _call_name(node)
+                if cname in ("threading.Thread", "Thread") and in_runtime:
+                    runtime_threads += 1
+                elif cname in ("ThreadPoolExecutor", "concurrent.futures.ThreadPoolExecutor", "threading.Timer"):
+                    violations.append(f"{rel}:{node.lineno} forbidden {cname}")
+                elif cname in ("queue.SimpleQueue", "SimpleQueue"):
+                    violations.append(f"{rel}:{node.lineno} forbidden SimpleQueue")
+                elif cname in ("queue.Queue", "Queue") and not _has_positive_const_kw_or_arg(node, "maxsize", 0):
+                    violations.append(f"{rel}:{node.lineno} unbounded Queue()")
+                elif cname in ("collections.deque", "deque") and not _has_positive_const_kw_or_arg(node, "maxlen", 1):
+                    violations.append(f"{rel}:{node.lineno} unbounded deque()")
+    assert runtime_threads <= 4, f"src/runtime/ thread count {runtime_threads} exceeds budget 4"
+    assert not violations, "Concurrency/queue/sleep violations:\n" + "\n".join(violations)
+
+
+def test_kiss_function_complexity_budget():
+    targets = []
+    rt_dir = SRC_DIR / "runtime"
+    if rt_dir.exists():
+        targets.extend(_iter_py(rt_dir))
+    gw = SRC_DIR / "llm" / "gateway.py"
+    if gw.exists():
+        targets.append(gw)
+
+    violations = []
+    for path in targets:
+        rel = _rel(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                bl = _body_lines(node)
+                nst = _max_nesting(node)
+                ac = _arg_count(node)
+                if bl > 80:
+                    violations.append(f"{rel}:{node.lineno} {node.name} body_lines={bl} > 80")
+                if nst > 3:
+                    violations.append(f"{rel}:{node.lineno} {node.name} max_nesting={nst} > 3")
+                if ac > 6:
+                    violations.append(f"{rel}:{node.lineno} {node.name} arg_count={ac} > 6")
+    assert not violations, "Function complexity budget exceeded:\n" + "\n".join(violations)
+
+
+def test_kiss_shallow_inheritance_and_indirection():
+    rt_dir = SRC_DIR / "runtime"
+    if not rt_dir.exists():
+        return
+    classes = {}
+    trees = []
+    for path in _iter_py(rt_dir):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        trees.append((_rel(path), tree))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes[node.name] = [ast.unparse(b).split(".")[-1] for b in node.bases]
+
+    def _depth(name, seen=()):
+        if name in seen:
+            return 99
+        bases = [b for b in classes.get(name, []) if b != "object"]
+        if not bases:
+            return 0
+        return 1 + max((_depth(b, (*seen, name)) if b in classes else 0) for b in bases)
+
+    violations = []
+    for rel, tree in trees:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            if _depth(node.name) > 2:
+                violations.append(f"{rel}:{node.lineno} class {node.name} inheritance depth > 2")
+            methods = [m for m in node.body if isinstance(m, ast.FunctionDef) and m.name != "__init__"]
+            if methods and all(
+                len(m.body) == 1
+                and isinstance(m.body[0], ast.Return)
+                and isinstance(m.body[0].value, ast.Call)
+                and isinstance(m.body[0].value.func, ast.Attribute)
+                and m.body[0].value.func.attr == m.name
+                for m in methods
+            ):
+                violations.append(f"{rel}:{node.lineno} class {node.name} is a 1-1 proxy")
+    assert not violations, "Inheritance/indirection violations:\n" + "\n".join(violations)

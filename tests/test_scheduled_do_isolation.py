@@ -9,7 +9,8 @@ from unittest.mock import MagicMock
 import app as alice_app
 from agent.agent import Agent
 from agent.tools import Tool, ToolRegistry, is_current_turn_tainted
-from features.salm.intervention import InterventionGate, ProactiveDispatcher
+from features.salm.intervention import InterventionGate
+from runtime.attention import AttentionDispatcher
 from llm.client import AssistantTurn, ToolCall
 from services.scheduler import ReminderScheduler
 from utils.events import AssistantBus
@@ -163,7 +164,7 @@ def test_clean_scheduled_do_executes_via_run_scheduled():
         AssistantTurn(text="Tôi đã mở YouTube."),
     ], reg)
     bus = AssistantBus()
-    dispatcher = ProactiveDispatcher(InterventionGate())
+    dispatcher = AttentionDispatcher(InterventionGate())
     dispatcher.start()
     try:
         res = alice_app._run_scheduled(

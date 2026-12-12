@@ -30,11 +30,11 @@ from features.browser.tools import FAST_MEDIA_READBACK_S
 from features.iot.fast import describe_ac_result, describe_automation_result
 from features.registry import build_registry
 from features.places.service import PlacesService
-from features.salm import InterventionGate, ProactiveDispatcher, SalmRuntime
+from features.salm import InterventionGate, SalmRuntime
 from features.salm.app_identity import display_app_name
 from features.salm.care_style import match_care_style_command
 from features.salm.late_night import match_late_night_command
-from features.salm.intervention import Intervention
+from utils.attention import Intervention
 from features.salm.welcome import (STARTUP_GREETING_TEXT, WelcomeDialogue,
                                    welcome_fallback)
 from services.location import LocationStore
@@ -53,8 +53,22 @@ from actions.system.system_control import read_brightness
 from services.mcp_bridge import MCPClient
 from llm.client import build_default_llm_client
 from utils.events import AssistantBus
-from voice.wake_word import (in_follow_up_window, match_wake_word, parse_wake_words,
-                             wake_words_not_in)
+from runtime.attention import AttentionDispatcher
+from runtime.ui_commands import UiCommand, UiCommandQueue
+from runtime.audio import (
+    BARGE_IN_LISTEN_SECONDS,
+    NO_INPUT as _NO_INPUT,
+    SPEAK_BUFFER_FLUSH_MAX_S,
+    AudioChannelArbiter,
+    AudioIO,
+    flush_mic_after_speaking as _flush_mic_after_speaking,
+    listen_voice as _runtime_listen_voice,
+    read_next_input as _runtime_read_next_input,
+    reply_and_idle as _runtime_reply_and_idle,
+    say as _runtime_say,
+    speak_and_watch as _runtime_speak_and_watch,
+)
+from voice.wake_word import in_follow_up_window, match_wake_word, parse_wake_words
 from voice.recovery import VoiceUtterance, assess_voice_utterance, voice_unsure, with_text
 from agent.agent import CONFIRMATION_TTL_S
 from features import fast as feature_fast
@@ -79,60 +93,35 @@ from utils.telemetry import annotate, mark, measure, measured
 from utils.text_norm import norm as _norm_text
 
 logger = get_logger(__name__)
-_NO_INPUT = object()
 MAX_INPUT_FAILS = 5
-# Chỉ là trần số mẫu ĐÃ buffer được phép dọn, không phải thời gian chờ mù.
-SPEAK_BUFFER_FLUSH_MAX_S = 5.0
 STARTUP_GREETING_VOICE_TIMEOUT_S = 90.0
+_VoiceTurnCoordinator = AudioChannelArbiter
 
 
-class _VoiceTurnCoordinator:
-    """Nhường mic cho TTS chủ động mà không để hai luồng tự nghe/đè lên nhau."""
+def _say(synth, bus, text, emotion, proactive=False):
+    return _runtime_say(synth, bus, text, emotion, proactive, mark_fn=mark)
 
-    def __init__(self):
-        self._turn = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._proactive_requested = threading.Event()
-        self._user_input_at = None
-        self._cancelled = set()
 
-    def next_input(self, producer):
-        """Chạy một lượt nghe; request TTS đã tới sẽ được ưu tiên ở biên lượt."""
-        while True:
-            while self._proactive_requested.is_set():
-                time.sleep(0.02)
-            with self._turn:
-                if self._proactive_requested.is_set():
-                    continue
-                value = producer()
-                if value is not None and value is not _NO_INPUT and bool(value):
-                    with self._state_lock:
-                        self._user_input_at = time.monotonic()
-                return value
+def _reply_and_idle(synth, bus, voice_io, text, emotion="happy"):
+    return _runtime_reply_and_idle(synth, bus, voice_io, text, emotion, mark_fn=mark)
 
-    def present(self, token, callback):
-        """Chờ lượt nghe hiện tại xong; nếu người dùng vừa nói thì nhường và bỏ cue."""
-        self._proactive_requested.set()
-        try:
-            with self._turn:
-                with self._state_lock:
-                    if token in self._cancelled:
-                        return False
-                    if (self._user_input_at is not None
-                            and time.monotonic() - self._user_input_at <= 2.0):
-                        return False
-                callback()
-                return True
-        finally:
-            with self._state_lock:
-                self._cancelled.discard(token)
-            self._proactive_requested.clear()
 
-    def cancel(self, token, callback=None):
-        with self._state_lock:
-            self._cancelled.add(token)
-        if callback is not None:
-            callback()
+def _listen_voice(recorder, recognizer, bus):
+    res = _runtime_listen_voice(recorder, recognizer, bus, mark_fn=mark)
+    return _NO_INPUT if res is _NO_INPUT else res
+
+
+def _next_input(voice_io, bus):
+    return _runtime_read_next_input(voice_io, bus, no_input=_NO_INPUT, mark_fn=mark)
+
+
+def _speak_and_watch(synth, bus, text, emotion, voice_io, wake_words):
+    return _runtime_speak_and_watch(
+        AudioIO(synth=synth, bus=bus, voice_io=voice_io, wake_words=wake_words),
+        text,
+        emotion,
+        mark_fn=mark,
+    )
 
 def _make_task_sink(database):
     """Sink outcome hợp đồng R1 (R1.4), hoặc None khi tắt / không có SQLite.
@@ -202,188 +191,6 @@ def _make_voice_input():
         if config.INPUT_MODE == "voice":
             raise
         logger.warning("Không dùng được micro (%s) — chuyển sang gõ phím.", e)
-        return None
-
-
-def _emit_tts_input(bus, text, emotion, proactive=False, mode="sync"):
-    """Log exact speech input on one line so blank lines remain visible as escapes."""
-    raw_text = str(text or "")
-    visible = (raw_text.replace("\\", "\\\\").replace("\r", "\\r")
-               .replace("\n", "\\n").replace("\t", "\\t"))
-    bus.emit_debug("assistant", f"Văn bản đưa vào TTS: {visible}",
-                   {"event_code": "tts_input", "emotion": emotion, "proactive": proactive,
-                    "mode": mode,
-                    "characters": len(raw_text),
-                    "line_breaks": raw_text.count("\n"),
-                    "blank_line_boundaries": len(re.findall(
-                        r"(?:\r?\n)[ \t]*(?:\r?\n)", raw_text))})
-    return raw_text
-
-
-def _say(synth, bus, text, emotion, proactive=False):
-    """Phát trạng thái 'speaking' rồi NÓI ĐỒNG BỘ — chặn tới khi phát xong.
-
-    Đây là chốt chặn half-duplex: vì hàm chạy trong chính thread của vòng nghe và
-    speak_sync() chặn tới khi loa im, mic sẽ KHÔNG mở lại giữa lúc AI đang nói —
-    loại bỏ vòng vọng âm (AI tự nghe lại giọng mình rồi tự trả lời).
-    """
-    mark("response_ready")
-    raw_text = _emit_tts_input(bus, text, emotion, proactive, mode="sync")
-    bus.emit(state="speaking", emotion=emotion, text=text, proactive=proactive)
-    if synth:
-        started = time.perf_counter()
-        try:
-            synth.speak_sync(text)     # chặn tới khi phát xong
-        except Exception as e:
-            logger.error("Lỗi khi phát giọng nói: %s", e)
-        finally:
-            bus.emit_debug(
-                "assistant", "TTS hoàn tất",
-                {"duration_ms": round((time.perf_counter() - started) * 1000, 1),
-                 "characters": len(raw_text), "mode": "sync",
-                 "interrupted": False}, level="SUCCESS")
-
-
-def _reply_and_idle(synth, bus, voice_io, text, emotion="happy"):
-    """Nói MỘT câu xen giữa vòng lặp (hỏi lại, đổi chế độ, xác nhận...) rồi mở lại vòng
-    nghe. Trả về mốc nói xong — chính là lúc CỬA SỔ NỐI LỜI bắt đầu tính.
-
-    Bốn chỗ trong `_assistant_loop` từng lặp y hệt ba dòng này; gom lại để mốc thời gian
-    ấy không thể quên ở một nhánh nào (quên = lượt sau lại đòi gọi tên).
-    """
-    _say(synth, bus, text, emotion)
-    if voice_io:
-        _flush_mic_after_speaking(voice_io[0])
-    bus.emit(state="idle")
-    return time.monotonic()
-
-
-def _flush_mic_after_speaking(recorder):
-    """Bỏ audio TTS đã tồn đọng nhưng không tạo thêm khoảng mù sau khi nói xong."""
-    recorder.discard_buffered(SPEAK_BUFFER_FLUSH_MAX_S)
-    recorder.reset()
-
-
-# Mỗi lượt nghe khi AI đang nói chỉ kéo dài ngần này (giây) rồi kiểm lại xem TTS còn chạy
-# không. Khai báo bằng GIÂY chứ không phải số chunk vì số chunk đổi nghĩa theo sample rate.
-BARGE_IN_LISTEN_SECONDS = 1.6
-
-
-def _tts_active(synth):
-    """TTS còn đang phát (đang nói hoặc còn câu trong hàng đợi)."""
-    try:
-        return synth.is_speaking or not synth.voice_queue.empty()
-    except Exception:
-        return False
-
-
-def _speak_and_watch(synth, bus, text, emotion, voice_io, wake_words):
-    """Nói KHÔNG chặn, đồng thời nghe wake word để NGẮT LỜI (barge-in nhẹ, không AEC).
-
-    Trả câu lệnh mới (phần sau wake word) nếu người dùng ngắt lời; None nếu nói xong
-    bình thường. Vì không có AEC, mic vẫn nghe cả giọng TTS — nên loại các wake word
-    có trong chính câu trả lời (tránh AI tự ngắt lời mình khi đọc trúng từ khoá).
-    """
-    mark("response_ready")
-    recorder, recognizer = voice_io
-    raw_text = _emit_tts_input(bus, text, emotion, mode="async_barge_in")
-    bus.emit(state="speaking", emotion=emotion, text=text)
-
-    bargein_words = wake_words_not_in(text, wake_words)   # bỏ từ khoá trùng câu trả lời
-    started = time.perf_counter()
-    interrupted = False
-
-    try:
-        synth.speak(text)                                 # phát bất đồng bộ
-        while _tts_active(synth):
-            audio = recorder.listen_once(
-                max_seconds=BARGE_IN_LISTEN_SECONDS,
-                start_timeout_s=BARGE_IN_LISTEN_SECONDS)
-            recorder.reset()
-            active = _tts_active(synth)
-            # Audio thu đúng lúc TTS kết thúc vẫn phải được nhận dạng; bản cũ break trước
-            # bước này nên nuốt trọn wake word/câu lệnh của người dùng.
-            if audio is not None and bargein_words:
-                heard = recognizer.recognize_speech_from_data(audio)
-                if heard:
-                    matched, remainder = match_wake_word(heard, bargein_words)
-                    if matched:
-                        interrupted = active
-                        if active:
-                            synth.stop()                 # ngắt lời AI ngay
-                        print(f"⏸ Ngắt lời (barge-in): {heard}")
-                        return remainder or None
-            if not active:
-                break
-    except Exception as e:
-        logger.error("Lỗi khi nghe ngắt lời: %s", e)
-    finally:
-        bus.emit_debug(
-            "assistant", "TTS hoàn tất",
-            {"duration_ms": round((time.perf_counter() - started) * 1000, 1),
-             "characters": len(raw_text), "mode": "async_barge_in",
-             "interrupted": interrupted}, level="SUCCESS")
-    return None
-
-
-def _listen_voice(recorder, recognizer, bus):
-    """Ghi một lượt nói và nhận dạng.
-
-    Trả về câu đã nghe, hoặc _NO_INPUT nếu lượt này không nghe được gì (phải
-    nghe tiếp, KHÔNG phải tín hiệu thoát).
-    """
-    bus.emit(state="listening", text="Đang lắng nghe...")
-    print("\n--- Đang lắng nghe... ---")
-    audio_data = recorder.listen_once()
-    recorder.reset()
-    if audio_data is None:
-        print("Không phát hiện giọng nói.")
-        return _NO_INPUT
-
-    # VAD software estimate, not an acoustic measurement. Never persist PCM.
-    capture = getattr(recorder, "last_capture", None)
-    if getattr(capture, "ended_by_silence", False):
-        mark("vad_end_proxy", seconds_ago=getattr(capture, "trailing_silence_seconds", 0.0))
-
-    text = recognizer.recognize_speech_from_data(audio_data)
-    if not text:
-        print("Không nghe rõ, vui lòng thử lại.")
-        return _NO_INPUT
-    mark("input_ready")
-    result = getattr(recognizer, "last_result", None)
-    capture = getattr(recorder, "last_capture", None)
-    capture_data = (capture.to_dict() if hasattr(capture, "to_dict") else {})
-    utterance = VoiceUtterance(
-        text,
-        confidence=getattr(result, "confidence", None),
-        alternatives=getattr(result, "alternatives", (text,)),
-        capture=capture_data,
-        engine=getattr(result, "engine", getattr(recognizer, "engine", None)))
-    print(f"🎤 Đã nghe: {text}")
-    bus.emit_debug(
-        "voice", f"Người dùng: {text}",
-        {"source": "microphone", "stt_engine": utterance.engine,
-         "stt_confidence": utterance.confidence,
-         "alternative_count": len(utterance.alternatives),
-         "capture": utterance.capture})
-    return utterance
-
-
-def _next_input(voice_io, bus):
-    """Lấy câu tiếp theo từ micro (nếu có) hoặc bàn phím.
-
-    Trả về None CHỈ khi người dùng muốn thoát (EOF/Ctrl+C); _NO_INPUT khi lượt
-    này không có gì để xử lý nhưng vẫn tiếp tục.
-    """
-    if voice_io:
-        recorder, recognizer = voice_io
-        return _listen_voice(recorder, recognizer, bus)
-    try:
-        text = input("Bạn: ").strip()
-        if text:
-            bus.emit_debug("voice", f"Người dùng: {text}", {"source": "keyboard"})
-        return text
-    except (EOFError, KeyboardInterrupt):
         return None
 
 
@@ -1333,11 +1140,12 @@ def _submit_proactive_speech(dispatcher, synth, bus, text, emotion, kind,
         if cb is not None:
             cb(*args)
 
-    def present():
+    def present(resolved=None):
         if cancelled.is_set() or _global_proactive_blocked(dispatcher):
             finish_once(on_drop, "dnd")
             return
-        resolved = text() if callable(text) else text
+        if resolved is None:
+            resolved = text() if callable(text) else text
         if cancelled.is_set() or _global_proactive_blocked(dispatcher):
             finish_once(on_drop, "dnd")
             return
@@ -1351,8 +1159,10 @@ def _submit_proactive_speech(dispatcher, synth, bus, text, emotion, kind,
             synth.stop()
 
     accepted = bool(dispatcher.submit(Intervention(
-        kind=kind, scope="global", present=present, cancel=cancel,
-        on_drop=lambda: finish_once(on_drop, "dnd"),
+        kind=kind, present=present, cancel=cancel,
+        prepare=(text if callable(text) else None),
+        valid_if=lambda: not cancelled.is_set() and not _global_proactive_blocked(dispatcher),
+        on_drop=lambda reason="dnd": finish_once(on_drop, reason),
     )))
     if not accepted:
         finish_once(on_drop, "dnd")
@@ -1553,7 +1363,12 @@ def main():
         mood = MoodState(baseline_valence=persona.baseline_valence(),
                          baseline_arousal=persona.baseline_arousal())
     synth = _make_speaker()
-    voice_turn = _VoiceTurnCoordinator()
+    intervention_gate = InterventionGate(salm_enabled=config.SALM_ENABLED)
+    bus.subscribe_state(intervention_gate.set_assistant_state)
+    voice_turn = AudioChannelArbiter(
+        on_state_change=lambda listening, _speaking: intervention_gate.set_listening(listening),
+        no_input=_NO_INPUT,
+    )
     app_closing = threading.Event()
     camera = None
     welcome_dialogue = WelcomeDialogue(
@@ -1587,12 +1402,7 @@ def main():
             proactive_text_provider=(persona.proactive_text if persona is not None else None),
             debug=emit_debug_if_enabled)
 
-    # Mọi output KHÔNG do người dùng vừa yêu cầu đều đi qua đúng một cổng. Trạng thái
-    # thinking/speaking của luồng trực tiếp đóng cổng; event do dispatcher tự phát được
-    # đánh dấu proactive để không tự triệt tiêu chính mình.
-    intervention_gate = InterventionGate(salm_enabled=config.SALM_ENABLED)
-    bus.subscribe_state(intervention_gate.set_assistant_state)
-    proactive_dispatcher = ProactiveDispatcher(intervention_gate)
+    proactive_dispatcher = AttentionDispatcher(intervention_gate, audio=voice_turn)
     proactive_dispatcher.start()
 
     scheduler = ReminderScheduler()      # notify + start() đặt SAU khi có agent (lịch 'do' cần agent)
@@ -1647,13 +1457,15 @@ def main():
                     camera.visual_input_active() and
                     return_coordinator.camera_request_current(request))
 
-        def deliver():
+        def prepare():
             if not eligible():
                 report("Camera welcome dropped", "stale_or_cancelled")
-                return
-            text = (camera_welcome_dialogue.generate(request, is_allowed=eligible)
+                return None
+            return (camera_welcome_dialogue.generate(request, is_allowed=eligible)
                     if camera_welcome_dialogue is not None else
                     welcome_fallback("return", profile.get_address_form()))
+
+        def deliver(text):
             if not text or not eligible():
                 report("Camera welcome output dropped", "stale_cancelled_or_duplicate")
                 return
@@ -1661,28 +1473,28 @@ def main():
             _say(synth, bus, text, "happy", proactive=True)
             bus.emit(state="idle", proactive=True)
 
-        def present():
+        def present(text=None):
             if not eligible():
                 report("Camera welcome dropped", "stale_or_cancelled")
                 return
             if voice_io:
-                if not voice_turn.present(token, deliver):
+                if not voice_turn.present(token, lambda: deliver(text)):
                     report("Camera welcome dropped", "user_input_priority")
             else:
-                deliver()
+                deliver(text)
 
         def cancel():
             cancelled.set()
             if synth is not None:
                 synth.stop()
 
-        def drop():
+        def drop(reason="dispatcher_gate"):
             cancelled.set()
-            report("Camera welcome dropped", "dispatcher_gate")
+            report("Camera welcome dropped", reason)
 
         submitted = proactive_dispatcher.submit(Intervention(
-            kind="camera_welcome_back", scope="global", present=present,
-            cancel=cancel, on_drop=drop))
+            kind="camera_welcome_back", present=present, prepare=prepare,
+            valid_if=eligible, cancel=cancel, on_drop=drop))
         if not submitted:
             report("Camera welcome not submitted", "dispatcher_gate")
         return submitted
@@ -1975,22 +1787,14 @@ def main():
                                       "schedule_hud": schedule_hud},
                               daemon=True)
 
-    # Persona bật -> tâm trạng dẫn khuôn mặt: tắt tự reset về neutral (emotion_hold_ms=0).
-    # Bấm một thẻ trên panel = gọi đúng tool `open_place_result`, không dựng đường mở
-    # thứ hai. Panel chỉ là bề mặt hiển thị, luật nằm ở tool.
     def _open_place_from_panel(index):
-        _run_from_panel(agent, "open_place_result", {"index": index})
+        with _AGENT_LOCK:
+            _run_from_panel(agent, "open_place_result", {"index": index})
 
-    # Bấm một thư trên panel danh sách = đúng tool `show_email`, để bấm và nói ("mở thư thứ
-    # hai") đi chung một đường. Tool không có (chưa bật MCP) thì bỏ qua lặng lẽ — panel
-    # thư cũng không bao giờ hiện ra trong trường hợp đó.
     def _open_mail_from_panel(index):
-        _run_from_panel(agent, "show_email", {"index": index})
+        with _AGENT_LOCK:
+            _run_from_panel(agent, "show_email", {"index": index})
 
-    # Bấm Gửi/Huỷ trên panel nháp = ĐÚNG đường xác nhận bằng giọng (agent.confirm_pending),
-    # không dựng đường gửi thứ hai. Chạy trên main thread Tk nên phải lấy _AGENT_LOCK để
-    # không đụng agent.run của vòng lặp nền; lấy không được thì nói ra chứ không im lặng
-    # nuốt cú bấm — người dùng sẽ tưởng đã gửi.
     def _decide_draft(decision):
         if not _AGENT_LOCK.acquire(timeout=5):
             _say(synth, bus, "Tôi đang bận một việc khác, bạn bấm lại giúp tôi nhé.", "sad")
@@ -2147,7 +1951,7 @@ def main():
 
     def _activity_from_panel(request):
         if activity_insights is None:
-            return None
+            return
         period = request.get("period", "7_days")
         view = request.get("view", "overview")
         try:
@@ -2163,11 +1967,9 @@ def main():
                 "include": f"Đã đưa {app_name} lại vào thống kê.",
                 "reset": f"Đã đặt lại phân loại của {app_name}.",
             }
-            snapshot["preference_notice"] = notices.get(result.get("action"),
-                                                         "Đã cập nhật.")
-            bus.emit_debug("activity", "Cập nhật phân loại ứng dụng", result,
-                           level="SUCCESS")
-            return snapshot
+            snapshot["preference_notice"] = notices.get(result.get("action"), "Đã cập nhật.")
+            bus.emit_debug("activity", "Cập nhật phân loại ứng dụng", result, level="SUCCESS")
+            bus.emit_activity(snapshot)
         except Exception as exc:
             logger.error("Không cập nhật được Activity Insights: %s", exc)
             try:
@@ -2181,19 +1983,38 @@ def main():
             snapshot["preference_error"] = f"Không lưu được thay đổi: {exc}"
             bus.emit_debug("activity", "Không cập nhật được phân loại ứng dụng",
                            {"error": f"{type(exc).__name__}: {exc}"}, level="ERROR")
-            return snapshot
+            bus.emit_activity(snapshot)
 
-    win = AvatarWindow(bus=bus, title="Trợ lý AI",
-                       emotion_hold_ms=0 if config.PERSONA_ENABLED else None,
-                       on_open_place=_open_place_from_panel,
-                       on_draft_decision=_decide_draft,
-                       on_open_mail=_open_mail_from_panel,
-                       on_care_style_action=_care_style_from_panel,
-                       on_activity_action=_activity_from_panel,
-                       on_schedule_action=schedule_hud.handle_action,
-                       on_schedule_visibility=schedule_hud.set_visible,
-                       debug_panel=debug_enabled, camera_service=camera,
-                       system_controls=system_controls, on_restart=_restart_from_control)
+    def _schedule_from_panel(payload):
+        req, dialog_cbs = payload
+        snap = schedule_hud.handle_action(req, dialog_callbacks=dialog_cbs)
+        if snap:
+            bus.emit_schedule_hud(snap)
+
+    ui_commands = UiCommandQueue({
+        "open_place": _open_place_from_panel,
+        "open_mail": _open_mail_from_panel,
+        "decide_draft": _decide_draft,
+        "care_style": _care_style_from_panel,
+        "activity": _activity_from_panel,
+        "schedule": _schedule_from_panel,
+    })
+    ui_commands.start()
+
+    win = AvatarWindow(
+        bus=bus, title="Trợ lý AI",
+        emotion_hold_ms=0 if config.PERSONA_ENABLED else None,
+        on_open_place=lambda idx: ui_commands.submit(UiCommand("open_place", idx, "places")),
+        on_draft_decision=lambda dec: ui_commands.submit(UiCommand("decide_draft", dec, "draft")),
+        on_open_mail=lambda idx: ui_commands.submit(UiCommand("open_mail", idx, "mail")),
+        on_care_style_action=lambda act: ui_commands.submit(UiCommand("care_style", act, "care_style")),
+        on_activity_action=lambda req: ui_commands.submit(UiCommand("activity", req, "activity")),
+        on_schedule_action=lambda req, dialog_callbacks=None: ui_commands.submit(
+            UiCommand("schedule", (req, dialog_callbacks), "schedule")),
+        on_schedule_visibility=schedule_hud.set_visible,
+        debug_panel=debug_enabled, camera_service=camera,
+        system_controls=system_controls, on_restart=_restart_from_control,
+    )
     camera.set_face_enabled(config.CAMERA_FACE_ENABLED)
     camera.set_gesture_enabled(config.CAMERA_GESTURE_ENABLED)
     if config.CAMERA_EMOTION_ENABLED:
@@ -2236,6 +2057,7 @@ def main():
         win.run()          # Tk mainloop (main thread) — chặn tới khi đóng cửa sổ
     finally:
         app_closing.set()
+        ui_commands.drain_and_stop(timeout=1.5)
         # Trích nốt điều đáng nhớ TRƯỚC khi tắt: phiên ngắn thì đệm củng cố không bao giờ
         # đầy, không có bước này là mọi thứ vừa nghe được bay sạch (xem Agent.flush_memory).
         try:

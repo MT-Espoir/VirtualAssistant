@@ -500,9 +500,10 @@ class ScheduleHudController:
 
             elif action == "cancel_item":
                 it = self.core.get_item(int(request["item_id"]))
-                confirm_fn = cbs.get("confirm_cancel")
-                if confirm_fn and not confirm_fn(it.title):
-                    return self.build_snapshot(fetch_google=False)
+                if not request.get("_confirmed"):
+                    confirm_fn = cbs.get("confirm_cancel")
+                    if confirm_fn and not confirm_fn(it.title):
+                        return self.build_snapshot(fetch_google=False)
                 self.core.cancel_item(it.id, expected_version=it.version, actor="user")
                 with self._state_lock:
                     self._sub_view = None
@@ -591,10 +592,12 @@ class ScheduleHudController:
 
             elif action == "open_edit_time":
                 it = self.core.get_item(int(request["item_id"]))
-                prompt_edit = cbs.get("prompt_edit_time")
-                if not prompt_edit:
-                    return self.build_snapshot(fetch_google=False)
-                edited = prompt_edit(self._load_detail_item(it.id, "local", tz))
+                edited = request.get("_edited")
+                if edited is None:
+                    prompt_edit = cbs.get("prompt_edit_time")
+                    if not prompt_edit:
+                        return self.build_snapshot(fetch_google=False)
+                    edited = prompt_edit(self._load_detail_item(it.id, "local", tz))
                 if not edited:
                     return self.build_snapshot(fetch_google=False)
                 s_loc = datetime.strptime(edited["start_local"], "%Y-%m-%d %H:%M").replace(tzinfo=tz)
@@ -631,10 +634,12 @@ class ScheduleHudController:
                         self._suggested_slots = slots
 
             elif action == "open_create":
-                prompt_create = cbs.get("prompt_create")
-                if not prompt_create:
-                    return self.build_snapshot(fetch_google=False)
-                draft = prompt_create(self._target_date or datetime.now(tz).date())
+                draft = request.get("_created")
+                if draft is None:
+                    prompt_create = cbs.get("prompt_create")
+                    if not prompt_create:
+                        return self.build_snapshot(fetch_google=False)
+                    draft = prompt_create(self._target_date or datetime.now(tz).date())
                 if not draft or not (draft.get("title") or "").strip():
                     return self.build_snapshot(fetch_google=False)
                 title = draft["title"].strip()

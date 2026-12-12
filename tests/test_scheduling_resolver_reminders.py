@@ -604,7 +604,8 @@ def test_reminder_dnd_exceeding_grace_marks_missed_dnd_silent(tmp_path: Path):
 def test_reminder_async_dispatcher_drop_and_present_cas(tmp_path: Path):
     """_fire_core_reminder only commits FIRED after present() speaks; on_drop backs off PENDING."""
     import app as alice_app
-    from features.salm.intervention import InterventionGate, ProactiveDispatcher
+    from features.salm.intervention import InterventionGate
+    from runtime.attention import AttentionDispatcher
     from utils.events import AssistantBus
 
     store, svc = _make_service(tmp_path, misfire_grace_min=30)
@@ -620,7 +621,7 @@ def test_reminder_async_dispatcher_drop_and_present_cas(tmp_path: Path):
     )
 
     gate = InterventionGate()
-    dispatcher = ProactiveDispatcher(gate)
+    dispatcher = AttentionDispatcher(gate)
     bus = AssistantBus()
     spoken = []
 
