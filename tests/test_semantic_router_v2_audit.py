@@ -138,6 +138,8 @@ def test_v2_dataset_audit_hygiene_and_firewall():
 def test_strip_aug_affixes_strips_vad_fillers_and_empty_query_surface():
     assert ad.strip_aug_affixes("ờ ờ tắt webcam giúp tôi đi") == "tắt webcam"
     assert bd.strip_aug_affixes("ừm giảm độ sáng màn hình nhé") == "giảm độ sáng màn hình"
+    assert ad.strip_aug_affixes("ok nha!") == "ok"
+    assert bd.strip_aug_affixes("ok nha!") == "ok"
 
     from conftest import full_registry, full_report
     from agent.semantic_surface import SemanticIndexedTools

@@ -155,7 +155,7 @@ _AUG_STRIP_PREFIXES = (
 )
 _AUG_STRIP_SUFFIXES = (
     "giúp mình nha", "giup minh nha", "giúp tôi", "giup toi",
-    "nhé", "nhe", "với", "voi", "đi",
+    "nhé", "nhe", "nha", "với", "voi", "đi",
 )
 
 
@@ -167,19 +167,19 @@ def _seeded_rng(seed: int, *parts: str) -> random.Random:
 
 
 def strip_aug_affixes(text: str) -> str:
-    """Strip polite/wake prefix & suffix wrappers so leakage guard cannot be evaded."""
-    t = (text or "").strip().lower()
+    """Strip polite/wake prefix, VAD filler & suffix wrappers symmetrically so guard cannot be evaded."""
+    t = re.sub(r"[,.?!:;…]+$", "", (text or "").strip().lower()).strip()
     changed = True
     while changed:
         changed = False
         for p in _AUG_STRIP_PREFIXES:
             if t.startswith(p + " ") or t.startswith(p + ","):
-                t = t[len(p):].lstrip(" ,").strip()
+                t = t[len(p):].lstrip(" ,.?!:;…").strip()
                 changed = True
                 break
         for s in _AUG_STRIP_SUFFIXES:
             if t.endswith(" " + s):
-                t = t[:-len(s)].rstrip(" ,").strip()
+                t = t[:-len(s)].rstrip(" ,.?!:;…").strip()
                 changed = True
                 break
     return t
