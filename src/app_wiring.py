@@ -25,6 +25,7 @@ from services.contacts import ContactStore
 from services.location import LocationStore
 from services.mcp_bridge import MCPClient
 from services.proactive import ProactiveMonitor, muc_sang_khi_pin_yeu
+from services.proposals import ProposalBox
 from services.routines import RoutineStore
 from utils.attention import Intervention
 from utils.control_settings import controls
@@ -168,9 +169,10 @@ def build_proactive_monitor(
 
 def build_panel_ui_commands(
     *, agent, agent_lock, bus, synth, say_fn, run_from_panel_fn,
-    salm, activity_insights, schedule_hud, logger,
+    salm, activity_insights, schedule_hud, logger, proposal_box=None,
 ):
     """Build and start the bounded UiCommandQueue handling Tkinter panel commands."""
+    box = proposal_box if proposal_box is not None else ProposalBox()
     def _open_place_from_panel(index):
         with agent_lock:
             run_from_panel_fn(agent, "open_place_result", {"index": index})
@@ -210,14 +212,21 @@ def build_panel_ui_commands(
         if snap:
             bus.emit_schedule_hud(snap)
 
+    def _decide_proposal(payload):
+        if isinstance(payload, dict) and payload.get("proposal_id"):
+            box.decide(str(payload["proposal_id"]), str(payload.get("decision") or ""), origin="ui")
+        bus.emit_proposal({})
+
     queue = UiCommandQueue({
         "open_place": _open_place_from_panel,
         "open_mail": _open_mail_from_panel,
         "decide_draft": _decide_draft,
+        "decide_proposal": _decide_proposal,
         "care_style": _care_style_from_panel,
         "activity": _activity_from_panel,
         "schedule": _schedule_from_panel,
     })
+    queue.proposal_box = box
     queue.start()
     return queue
 

@@ -21,7 +21,7 @@ LOC_LIMITS = {
     "src/features/pim/tools.py": 450,     # ADR-17: normalize_args + calendar time hook
     "src/scheduler/calendar_sources.py": 452,
     "src/scheduler/resolver.py": 467,
-    "src/ui/panels.py": 468,
+    "src/ui/panels.py": 484,                # ADR-19: proposal_blocks preview card
     "src/voice/recorder.py": 475,
     "src/features/salm/late_night.py": 489,
     "src/ui/debug_panel.py": 490,
@@ -41,14 +41,14 @@ LOC_LIMITS = {
     "src/scheduler/hud_controller.py": 716,
     "src/ui/hud.py": 742,
     "src/features/salm/runtime.py": 746,
-    "src/ui/avatar.py": 804,               # PR-1.3: modal dialog capture + pending debounce
+    "src/ui/avatar.py": 824,               # ADR-19: UI-only proposal preview handler
     "src/voice/speech_synthesizer.py": 808,
     "src/scheduler/llm_adapter.py": 962,   # ADR-17: 3-method SchedulerTurnGuard
     "src/persistence/database.py": 1297,   # GĐ3A: schema v6 + CAS + pending_memory_turns
     "src/agent/agent.py": 693,             # GĐ3A: pending_turn_sink wiring
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
     "src/scheduler/service.py": 2002,      # ADR-17: frozen_intent param on ACTION items
-    "src/app.py": 595,                     # GĐ3B: SituationState shadow wiring
+    "src/app.py": 596,                     # ADR-19: proposal decision UI command wiring
 }
 
 # Legacy cross-layer imports cleared at GĐ 2 exit.

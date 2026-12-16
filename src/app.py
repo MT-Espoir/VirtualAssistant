@@ -545,6 +545,7 @@ def main():
         on_schedule_action=lambda req, dialog_callbacks=None: ui_commands.submit(
             UiCommand("schedule", (req, dialog_callbacks), "schedule")),
         on_schedule_visibility=schedule_hud.set_visible,
+        on_proposal_decision=lambda dec: ui_commands.submit(UiCommand("decide_proposal", dec, "proposal")),
         debug_panel=debug_enabled, camera_service=camera,
         system_controls=system_controls, on_restart=_restart_from_control,
     )

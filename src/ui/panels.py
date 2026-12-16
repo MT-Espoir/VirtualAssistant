@@ -466,3 +466,19 @@ def audio_device_blocks(rows):
             "photos": [],
         }, None))
     return blocks
+
+
+def proposal_blocks(payload):
+    """Thẻ xem trước đề xuất nền -> khối cho HudPanel; duyệt qua nút có proposal_id."""
+    if not payload or not payload.get("proposal_id"):
+        return []
+    pid = str(payload["proposal_id"])
+    return [
+        ("header", str(payload.get("title") or "Đề xuất nền")),
+        ("field", "Loại", str(payload.get("kind") or "proposal")),
+        ("body", str(payload.get("summary") or "")),
+        ("buttons", [
+            ("TỪ CHỐI", {"proposal_id": pid, "decision": "reject"}, "off"),
+            ("DUYỆT", {"proposal_id": pid, "decision": "approve"}, "go"),
+        ]),
+    ]
