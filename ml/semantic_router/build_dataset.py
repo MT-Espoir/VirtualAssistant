@@ -147,8 +147,16 @@ _SPOKEN_NUMS: Dict[str, str] = {
 _VAD_FILLERS = ("ờ ờ ", "à ", "ừm ", "ơ ", "này ")
 _TRAIN_PREFIXES = ("", "trợ lý ơi, ", "alice ơi ", "này ", "cho mình ", "giúp tôi ")
 _TRAIN_SUFFIXES = ("", " giúp tôi", " nhé", " với", " đi", " giúp mình nha")
-_AUG_STRIP_PREFIXES = ("trợ lý ơi,", "trợ lý ơi", "alice ơi", "cho mình", "giúp tôi", "này")
-_AUG_STRIP_SUFFIXES = ("giúp mình nha", "giúp tôi", "nhé", "với", "đi")
+_AUG_STRIP_PREFIXES = (
+    "trợ lý ơi,", "trợ lý ơi", "tro ly oi,", "tro ly oi",
+    "alice ơi", "alice oi", "cho mình", "cho minh",
+    "giúp tôi", "giup toi", "ờ ờ", "o o",
+    "ừm", "um", "này", "nay", "à", "ờ", "ơ",
+)
+_AUG_STRIP_SUFFIXES = (
+    "giúp mình nha", "giup minh nha", "giúp tôi", "giup toi",
+    "nhé", "nhe", "với", "voi", "đi",
+)
 
 
 def _seeded_rng(seed: int, *parts: str) -> random.Random:
@@ -280,6 +288,22 @@ def apply_asr_noise(text: str, rng: random.Random) -> str:
 # --------------------------------------------------------------------------- #
 # Hard-negative neighborhood map                                              #
 # --------------------------------------------------------------------------- #
+
+HARD_NEGATIVE_MAP_V1: Dict[str, List[str]] = {
+    "system": ["iot", "browser", "screen", "camera", "activity"],
+    "web": ["place", "browser", "pim", "weather"],
+    "weather": ["place", "iot", "web"],
+    "schedule": ["task", "pim", "iot"],
+    "browser": ["web", "system", "screen"],
+    "screen": ["system", "camera", "browser"],
+    "profile": ["place", "task", "pim"],
+    "task": ["schedule", "profile", "pim"],
+    "pim": ["schedule", "task", "web", "profile"],
+    "place": ["web", "weather", "profile"],
+    "activity": ["system", "task", "profile"],
+    "iot": ["system", "weather", "schedule"],
+    "camera": ["screen", "system", "iot"],
+}
 
 HARD_NEGATIVE_MAP: Dict[str, List[str]] = {
     "system": ["iot", "browser", "screen", "camera", "activity"],
@@ -1650,6 +1674,20 @@ def _expand_template(
     return outputs
 
 
+def _hard_negs_for_v1_frozen(pos_groups: Sequence[str], explicit_negs: Sequence[str] = ()) -> List[str]:
+    """Exact v1 hard_negative_groups builder so frozen v1 eval splits remain 100% byte-identical (Rule 2.1)."""
+    pos_set = set(pos_groups)
+    out: List[str] = []
+    for g in explicit_negs:
+        if g not in pos_set and g not in out:
+            out.append(g)
+    for pg in pos_groups:
+        for cand in HARD_NEGATIVE_MAP_V1.get(pg, ()):
+            if cand not in pos_set and cand not in out:
+                out.append(cand)
+    return out[:4]
+
+
 def _hard_negs_for(
     pos_groups: Sequence[str],
     explicit_negs: Sequence[str] = (),
@@ -1854,7 +1892,7 @@ def build_all(
     groups_by_name_tools = {g["name"]: list(g["tools"]) for g in real_groups}
     miner = _LexicalPassageMiner(real_groups, real_tools)
 
-    # 2. Export held-out `evals/cases.py` (FROZEN v1 per Rule 2.1)
+    # 2. Export held-out `evals/cases.py` (FROZEN v1 byte-identical per Rule 2.1)
     evals_rows: List[Dict[str, Any]] = []
     for c in ALL_CASES:
         case_name = c.get("case")
@@ -1864,13 +1902,12 @@ def build_all(
             "query": c["text"],
             "positive_groups": pos_groups,
             "positive_tools": list(c.get("expect") or []),
-            "hard_negative_groups": _hard_negs_for(pos_groups),
+            "hard_negative_groups": _hard_negs_for_v1_frozen(pos_groups),
             "category": "eval_general" if not pos_groups else "eval_case",
             "split": "evals_cases",
-            "dataset_version": "v1",
         })
 
-    # 3. Build FROZEN v1 TEST_SEEN, TEST_UNSEEN, SCALE_200, and clean VAL (Rule 2.1)
+    # 3. Build FROZEN v1 TEST_SEEN, TEST_UNSEEN, SCALE_200 (byte-identical to v1), and clean VAL (Rule 2.1)
     test_seen_rows: List[Dict[str, Any]] = []
     for idx, item in enumerate(TEST_SEEN_SAMPLES):
         pos_g = list(item["positive_groups"])
@@ -1879,10 +1916,9 @@ def build_all(
             "query": item["query"],
             "positive_groups": pos_g,
             "positive_tools": list(item["positive_tools"]),
-            "hard_negative_groups": _hard_negs_for(pos_g),
+            "hard_negative_groups": _hard_negs_for_v1_frozen(pos_g),
             "category": item["category"],
             "split": "test_seen",
-            "dataset_version": "v1",
         })
 
     test_unseen_rows: List[Dict[str, Any]] = []
@@ -1893,10 +1929,9 @@ def build_all(
             "query": item["query"],
             "positive_groups": pos_g,
             "positive_tools": list(item["positive_tools"]),
-            "hard_negative_groups": _hard_negs_for(pos_g),
+            "hard_negative_groups": _hard_negs_for_v1_frozen(pos_g),
             "category": item["category"],
             "split": "test_unseen_features",
-            "dataset_version": "v1",
         })
 
     scale_tool_map = {t["name"]: t["group"] for t in scale_tools}
@@ -1911,7 +1946,6 @@ def build_all(
             "positive_groups": [gname],
             "is_real_tool": tname in valid_tool_names,
             "split": "test_scale_200",
-            "dataset_version": "v1",
         })
     assert len({r["positive_tools"][0] for r in scale_200_rows}) == 200, (
         "test_scale_200 must cover all 200 unique tools!"
@@ -1964,10 +1998,9 @@ def build_all(
             "query": vq,
             "positive_groups": pos_g,
             "positive_tools": list(item["positive_tools"]),
-            "hard_negative_groups": _hard_negs_for(pos_g),
+            "hard_negative_groups": _hard_negs_for_v1_frozen(pos_g),
             "category": item["category"],
             "split": "val",
-            "dataset_version": "v1",
         })
 
     # Collect all eval split keys + token sets (raw & stripped) including Critic's firewall-ingested test_v2
