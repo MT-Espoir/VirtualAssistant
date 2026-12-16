@@ -124,3 +124,37 @@ def test_v2_dataset_audit_hygiene_and_firewall():
     # Firewall invariant: serialized audit report must never expose raw query strings
     dumped = json.dumps(report, ensure_ascii=False)
     assert '"query"' not in dumped
+
+    # B1 invariant: frozen v1 test splits in v2 must match v1 byte-for-byte, and retained val rows must match v1 fields 100%
+    v1_dir = REPO_ROOT / "data" / "semantic_router"
+    if v1_dir.exists():
+        for fname in ("test_seen.jsonl", "test_unseen_features.jsonl", "evals_cases.jsonl", "test_scale_200.jsonl"):
+            assert ad.sha256_file(v2_dir / fname) == ad.sha256_file(v1_dir / fname), f"Frozen v1 modified: {fname}"
+        v1_val_by_id = {r["id"]: r for r in ad.read_jsonl(v1_dir / "val.jsonl")}
+        for vr in ad.read_jsonl(v2_dir / "val.jsonl"):
+            assert vr == v1_val_by_id[vr["id"]], f"Retained val row modified: {vr['id']}"
+
+
+def test_strip_aug_affixes_strips_vad_fillers_and_empty_query_surface():
+    assert ad.strip_aug_affixes("ờ ờ tắt webcam giúp tôi đi") == "tắt webcam"
+    assert bd.strip_aug_affixes("ừm giảm độ sáng màn hình nhé") == "giảm độ sáng màn hình"
+
+    from conftest import full_registry, full_report
+    from agent.semantic_surface import SemanticIndexedTools
+
+    class _DummyEnc:
+        default_threshold = 0.5
+        default_margin = 0.1
+        default_top_k = 2
+        def encode_passages(self, texts):
+            return np.ones((len(texts), 4), dtype=np.float32)
+        def encode_queries(self, texts):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    reg = full_registry()
+    rep = full_report()
+    surf = SemanticIndexedTools("BASE", rep, _DummyEnc())
+    sys_p, specs = surf.select("", reg)
+    assert sys_p == surf.base_system()
+    assert len(specs) == 1
+

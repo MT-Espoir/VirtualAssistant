@@ -89,10 +89,14 @@ JACCARD_BUCKETS = (0.40, 0.45, 0.50, 0.55)
 COSINE_BUCKETS = (0.70, 0.75, 0.80, 0.85, 0.90)
 
 _AUG_PREFIXES = (
-    "trợ lý ơi,", "trợ lý ơi", "alice ơi", "cho mình", "giúp tôi", "này",
+    "trợ lý ơi,", "trợ lý ơi", "tro ly oi,", "tro ly oi",
+    "alice ơi", "alice oi", "cho mình", "cho minh",
+    "giúp tôi", "giup toi", "ờ ờ", "o o",
+    "ừm", "um", "này", "nay", "à", "ờ", "ơ",
 )
 _AUG_SUFFIXES = (
-    "giúp mình nha", "giúp tôi", "nhé", "với", "đi",
+    "giúp mình nha", "giup minh nha", "giúp tôi", "giup toi",
+    "nhé", "nhe", "với", "voi", "đi",
 )
 
 ALLOWED_ROW_KEYS = frozenset({

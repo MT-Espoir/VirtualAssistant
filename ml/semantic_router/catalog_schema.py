@@ -324,10 +324,10 @@ _FUTURE_DOMAINS: List[Dict[str, Any]] = [
 
 
 def _expand_future_tool_desc(tdesc: str, ghint: str) -> str:
-    """Align synthetic tool description detail/length (~110-135 chars) with real ALICE tool specs."""
+    """Align synthetic tool description detail/length (~125-130 chars) with real ALICE tool specs (~128.4 chars)."""
     base = tdesc.strip().rstrip(".")
     scope = ghint.split("—")[0].split(",")[0].strip()
-    return f"{base}. Dùng khi người dùng yêu cầu thao tác trực tiếp thuộc mảng {scope}, trả về trạng thái chi tiết."
+    return f"{base} — phục vụ trực tiếp tác vụ {scope}."
 
 
 def load_scale_200_catalog() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
