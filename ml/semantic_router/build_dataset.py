@@ -1826,9 +1826,13 @@ def build_all(
     seed: int = 42,
     extra_train_v2: Optional[Sequence[Dict[str, Any]]] = None,
     extra_eval_splits: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
+    include_v2_default: bool = True,
 ) -> Dict[str, Any]:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if include_v2_default and extra_train_v2 is None:
+        from v2_train_data import load_train_v2_rows
+        extra_train_v2 = load_train_v2_rows()
 
     # 1. Export catalogs (real 59 tools + scale 200 tools)
     real_groups, real_tools = load_real_catalog()
@@ -1966,7 +1970,22 @@ def build_all(
             "dataset_version": "v1",
         })
 
-    # Collect all eval split keys + token sets (raw & stripped) including optional extra_eval_splits (e.g., test_v2)
+    # Collect all eval split keys + token sets (raw & stripped) including Critic's firewall-ingested test_v2
+    test_v2_ingest_report: Dict[str, Any] = {}
+    if include_v2_default and extra_eval_splits is None:
+        from v2_ingest_guard import ingest_critic_test_v2
+        all_scale_group_names = {g["name"] for g in scale_groups}
+        tool_to_group_all = {t["name"]: t["group"] for t in scale_tools}
+        extra_eval_splits, test_v2_ingest_report = ingest_critic_test_v2(
+            eval_v1_splits={"val": val_rows, **frozen_test_splits},
+            valid_group_names=all_scale_group_names,
+            tool_to_group=tool_to_group_all,
+            canonical_key_fn=canonical_key,
+            strip_aug_fn=strip_aug_affixes,
+            max_pair_jaccard_fn=max_pair_jaccard,
+            jaccard_threshold=JACCARD_THRESHOLD,
+        )
+
     eval_splits: Dict[str, List[Dict[str, Any]]] = {
         "val": val_rows,
         **frozen_test_splits,
@@ -2250,11 +2269,11 @@ def build_all(
     )
 
     # 6. Strict Leakage & Quality Assertions (raw AND stripped!)
-    train_keys_raw = {canonical_key(r["query"]) for r in train_rows}
+    train_keys_raw = {canonical_key(r["query"]) for r in train_rows if canonical_key(r["query"])}
     train_keys_str = {canonical_key(strip_aug_affixes(r["query"])) for r in train_rows if canonical_key(strip_aug_affixes(r["query"]))}
     leakage_checks: Dict[str, Any] = {}
     for sname, srows in eval_splits.items():
-        skeys_raw = {canonical_key(r["query"]) for r in srows}
+        skeys_raw = {canonical_key(r["query"]) for r in srows if canonical_key(r["query"])}
         skeys_str = {canonical_key(strip_aug_affixes(r["query"])) for r in srows if canonical_key(strip_aug_affixes(r["query"]))}
         exact_ov = len(train_keys_raw & skeys_raw) + len(train_keys_str & skeys_str)
         max_comb, max_raw, max_str = _max_cross_jaccard(train_rows, srows)
@@ -2273,8 +2292,8 @@ def build_all(
     for i in range(len(eval_names)):
         for j in range(i + 1, len(eval_names)):
             sa, sb = eval_names[i], eval_names[j]
-            ka = {canonical_key(r["query"]) for r in eval_splits[sa]}
-            kb = {canonical_key(r["query"]) for r in eval_splits[sb]}
+            ka = {canonical_key(r["query"]) for r in eval_splits[sa] if canonical_key(r["query"])}
+            kb = {canonical_key(r["query"]) for r in eval_splits[sb] if canonical_key(r["query"])}
             ov = len(ka & kb)
             max_comb, max_raw, max_str = _max_cross_jaccard(eval_splits[sa], eval_splits[sb])
             leakage_checks[f"{sa}_vs_{sb}_exact_overlap"] = ov
@@ -2462,6 +2481,7 @@ def build_all(
         },
         "asr_diacritic_retention_ratio": asr_diacritic_ratio,
         "guard_logs": {
+            "test_v2_ingest": test_v2_ingest_report,
             "val_removed_near_dups_count": len(val_removed_near_dups),
             "val_removed_near_dups": val_removed_near_dups,
             "train_dropped_by_guard_count": len(train_dropped_by_guard),
