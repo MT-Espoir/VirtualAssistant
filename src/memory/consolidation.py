@@ -8,7 +8,8 @@ Agent điều phối lượt gọi LLM; file này chỉ có prompt + hàm THUẦ
 import hashlib
 import re
 
-from llm.gateway import Message, call_llm
+from llm.gateway import BackgroundLaneBlocked, Message, call_llm
+from memory.projection import project_for_llm
 from utils.config import config
 from utils.logger import get_logger
 from utils.text_norm import norm
@@ -190,3 +191,87 @@ def consolidate_turns(
             persona_tuner=persona_tuner, parse_nudges_fn=parse_nudges_fn,
             persona_tune_system=persona_tune_system,
         )
+
+
+def _persist_idle_facts(raw: str, transcript: str, database) -> int:
+    facts = parse_extracted_facts(raw)
+    written = 0
+    for fact in facts:
+        evidence = supporting_evidence(transcript, fact["text"])
+        if evidence is None:
+            continue
+        meta = {
+            "evidence": {"quote": evidence["quote"], "extractor_output": fact},
+            "confidence": evidence["confidence"],
+            "source_id": evidence["source_id"],
+        }
+        if fact.get("kind") == "event":
+            written += int(bool(database.add_profile_event(
+                {"text": fact["text"], "when": fact.get("when")}, inferred=True, **meta,
+            )))
+        elif config.LTM_AUTO_FACTS:
+            written += int(bool(database.add_profile_note(fact["text"], inferred=True, **meta)))
+    return written
+
+
+def consolidate_idle_memory(
+    database, llm, *, auto_extract: bool = False, auto_tune: bool = False,
+    destination: str = "local", extractor=None, persona=None, mood=None,
+    persona_tuner=None, parse_nudges_fn=None, persona_tune_system: str = "",
+    batch_limit: int = 40,
+) -> dict:
+    """Idle background consolidation: fetch pending turns -> project -> background LLM -> CAS write."""
+    if not (auto_extract or auto_tune) or database is None:
+        return {"status": "skipped", "reason": "consent_disabled", "processed": 0, "written": 0}
+    database.purge_expired_pending_turns()
+    rows = database.fetch_pending_memory_turns(limit=batch_limit)
+    if not rows:
+        return {"status": "empty", "processed": 0, "written": 0}
+    safe_rows = project_for_llm(
+        rows, destination=destination, consent=True,
+        exclude_tainted=True, exclude_legacy_unknown=True,
+    )
+    if not safe_rows:
+        return {"status": "filtered_empty", "processed": len(rows), "written": 0}
+    transcript = "\n".join(
+        f"{'Người dùng' if r['role'] == 'user' else 'Trợ lý'}: {r['text']}"
+        for r in safe_rows if r.get("text")
+    )
+    if not transcript.strip():
+        database.delete_pending_memory_turns([r["id"] for r in rows])
+        return {"status": "empty", "processed": len(rows), "written": 0}
+
+    written = 0
+    try:
+        if auto_extract:
+            if extractor is not None:
+                raw = extractor(transcript)
+            else:
+                turn = call_llm(
+                    llm, lane="background", system=EXTRACT_SYSTEM,
+                    messages=[Message(role="user", text=transcript)], tools=[],
+                )
+                raw = turn.text
+            written += _persist_idle_facts(raw, transcript, database)
+        if auto_tune and persona is not None:
+            traits = persona.data.get("traits", {})
+            if persona_tuner is not None:
+                raw_tune = persona_tuner(transcript, traits)
+            else:
+                tstr = ", ".join(f"{k}={v:.2f}" for k, v in traits.items())
+                turn = call_llm(
+                    llm, lane="background", system=persona_tune_system,
+                    messages=[Message(role="user", text=f"Núm hiện tại: {tstr}\n\nHội thoại:\n{transcript}")],
+                    tools=[],
+                )
+                raw_tune = turn.text
+            nudges = parse_nudges_fn(raw_tune) if parse_nudges_fn is not None else {}
+            for trait, delta in nudges.items():
+                persona.adjust(trait, delta)
+            if nudges and mood is not None:
+                mood.set_baseline(persona.baseline_valence(), persona.baseline_arousal())
+    except BackgroundLaneBlocked as exc:
+        return {"status": "deferred", "reason": str(exc), "processed": 0, "written": 0}
+
+    database.delete_pending_memory_turns([r["id"] for r in rows])
+    return {"status": "ok", "processed": len(rows), "written": written}

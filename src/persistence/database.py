@@ -15,8 +15,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from persistence import memory_v6
 
-SCHEMA_VERSION = 5
+
+SCHEMA_VERSION = 6
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -290,6 +292,13 @@ class LocalDatabase:
                 raise
 
     def _migrate(self):
+        if str(self.path) != ":memory:" and self.path.is_file() and self.path.stat().st_size > 0:
+            bak = Path(f"{self.path}.pre-v6.bak")
+            if not bak.exists():
+                with self._connection() as probe:
+                    pre_ver = int(probe.execute("PRAGMA user_version").fetchone()[0])
+                if 1 <= pre_ver < 6:
+                    self.backup(bak)
         with self._migration_lock, self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA synchronous = NORMAL")
@@ -339,6 +348,8 @@ class LocalDatabase:
                         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
                         "VALUES(5, ?)", (_now(),))
                     connection.execute("PRAGMA user_version = 5")
+                if current < 6:
+                    memory_v6.apply_migration_v6(connection, _now)
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
@@ -591,7 +602,8 @@ class LocalDatabase:
                      sensitivity="private", consent_scope="personalization",
                      observed_at=None, last_confirmed_at=None, valid_from=None,
                      expires_at=None, user_corrected=False, source_id=None,
-                     evidence=None, overwrite=True):
+                     evidence=None, overwrite=True, source_trust=None,
+                     tainted=False, expected_version=None):
         """Write a fact and its provenance in one transaction.
 
         A user-corrected row cannot be replaced by a later inferred observation. This
@@ -600,19 +612,35 @@ class LocalDatabase:
         """
         now = _now()
         observed_at = observed_at or now
+        if namespace in ("profile.note", "profile.auto_fact") and isinstance(value, str) and status in ("confirmed", "candidate"):
+            _marked, blocked = memory_v6.mark_contradicted_facts(
+                connection, new_fact_id=fact_id, new_text=value,
+                new_user_corrected=bool(user_corrected), now_iso=now,
+            )
+            if blocked:
+                return 0
+        trust = source_trust or (
+            "user" if (user_corrected or source_domain == "explicit_user")
+            else "legacy_unknown" if source_domain == "legacy_profile"
+            else "local_verified"
+        )
+        taint_int = 1 if (tainted or trust == "external_untrusted") else 0
         values = (
             str(fact_id), str(namespace), fact_key, _canonical(value), str(status),
             float(confidence), str(sensitivity), consent_scope, observed_at,
             last_confirmed_at, valid_from, expires_at, int(bool(user_corrected)),
-            now, now,
+            now, now, trust, taint_int,
         )
         if overwrite:
+            where_extra = " AND memory_facts.version = ?" if expected_version is not None else ""
+            params = values + ((int(expected_version),) if expected_version is not None else ())
             cursor = connection.execute(
                 "INSERT INTO memory_facts("
                 "fact_id, namespace, fact_key, value_json, status, confidence, "
                 "sensitivity, consent_scope, observed_at, last_confirmed_at, "
-                "valid_from, expires_at, user_corrected, created_at, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "valid_from, expires_at, user_corrected, created_at, updated_at, "
+                "source_trust, tainted) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(fact_id) DO UPDATE SET "
                 "namespace=excluded.namespace, fact_key=excluded.fact_key, "
                 "value_json=excluded.value_json, status=excluded.status, "
@@ -620,16 +648,19 @@ class LocalDatabase:
                 "consent_scope=excluded.consent_scope, observed_at=excluded.observed_at, "
                 "last_confirmed_at=excluded.last_confirmed_at, "
                 "valid_from=excluded.valid_from, expires_at=excluded.expires_at, "
-                "user_corrected=excluded.user_corrected, updated_at=excluded.updated_at "
-                "WHERE excluded.user_corrected >= memory_facts.user_corrected",
-                values)
+                "user_corrected=excluded.user_corrected, updated_at=excluded.updated_at, "
+                "source_trust=excluded.source_trust, tainted=excluded.tainted, "
+                "superseded_by=NULL, version=memory_facts.version + 1 "
+                f"WHERE excluded.user_corrected >= memory_facts.user_corrected{where_extra}",
+                params)
         else:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO memory_facts("
                 "fact_id, namespace, fact_key, value_json, status, confidence, "
                 "sensitivity, consent_scope, observed_at, last_confirmed_at, "
-                "valid_from, expires_at, user_corrected, created_at, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
+                "valid_from, expires_at, user_corrected, created_at, updated_at, "
+                "source_trust, tainted) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
 
         # Candidate suy luận không có bằng chứng thì vẫn có thể được lưu để audit, nhưng
         # KHÔNG có evidence row nên projection đọc sẽ không dùng nó. Confirmed/user facts
@@ -660,7 +691,8 @@ class LocalDatabase:
                            sensitivity="private", consent_scope="personalization",
                            observed_at=None, last_confirmed_at=None, valid_from=None,
                            expires_at=None, user_corrected=False, source_id=None,
-                           evidence=None):
+                           evidence=None, source_trust=None, tainted=False,
+                           expected_version=None):
         with self._write() as connection:
             return self._upsert_fact(
                 connection, fact_id=fact_id, namespace=namespace, value=value,
@@ -669,7 +701,9 @@ class LocalDatabase:
                 consent_scope=consent_scope, observed_at=observed_at,
                 last_confirmed_at=last_confirmed_at, valid_from=valid_from,
                 expires_at=expires_at, user_corrected=user_corrected,
-                source_id=source_id, evidence=evidence)
+                source_id=source_id, evidence=evidence,
+                source_trust=source_trust, tainted=tainted,
+                expected_version=expected_version)
 
     @staticmethod
     def _set_preference(connection, key, value, *, source, confidence=1.0,
@@ -734,7 +768,8 @@ class LocalDatabase:
             last_confirmed_at=_now(), user_corrected=source == "explicit_user")
 
     def add_profile_note(self, note, *, inferred=False, evidence=None,
-                         confidence=None, source_id=None):
+                         confidence=None, source_id=None,
+                         sensitivity="private", consent_scope="personalization"):
         note = str(note or "").strip()
         if not note:
             return 0
@@ -745,6 +780,7 @@ class LocalDatabase:
             value=note, source_domain="inferred" if inferred else "explicit_user",
             status="candidate" if inferred else "confirmed",
             confidence=confidence,
+            sensitivity=sensitivity, consent_scope=consent_scope,
             last_confirmed_at=None if inferred else _now(),
             expires_at=_inferred_fact_expiry() if inferred else None,
             user_corrected=not inferred, source_id=source_id, evidence=evidence)
@@ -791,14 +827,15 @@ class LocalDatabase:
                 "DELETE FROM memory_facts WHERE expires_at IS NOT NULL AND expires_at < ?",
                 (str(cutoff),)).rowcount)
 
-    def load_user_profile(self):
+    def load_user_profile(self, destination="local"):
         profile = {"name": None, "address_form": None,
                    "preferences": {"default_location": None}, "notes": [],
                    "auto_facts": [], "events": []}
         now = _now()
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT namespace, fact_key, value_json FROM memory_facts "
+                "SELECT namespace, fact_key, value_json, sensitivity, consent_scope, tainted "
+                "FROM memory_facts "
                 "WHERE (status='confirmed' OR (status='candidate' "
                 "AND confidence > 0 AND expires_at IS NOT NULL "
                 "AND EXISTS(SELECT 1 FROM memory_evidence e "
@@ -806,10 +843,13 @@ class LocalDatabase:
                 "AND (expires_at IS NULL OR expires_at >= ?) ORDER BY rowid", (now,)
             ).fetchall()
             preferences = connection.execute(
-                "SELECT preference_key, value_json FROM user_preferences "
+                "SELECT preference_key, value_json, sensitivity, consent_scope "
+                "FROM user_preferences "
                 "WHERE preference_key IN ('address_form', 'default_location')"
             ).fetchall()
         for row in rows:
+            if destination == "cloud" and (row[3] == "highly_sensitive" or row[4] == "local_only"):
+                continue
             try:
                 value = json.loads(row[2])
             except (TypeError, ValueError):
@@ -823,6 +863,8 @@ class LocalDatabase:
             elif row[0] == "profile.event" and isinstance(value, dict):
                 profile["events"].append(value)
         for row in preferences:
+            if destination == "cloud" and (row[2] == "highly_sensitive" or row[3] == "local_only"):
+                continue
             try:
                 value = json.loads(row[1])
             except (TypeError, ValueError):
@@ -946,8 +988,8 @@ class LocalDatabase:
         with self._write() as connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO habit_observations("
-                "habit_key, label, observed_at, source_domain, source_id) "
-                "VALUES(?, ?, ?, ?, ?)",
+                "habit_key, label, observed_at, source_domain, source_id, source_trust) "
+                "VALUES(?, ?, ?, ?, ?, 'local_verified')",
                 (habit_key, label, str(observed_at), str(source_domain), str(source_id)))
         return max(0, cursor.rowcount)
 
@@ -1218,3 +1260,38 @@ class LocalDatabase:
                 "SELECT calls FROM llm_bg_budget WHERE day = ?", (str(day),)
             ).fetchone()
             return int(row["calls"]) if row is not None else 0
+
+    def enqueue_pending_memory_turns(self, turns, *, session_id: str = "interactive", now=None) -> int:
+        moment = now or datetime.now(timezone.utc)
+        now_iso = moment.isoformat(timespec="seconds") if isinstance(moment, datetime) else str(moment)
+        base_dt = moment if isinstance(moment, datetime) else datetime.fromisoformat(str(moment).replace("Z", "+00:00"))
+        expires_iso = (base_dt + timedelta(days=memory_v6.PENDING_TURNS_TTL_DAYS)).isoformat(timespec="seconds")
+        with self._write() as connection:
+            return memory_v6.enqueue_pending_turns(
+                connection, turns, session_id=session_id, now_iso=now_iso, expires_iso=expires_iso,
+            )
+
+    def fetch_pending_memory_turns(self, *, limit: int = 40, now=None) -> list:
+        now_iso = now.isoformat(timespec="seconds") if isinstance(now, datetime) else (str(now) if now else _now())
+        with self._connection() as connection:
+            return memory_v6.fetch_pending_turns(connection, now_iso=now_iso, limit=limit)
+
+    def delete_pending_memory_turns(self, ids) -> int:
+        with self._write() as connection:
+            return memory_v6.delete_pending_turns(connection, ids)
+
+    def purge_expired_pending_turns(self, now=None) -> int:
+        now_iso = now.isoformat(timespec="seconds") if isinstance(now, datetime) else (str(now) if now else _now())
+        with self._write() as connection:
+            return memory_v6.purge_expired_pending_turns(connection, now_iso=now_iso)
+
+    def update_memory_fact_cas(self, fact_id: str, *, expected_version: int, actor: str = "ai_inferred", **fields) -> bool:
+        with self._write() as connection:
+            return memory_v6.update_memory_fact_cas(
+                connection, fact_id, expected_version=expected_version, actor=actor, now_iso=_now(), **fields,
+            )
+
+    def get_memory_fact(self, fact_id: str):
+        with self._connection() as connection:
+            row = connection.execute("SELECT * FROM memory_facts WHERE fact_id = ?", (str(fact_id),)).fetchone()
+        return dict(row) if row is not None else None

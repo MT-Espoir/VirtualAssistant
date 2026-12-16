@@ -27,7 +27,7 @@ LOC_LIMITS = {
     "src/ui/debug_panel.py": 490,
     "src/scheduler/audit.py": 505,
     "src/agent/tools.py": 644,            # ADR-17: ExecutionContext, frozen_intent, Tool hooks
-    "src/memory/profile.py": 520,
+    "src/memory/profile.py": 539,          # GĐ3A: F10 contradiction + V02 cloud boundary
     "src/features/salm/windows.py": 521,
     "src/utils/config.py": 521,
     "src/features/iot/core.py": 627,       # PR-0.5: F04 ACK/retry state machine
@@ -44,11 +44,11 @@ LOC_LIMITS = {
     "src/ui/avatar.py": 804,               # PR-1.3: modal dialog capture + pending debounce
     "src/voice/speech_synthesizer.py": 808,
     "src/scheduler/llm_adapter.py": 962,   # ADR-17: 3-method SchedulerTurnGuard
-    "src/persistence/database.py": 1220,   # GĐ2: llm_bg_budget table/methods
-    "src/agent/agent.py": 683,             # ADR-17: Data-Lineage Taint & turn_helpers extraction
+    "src/persistence/database.py": 1297,   # GĐ3A: schema v6 + CAS + pending_memory_turns
+    "src/agent/agent.py": 693,             # GĐ3A: pending_turn_sink wiring
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
     "src/scheduler/service.py": 2002,      # ADR-17: frozen_intent param on ACTION items
-    "src/app.py": 591,                     # ADR-17: GĐ2 composition-root extraction
+    "src/app.py": 593,                     # GĐ3A: pending_turn_sink + dump_sink wiring
 }
 
 # Legacy cross-layer imports cleared at GĐ 2 exit.

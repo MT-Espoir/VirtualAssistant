@@ -37,7 +37,7 @@ class _BrokenDatabase:
 def test_database_bootstraps_versioned_schema_with_integrity(tmp_path):
     database = LocalDatabase(tmp_path / "alice.db")
 
-    assert database.schema_version() == 5
+    assert database.schema_version() == 6
     assert database.integrity_check() == "ok"
     assert database.counts() == {
         "salm_events": 0,
@@ -65,7 +65,7 @@ def test_schema_v2_backfills_expiry_for_existing_inferred_profile_facts(tmp_path
     exported = json.loads(
         migrated.export_user_memory(tmp_path / "memory.json").read_text(encoding="utf-8"))
 
-    assert migrated.schema_version() == 5
+    assert migrated.schema_version() == 6
     assert exported["facts"][0]["expires_at"] is not None
 
 
@@ -239,7 +239,7 @@ def test_schema_v4_migrates_existing_v3_without_touching_activity(tmp_path):
 
     migrated = LocalDatabase(path)
 
-    assert migrated.schema_version() == 5
+    assert migrated.schema_version() == 6
     assert migrated.salm_daily("2030-01-01")["metrics"]["work_engagement"] == 7
     assert migrated.list_salm_app_preferences() == []
 
@@ -503,6 +503,6 @@ def test_schema_v5_backfills_v4_salm_daily_contributions(tmp_path):
         connection.execute("PRAGMA user_version=4")
 
     migrated = LocalDatabase(path)
-    assert migrated.schema_version() == 5
+    assert migrated.schema_version() == 6
     migrated.upsert_salm_session_daily("sess-new", "2030-01-05", {"work_engagement": 15})
     assert migrated.salm_daily("2030-01-05")["metrics"]["work_engagement"] == 55

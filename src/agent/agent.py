@@ -77,7 +77,7 @@ class Agent:
                  extractor=None, persona=None, mood=None, habits=None,
                  auto_tune: bool = False, persona_tuner=None,
                  skip_respond_for_speakable: bool = False, on_pending=None,
-                 outcomes=None, task_sink=None):
+                 outcomes=None, task_sink=None, pending_turn_sink=None):
         self.llm = llm
         self.registry = registry
         self.system = system
@@ -90,6 +90,7 @@ class Agent:
         self.pending = None
         self.outcomes = outcomes
         self.task_sink = task_sink
+        self.pending_turn_sink = pending_turn_sink
         self._luot = None
         self._task = None
         self._abandoned_llm = []
@@ -383,14 +384,23 @@ class Agent:
 
     # ------------------------- bộ nhớ hai tầng ------------------------- #
     def _remember(self, user_text, assistant_text, *, tainted=None):
-        """Ghi lượt vào STM kèm nhãn data-lineage taint; củng cố khi đủ ngưỡng."""
+        """Ghi lượt vào STM kèm nhãn data-lineage taint; đẩy lượt sạch vào hàng đợi nền."""
         is_tainted = self.is_context_tainted() if tainted is None else bool(tainted)
         evicted = self.stm.add(user_text, assistant_text, tainted=is_tainted)
         wants = (self.auto_extract and self.profile is not None) or (self.auto_tune and self.persona is not None)
-        if wants and evicted:
-            self._evicted.extend(evicted)
-            if len(self._evicted) >= self.consolidate_every * 2:
-                self._consolidate()
+        if not (wants and evicted):
+            return
+        if self.pending_turn_sink is not None:
+            if not is_tainted and not any(getattr(m, "tainted", False) for m in evicted):
+                try:
+                    self.pending_turn_sink(evicted)
+                except Exception as e:
+                    logger.warning("Không đẩy được lượt sang hàng đợi nền: %s", e)
+            return
+        self._evicted.extend(evicted)
+        self._evicted = self._evicted[-100:]
+        if (self.extractor is not None or self.persona_tuner is not None) and len(self._evicted) >= self.consolidate_every * 2:
+            self._consolidate()
 
     def clear_memory(self):
         self.stm.clear()

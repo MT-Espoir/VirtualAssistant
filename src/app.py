@@ -460,6 +460,7 @@ def main():
         consolidate_every=config.LTM_CONSOLIDATE_EVERY, persona=persona, mood=mood,
         skip_respond_for_speakable=config.SKIP_RESPOND_FOR_SPEAKABLE,
         on_pending=bus.emit_draft, task_sink=_make_task_sink(database),
+        pending_turn_sink=(database.enqueue_pending_memory_turns if database is not None else None),
     )
 
     _set_correction_sink(lambda text: _submit_proactive_speech(
@@ -563,6 +564,7 @@ def main():
         proactive_dispatcher=proactive_dispatcher, browser=browser, ui_commands=ui_commands,
         agent=agent, turn_controller=turn_controller, controls_obj=controls,
         debug_handler_box=debug_handler_box,
+        dump_sink=(database.enqueue_pending_memory_turns if database is not None else None),
     )
 
     if config.STARTUP_GREETING_ENABLED:

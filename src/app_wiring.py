@@ -280,7 +280,7 @@ def make_apply_control(
 def build_lifecycle_supervisor(
     *, app_closing, reminder_engine, system_controls, iot_voice_alerts, camera,
     monitor, mcp, salm, proactive_dispatcher, browser, ui_commands, agent,
-    turn_controller, controls_obj, debug_handler_box,
+    turn_controller, controls_obj, debug_handler_box, dump_sink=None,
 ):
     """Build LifecycleSupervisor with deterministic <= 5s shutdown targets."""
     def _start_schedule():
@@ -327,4 +327,5 @@ def build_lifecycle_supervisor(
         camera=camera,
         browser=browser,
         on_final_cleanup=_cleanup_debug,
+        dump_sink=dump_sink,
     ))
