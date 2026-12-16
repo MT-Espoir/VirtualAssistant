@@ -48,7 +48,7 @@ LOC_LIMITS = {
     "src/agent/agent.py": 693,             # GĐ3A: pending_turn_sink wiring
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
     "src/scheduler/service.py": 2002,      # ADR-17: frozen_intent param on ACTION items
-    "src/app.py": 593,                     # GĐ3A: pending_turn_sink + dump_sink wiring
+    "src/app.py": 595,                     # GĐ3B: SituationState shadow wiring
 }
 
 # Legacy cross-layer imports cleared at GĐ 2 exit.
@@ -93,6 +93,7 @@ _ALLOWED_RUNTIME_FILES = {
     "turn.py",
     "audio.py",
     "attention.py",
+    "situation.py",
     "ui_commands.py",
     "lifecycle.py",
 }

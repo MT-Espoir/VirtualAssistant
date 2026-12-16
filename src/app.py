@@ -40,6 +40,7 @@ from services.proactive import compose_morning_brief
 from llm.gateway import build_default_gateway
 from utils.events import AssistantBus
 from runtime.attention import AttentionDispatcher
+from runtime.situation import SituationState
 from runtime.turn import TurnController, TurnDeps
 from runtime.ui_commands import UiCommand
 from runtime.audio import (
@@ -368,7 +369,8 @@ def main():
             logger.warning("Không mở được SQLite; tạm dùng kho file cũ: %s", e)
 
     intervention_gate = InterventionGate(salm_enabled=config.SALM_ENABLED)
-    bus.subscribe_state(intervention_gate.set_assistant_state)
+    situation = SituationState()
+    bus.subscribe_state(lambda state: (intervention_gate.set_assistant_state(state), situation.update(assistant_state=state)))
     salm, agent = None, None
 
     def _presence_snapshot():
@@ -403,7 +405,7 @@ def main():
                          baseline_arousal=persona.baseline_arousal())
     synth = _make_speaker()
     voice_turn = AudioChannelArbiter(
-        on_state_change=lambda listening, _speaking: intervention_gate.set_listening(listening),
+        on_state_change=lambda listening, speaking: (intervention_gate.set_listening(listening), situation.update(listening=listening, speaking=speaking)),
         no_input=_NO_INPUT,
     )
     app_closing = threading.Event()
@@ -412,7 +414,7 @@ def main():
         config, profile=profile, persona=persona, bus=bus,
         debug_state=debug_state, emit_debug=emit_debug_if_enabled,
     )
-    proactive_dispatcher = AttentionDispatcher(intervention_gate, audio=voice_turn)
+    proactive_dispatcher = AttentionDispatcher(intervention_gate, audio=voice_turn, situation=situation)
     proactive_dispatcher.start()
 
     _scheduler_store, reminder_engine, scheduler_service = build_scheduler_core(config, __file__, logger)

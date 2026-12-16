@@ -43,8 +43,8 @@ def _drain_q_nowait(q: queue.Queue) -> list:
 
 class AttentionDispatcher:
     """2-stage dispatcher: fast 0-LLM bypass -> ready_priority_queue -> present."""
-    def __init__(self, gate, audio=None, poll_seconds: float = 0.05):
-        self.gate, self.audio, self.poll_seconds = gate, audio, max(0.01, float(poll_seconds))
+    def __init__(self, gate, audio=None, poll_seconds: float = 0.05, situation=None):
+        self.gate, self.audio, self.poll_seconds, self.situation = gate, audio, max(0.01, float(poll_seconds)), situation
         self._prepare_q = queue.Queue(maxsize=MAX_PREPARE_QUEUE)
         self._lock = threading.Lock()
         self._ready_cond = threading.Condition(self._lock)
@@ -97,14 +97,19 @@ class AttentionDispatcher:
             except queue.Full:
                 return "queue_full"
 
+    def _emit_drop(self, item: Intervention, reason: str) -> None:
+        if self.situation is not None:
+            self.situation.record_drop(reason)
+        _call_drop(item.on_drop, reason)
+
     def submit(self, intervention: Intervention) -> bool:
         reason = "stopped" if self._stop.is_set() else self._block_reason(intervention)
         if reason is not None or not _is_valid(intervention):
-            _call_drop(intervention.on_drop, reason or "stale")
+            self._emit_drop(intervention, reason or "stale")
             return False
         err = self._push_ready(intervention, _NO_PREPARED) if intervention.prepare is None else self._enqueue_prepare(intervention)
         if err is not None:
-            _call_drop(intervention.on_drop, err)
+            self._emit_drop(intervention, err)
             return False
         return True
 
@@ -127,7 +132,7 @@ class AttentionDispatcher:
         if active is not None:
             self._cancel(active)
         for it, reason in dropped:
-            _call_drop(it.on_drop, reason)
+            self._emit_drop(it, reason)
         for t in (prep_t, pres_t):
             if t is not None and t is not threading.current_thread():
                 t.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -159,6 +164,8 @@ class AttentionDispatcher:
         return dropped
 
     def _on_gate_changed(self, snapshot) -> None:
+        if self.situation is not None:
+            self.situation.sync_gate(snapshot)
         with self._lock:
             if self._stop.is_set():
                 return
@@ -167,7 +174,7 @@ class AttentionDispatcher:
         if active is not None and self._block_reason(active, snapshot=snapshot) is not None:
             self._cancel(active)
         for it, reason in dropped:
-            _call_drop(it.on_drop, reason)
+            self._emit_drop(it, reason)
 
     def _cancel(self, intervention: Intervention) -> None:
         with self._lock:
@@ -191,18 +198,18 @@ class AttentionDispatcher:
     def _run_prepare_item(self, item: Intervention) -> None:
         reason = "stopped" if self._stop.is_set() else self._block_reason(item)
         if reason is not None or not _is_valid(item):
-            _call_drop(item.on_drop, reason or "stale")
+            self._emit_drop(item, reason or "stale")
             return
         try:
             prepared = item.prepare()
         except Exception:
             logger.warning("Attention prepare '%s' failed", item.kind, exc_info=True)
-            _call_drop(item.on_drop, "error")
+            self._emit_drop(item, "error")
             return
         reason = "stopped" if self._stop.is_set() else self._block_reason(item)
         err = reason or ("stale" if not _is_valid(item) else self._push_ready(item, prepared))
         if err is not None:
-            _call_drop(item.on_drop, err)
+            self._emit_drop(item, err)
 
     def _pop_next_ready(self):
         with self._ready_cond:
@@ -223,7 +230,7 @@ class AttentionDispatcher:
     def _run_present_item(self, item: Intervention, prepared: Any) -> None:
         reason = self._block_reason(item)
         if reason is not None or not _is_valid(item):
-            _call_drop(item.on_drop, reason or "stale")
+            self._emit_drop(item, reason or "stale")
             return
         with self._lock:
             self._active, self._active_cancelled = item, False
