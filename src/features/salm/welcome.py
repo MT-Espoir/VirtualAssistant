@@ -12,7 +12,7 @@ from datetime import datetime
 
 from features.salm.models import Presence
 from features.salm.voice import compose_speech_system
-from llm.client import Message
+from llm.gateway import Message
 from utils.logger import get_logger
 from utils.text_norm import norm
 
@@ -193,10 +193,10 @@ class WelcomeDialogue:
                     return
                 if expired.is_set() or time.monotonic() >= deadline:
                     return
-                turn = self.llm.generate(
-                    system=system,
-                    messages=messages,
-                    tools=[],
+                turn = (
+                    self.llm.complete(lane="micro", system=system, messages=messages, tools=[])
+                    if hasattr(self.llm, "complete")
+                    else self.llm.generate(system=system, messages=messages, tools=[])
                 )
                 if getattr(turn, "tool_calls", ()):
                     self._report("Welcome LLM using fallback", {"reason": "tool_call"})

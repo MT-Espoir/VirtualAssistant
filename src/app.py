@@ -21,7 +21,7 @@ from features.activity_insights.service import handle_activity_panel
 from features.camera.service import CameraService
 from features.camera.return_coordinator import WorkstationReturnCoordinator
 from features.camera.visual_confirmation import VisualConfirmationArbiter
-from features.camera.welcome import CameraReturnWelcome, build_camera_welcome_client
+from features.camera.welcome import CameraReturnWelcome
 from features.iot.alerts import VoiceAlertPoller
 from features.iot.client import IoTClient
 from features.registry import build_registry
@@ -51,7 +51,7 @@ from services.browser_profiles import make_browser_bridge
 from services.proactive import ProactiveMonitor, compose_morning_brief, muc_sang_khi_pin_yeu
 from actions.system.system_control import read_brightness
 from services.mcp_bridge import MCPClient
-from llm.client import build_default_llm_client
+from llm.gateway import build_camera_welcome_client, build_default_gateway
 from utils.events import AssistantBus
 from runtime.attention import AttentionDispatcher
 from runtime.lifecycle import LifecycleDeps, LifecycleSupervisor, ShutdownTarget
@@ -471,15 +471,6 @@ def main():
             "llm_provider": config.LLM_PROVIDER,
         })
 
-    try:
-        llm = build_default_llm_client()
-    except RuntimeError as e:
-        print(f"Không khởi tạo được LLM: {e}")
-        if debug_log_handler is not None:
-            from utils.debug import uninstall_bus_log_handler
-            uninstall_bus_log_handler(debug_log_handler)
-        return
-
     database = None
     if config.DATA_DATABASE_ENABLED and config.DATA_DATABASE_PATH:
         try:
@@ -487,6 +478,39 @@ def main():
             logger.info("SQLite local data store sẵn sàng: %s", config.DATA_DATABASE_PATH)
         except Exception as e:
             logger.warning("Không mở được SQLite; tạm dùng kho file cũ: %s", e)
+
+    intervention_gate = InterventionGate(salm_enabled=config.SALM_ENABLED)
+    bus.subscribe_state(intervention_gate.set_assistant_state)
+    salm = None
+    agent = None
+
+    def _presence_snapshot():
+        if salm is None:
+            return None
+        snap = intervention_gate.snapshot()
+        if not snap.salm_enabled:
+            return None
+        idle = 0.0
+        try:
+            diag = salm.diagnostic()
+            idle = float(((diag.get("engine") or {}).get("idle_seconds")) or 0.0)
+        except Exception:
+            idle = 0.0
+        return (snap.presence, idle)
+
+    try:
+        llm = build_default_gateway(
+            config,
+            database=database,
+            presence_provider=_presence_snapshot,
+            abandoned_provider=lambda: agent.abandoned_count() if agent is not None else 0,
+        )
+    except RuntimeError as e:
+        print(f"Không khởi tạo được LLM: {e}")
+        if debug_log_handler is not None:
+            from utils.debug import uninstall_bus_log_handler
+            uninstall_bus_log_handler(debug_log_handler)
+        return
 
     profile = UserProfile(config.USER_PROFILE_PATH or None, database=database)
     # Persona là nguồn giọng CHUNG cho Agent lẫn mọi lane phát lời SALM. Khởi tạo trước
@@ -497,8 +521,6 @@ def main():
         mood = MoodState(baseline_valence=persona.baseline_valence(),
                          baseline_arousal=persona.baseline_arousal())
     synth = _make_speaker()
-    intervention_gate = InterventionGate(salm_enabled=config.SALM_ENABLED)
-    bus.subscribe_state(intervention_gate.set_assistant_state)
     voice_turn = AudioChannelArbiter(
         on_state_change=lambda listening, _speaking: intervention_gate.set_listening(listening),
         no_input=_NO_INPUT,

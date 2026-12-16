@@ -11,7 +11,7 @@ from difflib import SequenceMatcher
 from features.salm.checkin import checkin_text
 from features.salm.voice import compose_speech_system
 from features.salm.welcome import safe_address_form
-from llm.client import Message
+from llm.gateway import Message
 from utils.logger import get_logger
 from utils.text_norm import norm
 
@@ -312,12 +312,11 @@ class CareLanguage:
 
         def call_model():
             try:
-                turn = self.llm.generate(
-                    system=compose_speech_system(
-                        _SYSTEM, self.persona_context_provider),
-                    messages=[Message(role="user", text=prompt)],
-                    tools=[],
-                )
+                sys_p = compose_speech_system(_SYSTEM, self.persona_context_provider)
+                msgs = [Message(role="user", text=prompt)]
+                turn = (self.llm.complete(lane="micro", system=sys_p, messages=msgs, tools=[])
+                        if hasattr(self.llm, "complete")
+                        else self.llm.generate(system=sys_p, messages=msgs, tools=[]))
                 if not getattr(turn, "tool_calls", ()):
                     raw = getattr(turn, "text", None)
                     cleaned = validator(raw)

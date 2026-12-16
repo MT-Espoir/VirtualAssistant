@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 
 from agent import untrusted
-from llm.client import LLMClient, Message, ToolResult
+from llm.gateway import LLMClient, Message, ToolResult
 from agent.surface import AllTools
 from agent.results import ActionResult, Task
 from agent.tools import ActionRefused, NeedsConfirmation, ToolRegistry, turn_taint_scope
@@ -805,18 +805,20 @@ class Agent:
         if self.persona_tuner is not None:
             return self.persona_tuner(transcript, traits)
         tstr = ", ".join(f"{k}={v:.2f}" for k, v in traits.items())
-        turn = self.llm.generate(
-            system=PERSONA_TUNE_SYSTEM,
-            messages=[Message(role="user", text=f"Núm hiện tại: {tstr}\n\nHội thoại:\n{transcript}")],
-            tools=[])
+        msgs = [Message(role="user", text=f"Núm hiện tại: {tstr}\n\nHội thoại:\n{transcript}")]
+        turn = (self.llm.complete(lane="interactive", system=PERSONA_TUNE_SYSTEM, messages=msgs, tools=[])
+                if hasattr(self.llm, "complete")
+                else self.llm.generate(system=PERSONA_TUNE_SYSTEM, messages=msgs, tools=[]))
         return turn.text
 
     def _extract(self, transcript):
         """Gọi bộ trích (tiêm vào để test) hoặc LLM để rút sự thật từ đoạn hội thoại."""
         if self.extractor is not None:
             return self.extractor(transcript)
-        turn = self.llm.generate(system=EXTRACT_SYSTEM,
-                                 messages=[Message(role="user", text=transcript)], tools=[])
+        msgs = [Message(role="user", text=transcript)]
+        turn = (self.llm.complete(lane="interactive", system=EXTRACT_SYSTEM, messages=msgs, tools=[])
+                if hasattr(self.llm, "complete")
+                else self.llm.generate(system=EXTRACT_SYSTEM, messages=msgs, tools=[]))
         return turn.text
 
     # ------------------------- nhật ký kết quả ------------------------- #
@@ -995,6 +997,10 @@ class Agent:
         self._chot_luot("bo_giua_chung", "loi_hoi_het_han")
         return True
 
+    def abandoned_count(self) -> int:
+        self._abandoned_llm = [t for t in self._abandoned_llm if t.is_alive()]
+        return len(self._abandoned_llm)
+
     def _generate(self, **request):
         """Gọi model với trần `LLM_TURN_CAP_SECONDS`; quá trần trả None và bỏ kết quả muộn.
 
@@ -1011,7 +1017,8 @@ class Agent:
 
         def call():
             try:
-                box["turn"] = context.run(self.llm.generate, **request)
+                fn = (lambda **kw: self.llm.complete(lane="interactive", **kw)) if hasattr(self.llm, "complete") else self.llm.generate
+                box["turn"] = context.run(fn, **request)
             except BaseException as exc:          # chuyển lỗi về lượt chính
                 box["error"] = exc
 

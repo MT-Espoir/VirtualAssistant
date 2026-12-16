@@ -44,11 +44,11 @@ LOC_LIMITS = {
     "src/ui/avatar.py": 804,               # PR-1.3: modal dialog capture + pending debounce
     "src/voice/speech_synthesizer.py": 808,
     "src/scheduler/llm_adapter.py": 935,
-    "src/persistence/database.py": 1187,   # PR-0.4: F02 schema v5 salm_session_daily
-    "src/agent/agent.py": 1174,            # R06: dump_pending_turns (0 LLM at shutdown)
+    "src/persistence/database.py": 1220,   # GĐ2: llm_bg_budget table/methods
+    "src/agent/agent.py": 1181,            # GĐ2 Part A: LLMGateway routing
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
     "src/scheduler/service.py": 1995,      # ADR-16: unified schedule_action/list/cancel
-    "src/app.py": 1182,                    # GĐ1 exit: <=1200 LOC
+    "src/app.py": 1204,                    # GĐ2 Part A: build_default_gateway wiring
 }
 
 # Legacy cross-layer imports present at GĐ 0 start (pair-based, cleared in GĐ 1-2).
@@ -67,7 +67,7 @@ _LAYER_BLACKLIST = {
     "runtime": ("tkinter", "ui", "features", "llm.client", "llm.gemini"),
     "agent": ("tkinter", "ui", "runtime", "features", "scheduler"),
     "llm": ("agent", "runtime", "features", "ui", "persistence"),
-    "features": ("tkinter", "ui", "app", "runtime"),
+    "features": ("tkinter", "ui", "app", "runtime", "llm.client", "llm.gemini", "llm.openrouter"),
     "persistence": ("agent", "llm", "runtime", "features", "ui"),
 }
 
@@ -191,6 +191,8 @@ def test_kiss_unidirectional_import_boundaries():
 
 
 def test_dry_single_llm_gateway_and_tool_gate():
+    forbidden_clients = {"OllamaLLMClient", "RotatingGeminiClient", "GeminiModelClient", "ClaudeClient", "OpenRouterClient"}
+    forbidden_keys = {"OLLAMA_URL", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"}
     violations = []
     for path in _iter_py(SRC_DIR, skip_legacy=True):
         parts = path.relative_to(SRC_DIR).parts
@@ -200,6 +202,14 @@ def test_dry_single_llm_gateway_and_tool_gate():
         for lineno, target in _extract_imports(tree):
             if _matches_prefix(target, "anthropic") and layer != "llm":
                 violations.append(f"{rel}:{lineno} imports {target}")
+        if layer != "llm" and rel not in ("src/utils/config.py", "src/app.py"):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id in forbidden_clients:
+                    violations.append(f"{rel}:{node.lineno} references {node.id}")
+                elif isinstance(node, ast.Attribute) and node.attr in forbidden_keys:
+                    violations.append(f"{rel}:{node.lineno} accesses {node.attr}")
+                elif isinstance(node, ast.ImportFrom) and any(a.name in forbidden_clients for a in node.names):
+                    violations.append(f"{rel}:{node.lineno} imports direct LLM client")
         if rel != "src/agent/tools.py":
             for node in ast.walk(tree):
                 if (

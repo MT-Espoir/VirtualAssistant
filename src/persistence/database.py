@@ -1185,3 +1185,36 @@ class LocalDatabase:
         with self._connection() as connection:
             return {table: int(connection.execute(
                 f"SELECT COUNT(*) FROM {table}").fetchone()[0]) for table in tables}
+
+    @staticmethod
+    def _ensure_llm_bg_budget_table(connection):
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS llm_bg_budget ("
+            "day TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)"
+        )
+
+    def consume_llm_bg_budget(self, day: str, limit: int) -> bool:
+        """Atomically consume 1 background LLM quota unit for day if below limit."""
+        if int(limit) <= 0:
+            return False
+        now_s = _now()
+        with self._write() as connection:
+            self._ensure_llm_bg_budget_table(connection)
+            connection.execute(
+                "INSERT OR IGNORE INTO llm_bg_budget(day, calls, updated_at) VALUES(?, 0, ?)",
+                (str(day), now_s),
+            )
+            cur = connection.execute(
+                "UPDATE llm_bg_budget SET calls = calls + 1, updated_at = ? "
+                "WHERE day = ? AND calls < ?",
+                (now_s, str(day), int(limit)),
+            )
+            return cur.rowcount == 1
+
+    def get_llm_bg_budget(self, day: str) -> int:
+        with self._write() as connection:
+            self._ensure_llm_bg_budget_table(connection)
+            row = connection.execute(
+                "SELECT calls FROM llm_bg_budget WHERE day = ?", (str(day),)
+            ).fetchone()
+            return int(row["calls"]) if row is not None else 0
