@@ -2,6 +2,9 @@
 
 from collections import deque
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
 import threading
 import time
 from typing import Callable, Optional
@@ -127,3 +130,13 @@ class SituationState:
                 "total_drops": self._total_drops,
                 "stale_drops": self._stale_drops,
             }
+
+    def export_shadow_report(self, path) -> dict:
+        """Append one metadata-only shadow telemetry record (0 PII/transcripts) as JSONL."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        record = dict(self.shadow_report())
+        record["recorded_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        return record
