@@ -299,7 +299,7 @@ def test_k9_confirmed_error_does_not_finish_successfully(record_property):
     register_iot(registry, SimpleNamespace(iot=IoTFixture('exception')))
     call = ToolCall('iot', 'control_room_ac', {'action':'off', 'room_id':'fixture-room'})
     agent = Agent(ScriptLLM([call]), registry, outcomes=rows)
-    agent._nhiem = 2  # Persistent action in an existing untrusted context requires approval.
+    agent.stm.add("doc web", "tom tat", tainted=True)  # Persistent action in an existing untrusted context requires approval.
     agent.run('fixture IoT request')
     assert agent.pending and not rows.records
     reply = agent.run('có').text

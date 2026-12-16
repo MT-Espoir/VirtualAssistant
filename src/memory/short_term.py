@@ -30,10 +30,12 @@ class ShortTermMemory:
         """Bản sao danh sách lượt để ghép vào prompt (không cho sửa trực tiếp)."""
         return list(self.turns)
 
-    def add(self, user_text, assistant_text):
-        """Thêm một lượt trao đổi. Trả danh sách Message BỊ ĐẨY RA (evicted) do vượt giới hạn."""
-        self.turns.append(Message(role="user", text=user_text))
-        self.turns.append(Message(role="assistant", text=assistant_text))
+    def add(self, user_text, assistant_text, *, tainted=False, source_trust=None):
+        """Thêm một lượt trao đổi kèm provenance/taint. Trả danh sách Message BỊ ĐẨY RA."""
+        msg_taint = bool(tainted)
+        asst_trust = source_trust or ("external_untrusted" if msg_taint else "local_verified")
+        self.turns.append(Message(role="user", text=user_text, tainted=False, source_trust="user"))
+        self.turns.append(Message(role="assistant", text=assistant_text, tainted=msg_taint, source_trust=asst_trust))
         cap = max(self.max_turns, 0) * 2
         evicted = []
         if len(self.turns) > cap:
@@ -53,7 +55,12 @@ class ShortTermMemory:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            self.turns = [Message(role=m["role"], text=m.get("text", "")) for m in data]
+            loaded = []
+            for m in data:
+                trust = m.get("source_trust") or "legacy_unknown"
+                tainted = bool(m["tainted"]) if "tainted" in m else (trust in ("external_untrusted", "legacy_unknown"))
+                loaded.append(Message(role=m["role"], text=m.get("text", ""), tainted=tainted, source_trust=trust))
+            self.turns = loaded
         except (OSError, ValueError, KeyError) as e:
             logger.warning("Không đọc được bộ nhớ ngắn hạn: %s", e)
 
@@ -61,6 +68,10 @@ class ShortTermMemory:
         if not self.path:
             return
         try:
-            write_json(self.path, [{"role": m.role, "text": m.text} for m in self.turns])
+            write_json(self.path, [
+                {"role": m.role, "text": m.text, "tainted": bool(getattr(m, "tainted", False)),
+                 "source_trust": getattr(m, "source_trust", "user")}
+                for m in self.turns
+            ])
         except OSError as e:
             logger.error("Không lưu được bộ nhớ ngắn hạn: %s", e)

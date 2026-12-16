@@ -7,6 +7,12 @@ from urllib.error import HTTPError
 
 from agent.results import ActionResult
 from agent.tools import Tool
+from features.iot.fast import (
+    describe_ac_result,
+    describe_automation_result,
+    match_ac_automation,
+    match_ac_off_timer,
+)
 
 # Trạng thái lệnh của gateway -> (status, reason, tầng). Không trạng thái nào tới tầng
 # `device`: chưa có phép đọc trạng thái vật lý của máy lạnh (I1). Lịch hẹn tắt đã lưu
@@ -136,6 +142,41 @@ def _climate(client, action, room_id=None, timer_minutes=None,
     return _result(name, result, status, reason, layer)
 
 
+def _normalize_ac_args(args, user_text=None):
+    cleaned = dict(args or {})
+    hit = match_ac_off_timer(user_text) if user_text else None
+    if hit and hit[0] == "control_room_ac":
+        cleaned.update(hit[1])
+    return cleaned
+
+
+def _verify_ac_timer_reply(user_text, reply, actions):
+    if match_ac_off_timer(user_text or "") is None:
+        return reply
+    for act in actions or ():
+        if getattr(act, "name", None) != "control_room_ac" or getattr(act, "is_error", False):
+            continue
+        try:
+            saved = json.loads(getattr(act, "render", "") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if saved.get("status") in (
+            "scheduled", "queued_for_mqtt", "published_to_broker",
+            "received", "ir_sent", "node_result_ok_uncorrelated",
+        ) and saved.get("run_until"):
+            return reply
+    return "Tôi chưa đặt được lịch tắt máy lạnh. Bạn kiểm tra kết nối thiết bị rồi thử lại."
+
+
+def _verify_ac_automation_reply(user_text, reply, actions):
+    if match_ac_automation(user_text or "") is None:
+        return reply
+    for act in reversed(list(actions or ())):
+        if getattr(act, "name", None) == "configure_climate_automation" and not getattr(act, "is_error", False):
+            return describe_automation_result(getattr(act, "render", None))
+    return describe_automation_result(None)
+
+
 def register(reg, ctx):
     client = ctx.iot
     reg.register(Tool(
@@ -181,6 +222,9 @@ def register(reg, ctx):
             + (f" ở phòng {room_id}" if room_id else "")
             + (f" và tắt sau {timer_minutes} phút" if action == "on" and timer_minutes else
                f" sau {timer_minutes} phút" if timer_minutes else "")),
+        normalize_args=_normalize_ac_args,
+        format_direct_reply=lambda raw, args: describe_ac_result(raw, args or {}),
+        verify_turn_reply=_verify_ac_timer_reply,
     ))
     reg.register(Tool(
         name="configure_climate_automation",
@@ -192,6 +236,8 @@ def register(reg, ctx):
         persistent=True,
         # Gateway lưu bền rồi trả lại cấu hình đã lưu.
         evidence_policy="local_commit",
+        format_direct_reply=lambda raw, _args=None: describe_automation_result(raw),
+        verify_turn_reply=_verify_ac_automation_reply,
     ))
 
 

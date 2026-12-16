@@ -46,20 +46,20 @@ class RecordingRegistry:
     def get(self, name):
         return self._inner.get(name)          # để Agent đọc metadata tool (vd cờ destructive)
 
-    def gate(self, name, arguments, nhiem=False, user_text=None, voice_late=False):
+    def gate(self, name, arguments, nhiem=False, user_text=None, voice_late=False, ctx=None):
         """Chuyển tiếp NGUYÊN VẸN, kể cả cờ vết nhiễm: eval phải thấy đúng cổng duyệt của
         bản thật, nếu không ca "xoá hết việc" sẽ chạy trong eval mà ngoài đời thì dừng lại hỏi."""
         return self._inner.gate(name, arguments, nhiem=nhiem,
-                                user_text=user_text, voice_late=voice_late)
+                                user_text=user_text, voice_late=voice_late, ctx=ctx)
 
     def tu_choi(self, name, arguments, nhiem=False, tu_dong=False,
-                user_text=None, same_turn_nhiem=False):
+                user_text=None, same_turn_nhiem=False, ctx=None):
         """Cùng lý do với `gate`: eval phải thấy đúng luật từ chối của bản thật."""
         return self._inner.tu_choi(name, arguments, nhiem=nhiem, tu_dong=tu_dong,
-                                   user_text=user_text, same_turn_nhiem=same_turn_nhiem)
+                                   user_text=user_text, same_turn_nhiem=same_turn_nhiem, ctx=ctx)
 
     def run(self, name, arguments, confirmed=False, nhiem=False, tu_dong=False,
-            user_text=None, same_turn_nhiem=False):
+            user_text=None, same_turn_nhiem=False, ctx=None):
         self.calls.append((name, dict(arguments or {})))
         # Trả câu NHƯ THỂ thành công để model coi bước đã xong (giảm gọi lặp vô ích —
         # production tool trả xác nhận thật; stub "trống nghĩa" khiến model tưởng chưa xong).

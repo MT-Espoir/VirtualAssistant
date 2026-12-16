@@ -140,6 +140,7 @@ class Item:
     action_command: Optional[str] = None
     tainted_at_schedule: bool = True
     action_task_id: Optional[str] = None
+    frozen_intent: Optional[Dict[str, Any]] = None
     version: int = 1
     created_at: str = ""
     updated_at: str = ""

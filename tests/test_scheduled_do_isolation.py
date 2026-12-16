@@ -67,18 +67,17 @@ def test_scheduled_do_does_not_cancel_or_consume_interactive_pending():
     assert len(llm.seen_messages[0]) == 1  # empty STM: only current scheduled user prompt
 
 
-def test_scheduled_do_does_not_decrement_nhiem_or_write_stm():
+def test_scheduled_do_does_not_clear_taint_or_write_stm():
     reg = ToolRegistry()
     reg.register(Tool("ping", "ping", {"type": "object", "properties": {}}, lambda: "pong"))
     agent, _ = _make_agent([
         AssistantTurn(tool_calls=[ToolCall(id="1", name="ping", arguments={})]),
         AssistantTurn(text="Xong."),
     ], reg)
-    agent._nhiem = 5
-    agent.stm.add("user câu 1", "assistant câu 1")
+    agent.stm.add("user câu 1", "assistant câu 1", tainted=True)
 
     agent.run("ping giúp tôi", origin="scheduled_do", scheduled_tainted=False)
-    assert agent._nhiem == 5
+    assert agent.is_context_tainted() is True
     assert [m.text for m in agent.stm.turns] == ["user câu 1", "assistant câu 1"]
 
 
@@ -95,7 +94,7 @@ def test_scheduled_do_inherits_live_interactive_taint_and_refuses_persistent():
         AssistantTurn(tool_calls=[ToolCall(id="1", name="save_note", arguments={"text": "x"})]),
         AssistantTurn(text="Không làm."),
     ], reg)
-    agent._nhiem = 2  # interactive STM is currently tainted
+    agent.stm.add("doc web", "tom tat", tainted=True)  # interactive STM is currently tainted
 
     reply = agent.run("lưu ghi chú x", origin="scheduled_do", scheduled_tainted=False)
     assert saved == []

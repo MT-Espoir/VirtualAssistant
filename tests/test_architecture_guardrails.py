@@ -18,7 +18,7 @@ LOC_LIMITS = {
     "src/services/browser_bridge.py": 436,   # R06: is_stopped + timed stop()
     "src/features/places/tools.py": 436,
     "src/services/browser_protocol.py": 439,
-    "src/features/pim/tools.py": 440,
+    "src/features/pim/tools.py": 450,     # ADR-17: normalize_args + calendar time hook
     "src/scheduler/calendar_sources.py": 452,
     "src/scheduler/resolver.py": 467,
     "src/ui/panels.py": 468,
@@ -26,7 +26,7 @@ LOC_LIMITS = {
     "src/features/salm/late_night.py": 489,
     "src/ui/debug_panel.py": 490,
     "src/scheduler/audit.py": 505,
-    "src/agent/tools.py": 535,            # PR-0.3: turn_taint_scope
+    "src/agent/tools.py": 644,            # ADR-17: ExecutionContext, frozen_intent, Tool hooks
     "src/memory/profile.py": 520,
     "src/features/salm/windows.py": 521,
     "src/utils/config.py": 521,
@@ -35,7 +35,7 @@ LOC_LIMITS = {
     "src/research/acquire.py": 538,
     "src/features/places/deep_research.py": 539,
     "src/scheduler/expander.py": 555,
-    "src/scheduler/store.py": 688,         # ADR-16: v3 schema + ACTION legacy migration
+    "src/scheduler/store.py": 703,         # ADR-17: v4 schema frozen_intent_json
     "src/components/personality/personality_learner.py": 565,
     "src/scheduler/reminders.py": 667,     # ADR-16: single-shot ACTION claim + 0 reminders
     "src/scheduler/hud_controller.py": 716,
@@ -43,23 +43,33 @@ LOC_LIMITS = {
     "src/features/salm/runtime.py": 746,
     "src/ui/avatar.py": 804,               # PR-1.3: modal dialog capture + pending debounce
     "src/voice/speech_synthesizer.py": 808,
-    "src/scheduler/llm_adapter.py": 935,
+    "src/scheduler/llm_adapter.py": 962,   # ADR-17: 3-method SchedulerTurnGuard
     "src/persistence/database.py": 1220,   # GĐ2: llm_bg_budget table/methods
-    "src/agent/agent.py": 1181,            # GĐ2 Part A: LLMGateway routing
+    "src/agent/agent.py": 683,             # ADR-17: Data-Lineage Taint & turn_helpers extraction
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
-    "src/scheduler/service.py": 1995,      # ADR-16: unified schedule_action/list/cancel
-    "src/app.py": 1204,                    # GĐ2 Part A: build_default_gateway wiring
+    "src/scheduler/service.py": 2002,      # ADR-17: frozen_intent param on ACTION items
+    "src/app.py": 591,                     # ADR-17: GĐ2 composition-root extraction
 }
 
-# Legacy cross-layer imports present at GĐ 0 start (pair-based, cleared in GĐ 1-2).
-IMPORT_ALLOWLIST = {
-    ("llm.prompts", "features.contract"),
-    ("llm.prompt_texts", "agent.untrusted"),
-    ("agent.router", "features.contract"),
-    ("agent.agent", "features.pim.tools"),
-    ("agent.agent", "features.iot.fast"),
-    ("agent.agent", "scheduler.alice_bridge"),
-    ("agent.agent", "scheduler.llm_contract"),
+# Legacy cross-layer imports cleared at GĐ 2 exit.
+IMPORT_ALLOWLIST = set()
+
+_SRC_TOP_MODULES = {
+    p.stem for p in SRC_DIR.iterdir()
+    if p.name != "__init__.py" and (p.is_dir() or p.suffix == ".py")
+}
+
+_LAYER_INTERNAL_WHITELIST = {
+    "ui": ("ui", "utils"),
+    "runtime": ("runtime", "agent", "llm.gateway", "voice", "utils", "services.routines"),
+    "agent": ("agent", "llm.gateway", "llm.prompts", "memory", "voice", "utils", "actions"),
+    "llm": ("llm", "utils"),
+    "features": (
+        "features", "agent.tools", "agent.results", "agent.untrusted",
+        "llm.gateway", "services", "actions", "persistence", "scheduler",
+        "research", "voice", "utils",
+    ),
+    "persistence": ("persistence", "utils"),
 }
 
 _LAYER_BLACKLIST = {
@@ -179,6 +189,7 @@ def test_kiss_unidirectional_import_boundaries():
             if _matches_prefix(target, "tkinter") and layer != "ui":
                 violations.append(f"{_rel(path)}:{lineno} imports tkinter")
                 continue
+            blocked = False
             for forbidden in _LAYER_BLACKLIST.get(layer, ()):
                 if _matches_prefix(target, forbidden):
                     allowed = any(
@@ -187,7 +198,27 @@ def test_kiss_unidirectional_import_boundaries():
                     )
                     if not allowed:
                         violations.append(f"{_rel(path)}:{lineno} {src_mod} -> {target}")
+                        blocked = True
+            if blocked or layer not in _LAYER_INTERNAL_WHITELIST:
+                continue
+            top = target.split(".")[0]
+            if top in _SRC_TOP_MODULES:
+                wl = _LAYER_INTERNAL_WHITELIST[layer]
+                if not any(_matches_prefix(target, prefix) for prefix in wl):
+                    violations.append(f"{_rel(path)}:{lineno} {src_mod} -> {target} (outside whitelist)")
     assert not violations, "Forbidden cross-layer imports:\n" + "\n".join(violations)
+
+
+def test_phase2_no_legacy_nhiem_attribute():
+    hits = []
+    for path in _iter_py(SRC_DIR, skip_legacy=True):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "_nhiem":
+                hits.append(f"{_rel(path)}:{node.lineno}")
+            elif isinstance(node, ast.Attribute) and node.attr == "_nhiem":
+                hits.append(f"{_rel(path)}:{node.lineno}")
+    assert not hits, "Legacy _nhiem countdown attribute still exists:\n" + "\n".join(hits)
 
 
 def test_dry_single_llm_gateway_and_tool_gate():

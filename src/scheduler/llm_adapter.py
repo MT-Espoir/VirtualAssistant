@@ -933,3 +933,30 @@ def remove_core_task(core: SchedulerService, keyword: str) -> str:
         return f"Có {len(matches)} việc khớp: {names}. Bạn muốn xoá việc nào?"
     removed = core.cancel_item(matches[0].id, expected_version=matches[0].version, actor="llm")
     return f'Đã xoá việc: "{removed.title}".'
+
+
+_SCHEDULE_TOOL_NAMES = frozenset({
+    "schedule_reminder",
+    "schedule_action",
+    "list_reminders",
+    "cancel_reminder",
+    "smart_schedule",
+})
+
+
+class SchedulerTurnGuard:
+    """Fixed 3-method turn guard keeping schedule prompt/verification out of Agent."""
+
+    def prompt_suffix(self, tools) -> str:
+        from scheduler.llm_contract import format_14day_calendar_prompt
+        has_sched = any(spec.get("name") in _SCHEDULE_TOOL_NAMES for spec in (tools or ()))
+        return ("\n\n" + format_14day_calendar_prompt()) if has_sched else ""
+
+    def scope(self):
+        return turn_decision_scope()
+
+    def verify(self, reply: str) -> str:
+        decs = current_turn_decisions()
+        if decs and not verify_turn_response_times(reply, decs):
+            return fallback_for_turn_decisions(decs)
+        return reply

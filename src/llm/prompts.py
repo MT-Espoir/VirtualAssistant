@@ -11,7 +11,7 @@ phần đuôi của prompt phân loại — còn mỗi feature mang theo `prompt
 `router_hint` (dạy model NHẬN RA). Hàm ở đây ghép chúng lại từ `LoadReport`.
 """
 
-from features.contract import GENERAL_CASE
+from utils.text_norm import GENERAL_CASE
 from llm import prompt_texts
 
 

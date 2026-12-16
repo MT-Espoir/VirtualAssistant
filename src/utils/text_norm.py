@@ -7,6 +7,8 @@ Gom về một chỗ thay vì lặp ở nhiều module; nhờ vậy lỗi kiểu
 import string
 import unicodedata
 
+GENERAL_CASE = "general"
+
 
 def strip_accents(s):
     """Bỏ dấu tiếng Việt. 'đ'/'Đ' (U+0111/0110) không bị NFD tách nên map tay.

@@ -170,7 +170,7 @@ def test_sqlite_v2_to_v3_migration_preserves_fk_and_children(tmp_path: Path):
 
     store = SchedulerStore(db)
     with store.read() as c:
-        assert int(c.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 3
+        assert int(c.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 4
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
         assert c.execute("SELECT title FROM items WHERE id = 10").fetchone()["title"] == "Họp cũ"
         assert c.execute("SELECT COUNT(*) FROM reminders WHERE item_id = 10").fetchone()[0] == 1

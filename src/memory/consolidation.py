@@ -8,7 +8,12 @@ Agent điều phối lượt gọi LLM; file này chỉ có prompt + hàm THUẦ
 import hashlib
 import re
 
+from llm.gateway import Message, call_llm
+from utils.config import config
+from utils.logger import get_logger
 from utils.text_norm import norm
+
+logger = get_logger(__name__)
 
 
 EXTRACT_SYSTEM = (
@@ -99,3 +104,89 @@ def supporting_evidence(transcript, fact_text, max_quote=240):
         (transcript or "").encode("utf-8")).hexdigest()
     return {"quote": best[1][:max_quote], "confidence": round(confidence, 3),
             "source_id": source_id}
+
+
+def _call_llm_text(llm, system_prompt, user_prompt):
+    msgs = [Message(role="user", text=user_prompt)]
+    turn = call_llm(llm, lane="interactive", system=system_prompt, messages=msgs, tools=[])
+    return turn.text
+
+
+def extract_facts_from_transcript(transcript, *, llm, profile, extractor=None):
+    try:
+        raw = extractor(transcript) if extractor is not None else _call_llm_text(llm, EXTRACT_SYSTEM, transcript)
+    except Exception as e:
+        logger.warning("Củng cố trí nhớ dài hạn lỗi: %s", e)
+        return
+    facts = parse_extracted_facts(raw)
+    ghi = 0
+    for fact in facts:
+        evidence = supporting_evidence(transcript, fact["text"])
+        if evidence is None:
+            logger.info("🛡 bỏ candidate không có câu người dùng làm bằng chứng")
+            continue
+        meta = {
+            "evidence": {"quote": evidence["quote"], "extractor_output": fact},
+            "confidence": evidence["confidence"],
+            "source_id": evidence["source_id"],
+        }
+        if fact.get("kind") == "event":
+            profile.add_event(fact["text"], when=fact.get("when"), **meta)
+            ghi += 1
+        elif config.LTM_AUTO_FACTS:
+            profile.add_auto_fact(fact["text"], **meta)
+            ghi += 1
+    if ghi:
+        logger.info("🧠 củng cố %d điều vào trí nhớ dài hạn", ghi)
+    if facts and ghi < len(facts):
+        logger.info("🛡 bỏ %d sự thật tự suy (LTM_AUTO_FACTS tắt)", len(facts) - ghi)
+
+
+def tune_persona_from_transcript(
+    transcript, *, llm, persona, mood, persona_tuner=None,
+    parse_nudges_fn=None, persona_tune_system="",
+):
+    traits = persona.data.get("traits", {})
+    try:
+        if persona_tuner is not None:
+            raw = persona_tuner(transcript, traits)
+        else:
+            tstr = ", ".join(f"{k}={v:.2f}" for k, v in traits.items())
+            raw = _call_llm_text(llm, persona_tune_system, f"Núm hiện tại: {tstr}\n\nHội thoại:\n{transcript}")
+    except Exception as e:
+        logger.warning("Tinh chỉnh nhân cách lỗi: %s", e)
+        return
+    nudges = parse_nudges_fn(raw) if parse_nudges_fn is not None else {}
+    for trait, delta in nudges.items():
+        persona.adjust(trait, delta)
+    if nudges and mood is not None:
+        mood.set_baseline(persona.baseline_valence(), persona.baseline_arousal())
+    if nudges:
+        logger.info("🎭 tinh chỉnh %d núm tính cách", len(nudges))
+
+
+def consolidate_turns(
+    turns, *, llm, profile, persona, mood, auto_extract, auto_tune,
+    extractor=None, persona_tuner=None, parse_nudges_fn=None,
+    persona_tune_system="", tainted=False,
+):
+    """Extract facts and/or tune persona from evicted STM turns; skips if tainted."""
+    if not turns:
+        return
+    if tainted or any(getattr(m, "tainted", False) for m in turns):
+        logger.info("🛡 bỏ củng cố trí nhớ: ngữ cảnh có nội dung ngoài")
+        return
+    transcript = "\n".join(
+        f"{'Người dùng' if m.role == 'user' else 'Trợ lý'}: {m.text}"
+        for m in turns if m.text
+    )
+    if not transcript.strip():
+        return
+    if auto_extract and profile is not None:
+        extract_facts_from_transcript(transcript, llm=llm, profile=profile, extractor=extractor)
+    if auto_tune and persona is not None:
+        tune_persona_from_transcript(
+            transcript, llm=llm, persona=persona, mood=mood,
+            persona_tuner=persona_tuner, parse_nudges_fn=parse_nudges_fn,
+            persona_tune_system=persona_tune_system,
+        )

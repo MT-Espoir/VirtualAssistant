@@ -206,6 +206,18 @@ class LLMGateway:
         return self.complete(lane="interactive", system=system, messages=messages, tools=tools)
 
 
+def call_llm(llm: Any, *, lane: str = "interactive", **kw) -> AssistantTurn:
+    """Invoke `complete(lane=...)` on LLMGateway/custom fakes, else fallback to `.generate(...)`."""
+    has_complete = (
+        isinstance(llm, LLMGateway)
+        or "complete" in getattr(llm, "__dict__", {})
+        or callable(getattr(type(llm), "complete", None))
+    )
+    if has_complete:
+        return llm.complete(lane=lane, **kw)
+    return llm.generate(**kw)
+
+
 def build_default_gateway(cfg, *, database=None, presence_provider=None,
                           abandoned_provider=None) -> LLMGateway:
     """Build the default LLM client wrapped in LLMGateway with durable background budget."""
