@@ -35,7 +35,7 @@ LOC_LIMITS = {
     "src/research/acquire.py": 538,
     "src/features/places/deep_research.py": 539,
     "src/scheduler/expander.py": 555,
-    "src/scheduler/store.py": 703,         # ADR-17: v4 schema frozen_intent_json
+    "src/scheduler/store.py": 726,         # ADR-20: v5 schema adding GOAL kind
     "src/components/personality/personality_learner.py": 565,
     "src/scheduler/reminders.py": 667,     # ADR-16: single-shot ACTION claim + 0 reminders
     "src/scheduler/hud_controller.py": 716,
@@ -48,7 +48,7 @@ LOC_LIMITS = {
     "src/agent/agent.py": 693,             # GĐ3A: pending_turn_sink wiring
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
     "src/scheduler/service.py": 2002,      # ADR-17: frozen_intent param on ACTION items
-    "src/app.py": 596,                     # ADR-19: proposal decision UI command wiring
+    "src/app.py": 598,                     # ADR-20: Phase 4 opt-in background jobs wiring
 }
 
 # Legacy cross-layer imports cleared at GĐ 2 exit.

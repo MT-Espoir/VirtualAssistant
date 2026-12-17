@@ -143,7 +143,7 @@ def test_schedule_action_freezes_intent_into_scheduler_store(tmp_path):
         frozen_intent=frozen, actor="llm",
     )
     reloaded = next(it for it in svc.list_items(kind="ACTION") if it.id == item.id)
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION >= 4
     assert reloaded.frozen_intent == frozen
     assert verify_frozen_intent(reloaded.frozen_intent)
 

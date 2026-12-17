@@ -25,6 +25,7 @@ from services.contacts import ContactStore
 from services.location import LocationStore
 from services.mcp_bridge import MCPClient
 from services.proactive import ProactiveMonitor, muc_sang_khi_pin_yeu
+from services.background_jobs import BackgroundJobDeps, BackgroundJobState, run_opt_in_background_tick
 from services.proposals import ProposalBox
 from services.routines import RoutineStore
 from utils.attention import Intervention
@@ -126,6 +127,8 @@ def build_agent_surface(cfg, llm, report, logger):
 def build_proactive_monitor(
     cfg, *, agent, profile, scheduler_service, proactive_dispatcher,
     synth, bus, say_fn, submit_speech_fn, compose_brief_fn, record_task_fn, logger,
+    database=None, llm=None, persona=None, mood=None, situation=None,
+    proposal_box=None, schedule_hud=None,
 ):
     """Build ProactiveMonitor for morning brief and low-battery alerts."""
     if not cfg.PROACTIVE_ENABLED:
@@ -161,9 +164,16 @@ def build_proactive_monitor(
             cancel=(lambda: synth.stop()) if synth is not None else None,
         ))
 
+    bg_deps = BackgroundJobDeps(
+        database=database, llm=llm, provider=getattr(cfg, "LLM_PROVIDER", "ollama"),
+        persona=persona, mood=mood, scheduler_service=scheduler_service,
+        proposal_box=proposal_box, bus=bus, situation=situation, schedule_hud=schedule_hud,
+    )
+    bg_state = BackgroundJobState()
     return ProactiveMonitor(
         on_brief=_on_brief, on_battery=_on_battery,
         brief_time=(bh, bm), battery_threshold=cfg.BATTERY_ALERT_THRESHOLD,
+        on_idle_tick=lambda: run_opt_in_background_tick(bg_deps, bg_state),
     )
 
 
@@ -233,7 +243,7 @@ def build_panel_ui_commands(
 
 def make_apply_control(
     *, bus, debug_state, emit_debug, camera, on_head_motion,
-    reminder_engine, get_win, debug_handler_box,
+    reminder_engine, get_win, debug_handler_box, agent=None,
 ):
     """Return live control toggle handler wired to SystemControls."""
     def _apply_control(key, enabled):
@@ -282,6 +292,10 @@ def make_apply_control(
             camera.set_emotion_enabled(enabled)
         elif key == "feature.schedule" and reminder_engine is not None:
             (reminder_engine.start_thread if enabled else reminder_engine.stop_thread)()
+        elif key == "consent.r4.background_memory_consolidation" and agent is not None:
+            agent.auto_extract = bool(enabled)
+        elif key == "consent.r4.background_persona_tuning" and agent is not None:
+            agent.auto_tune = bool(enabled)
 
     return _apply_control
 

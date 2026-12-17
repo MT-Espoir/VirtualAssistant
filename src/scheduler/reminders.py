@@ -89,7 +89,7 @@ def sync_reminders_for_item(
         return 0
 
     now_dt = ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
-    if item.status != "SCHEDULED" or item.kind == "ACTION":
+    if item.status != "SCHEDULED" or item.kind not in ("EVENT", "TASK"):
         conn.execute(
             "DELETE FROM reminders WHERE item_id = ? AND status = 'PENDING'",
             (item.id,),

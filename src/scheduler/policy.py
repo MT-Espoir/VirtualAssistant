@@ -40,6 +40,8 @@ def derive_hardness(
 
     if norm_kind == "EVENT":
         return "STRICT"
+    if norm_kind == "GOAL":
+        return "SOFT"
     return "STRICT" if norm_flex == "FIXED" else "SOFT"
 
 

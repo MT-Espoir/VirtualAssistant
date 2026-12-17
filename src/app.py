@@ -479,12 +479,6 @@ def main():
             summary_text, missed_rems, closing_event=app_closing, schedule_hud=schedule_hud,
         )
 
-    monitor = build_proactive_monitor(
-        config, agent=agent, profile=profile, scheduler_service=scheduler_service,
-        proactive_dispatcher=proactive_dispatcher, synth=synth, bus=bus, say_fn=_say,
-        submit_speech_fn=_submit_proactive_speech, compose_brief_fn=_compose_brief,
-        record_task_fn=_record_task, logger=logger,
-    )
     voice_io = _make_voice_input()
     voice_io_box[0] = voice_io
     turn_controller = TurnController(TurnDeps(
@@ -516,7 +510,7 @@ def main():
     apply_control = make_apply_control(
         bus=bus, debug_state=debug_state, emit_debug=emit_debug_if_enabled, camera=camera,
         on_head_motion=on_head_motion, reminder_engine=reminder_engine,
-        get_win=lambda: win_box[0], debug_handler_box=debug_handler_box,
+        get_win=lambda: win_box[0], debug_handler_box=debug_handler_box, agent=agent,
     )
     system_controls = SystemControls(report, camera, apply_live=apply_control, iot=iot_client, browser=browser)
     restart_requested = threading.Event()
@@ -534,6 +528,14 @@ def main():
         agent=agent, agent_lock=_AGENT_LOCK, bus=bus, synth=synth, say_fn=_say,
         run_from_panel_fn=_run_from_panel, salm=salm, activity_insights=activity_insights,
         schedule_hud=schedule_hud, logger=logger,
+    )
+    monitor = build_proactive_monitor(
+        config, agent=agent, profile=profile, scheduler_service=scheduler_service,
+        proactive_dispatcher=proactive_dispatcher, synth=synth, bus=bus, say_fn=_say,
+        submit_speech_fn=_submit_proactive_speech, compose_brief_fn=_compose_brief,
+        record_task_fn=_record_task, logger=logger, database=database, llm=llm,
+        persona=persona, mood=mood, situation=situation,
+        proposal_box=ui_commands.proposal_box, schedule_hud=schedule_hud,
     )
     win = AvatarWindow(
         bus=bus, title="Trợ lý AI", emotion_hold_ms=0 if config.PERSONA_ENABLED else None,

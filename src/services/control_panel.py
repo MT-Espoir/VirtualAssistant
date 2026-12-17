@@ -4,6 +4,7 @@ import math
 import threading
 
 from utils.config import config
+from utils.consent import grant_r4_consent, has_r4_consent, revoke_r4_consent
 from utils.control_settings import controls
 
 
@@ -86,6 +87,14 @@ LIVE = {"DEBUG_PANEL_ENABLED", "CAMERA_ENABLED", "CAMERA_FACE_ENABLED", "CAMERA_
         "IOT_ENABLED", "IOT_COMMANDS_ENABLED", "IOT_AUTOMATION_ENABLED",
         "IOT_VOICE_ALERTS_ENABLED", "FAST_COMMANDS", "ROUTINE_BATCH_LLM"}
 
+R4_CONSENT_SECTION = "Quyền trí tuệ nền (R4)"
+R4_CONSENT_LABELS = {
+    "background_memory_consolidation": "Củng cố trí nhớ khi rảnh (R4)",
+    "background_persona_tuning": "Tinh chỉnh tính cách khi rảnh (R4)",
+    "proactive_proposals": "Đề xuất chủ động qua thẻ xem trước (R4)",
+    "cloud_memory_projection": "Gửi trí nhớ không nhạy cảm lên cloud LLM (R4)",
+}
+
 
 def validate_threshold(value):
     if type(value) not in (int, float) or not math.isfinite(value) or not 16 <= value <= 50:
@@ -158,6 +167,10 @@ class SystemControls:
                          "section": "Nhóm công cụ", "enabled": values.get("feature." + feature.name, True),
                          "pending": False, "mode": "Áp dụng ngay",
                          "unavailable": self.skipped.get(feature.name)})
+        for scope, label in R4_CONSENT_LABELS.items():
+            rows.append({"key": f"consent.r4.{scope}", "label": label, "section": R4_CONSENT_SECTION,
+                         "enabled": has_r4_consent(scope, self.store), "pending": False,
+                         "mode": "Áp dụng ngay"})
         camera = self.camera.status() if self.camera is not None else None
         camera_diagnostics = {}
         if camera:
@@ -202,6 +215,21 @@ class SystemControls:
         return self.snapshot()
 
     def set(self, key, enabled):
+        if isinstance(key, str) and key.startswith("consent.r4."):
+            scope = key[len("consent.r4."):]
+            if scope not in R4_CONSENT_LABELS or type(enabled) is not bool:
+                raise ValueError("Công tắc không hợp lệ")
+            previous = has_r4_consent(scope, self.store)
+            (grant_r4_consent(scope, settings=self.store, actor="user_ui")
+             if enabled else revoke_r4_consent(scope, settings=self.store))
+            try:
+                if self.apply_live:
+                    self.apply_live(key, enabled)
+            except Exception:
+                (grant_r4_consent(scope, settings=self.store, actor="user_ui")
+                 if previous else revoke_r4_consent(scope, settings=self.store))
+                raise
+            return self.snapshot()
         known = key in {k for flags in FLAG_GROUPS.values() for k in flags} or key in {"feature." + f.name for f in self.features}
         if not known or type(enabled) is not bool:
             raise ValueError("Công tắc không hợp lệ")
