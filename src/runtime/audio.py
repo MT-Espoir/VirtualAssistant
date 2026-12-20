@@ -162,10 +162,22 @@ def tts_active(synth) -> bool:
 
 def _poll_barge_in(recorder, recognizer, synth, bargein_words):
     audio = recorder.listen_once(max_seconds=BARGE_IN_LISTEN_SECONDS, start_timeout_s=BARGE_IN_LISTEN_SECONDS)
+    capture = getattr(recorder, "last_capture", None)
     recorder.reset()
     active = tts_active(synth)
     if audio is None or not bargein_words:
         return active, False, None
+    verifier = getattr(recorder, "speaker_verifier", None)
+    if verifier is not None:
+        check = verifier.verify(
+            audio,
+            sample_rate=getattr(recorder, "rate", 16000),
+            speech_seconds=getattr(capture, "speech_seconds", None),
+            trailing_silence_s=getattr(capture, "trailing_silence_seconds", 0.0),
+            pre_roll_s=getattr(capture, "pre_roll_seconds", 0.0),
+        )
+        if not check.accepted:
+            return active, False, None
     heard = recognizer.recognize_speech_from_data(audio)
     if not heard:
         return active, False, None
@@ -203,7 +215,7 @@ def speak_and_watch(audio_io: AudioIO, text, emotion, mark_fn=None):
         }, level="SUCCESS")
     return None
 
-def listen_voice(recorder, recognizer, bus, mark_fn=None):
+def listen_voice(recorder, recognizer, bus, mark_fn=None, speaker_verifier=None):
     """Capture one utterance from mic and transcribe; return NO_INPUT on silence."""
     mark = mark_fn or _default_mark
     bus.emit(state="listening", text="Đang lắng nghe...")
@@ -216,6 +228,30 @@ def listen_voice(recorder, recognizer, bus, mark_fn=None):
     capture = getattr(recorder, "last_capture", None)
     if getattr(capture, "ended_by_silence", False):
         mark("vad_end_proxy", seconds_ago=getattr(capture, "trailing_silence_seconds", 0.0))
+
+    verifier = speaker_verifier if speaker_verifier is not None else getattr(recorder, "speaker_verifier", None)
+    verify_result = None
+    if verifier is not None:
+        verify_result = verifier.verify(
+            audio_data,
+            sample_rate=getattr(recorder, "rate", 16000),
+            speech_seconds=getattr(capture, "speech_seconds", None),
+            trailing_silence_s=getattr(capture, "trailing_silence_seconds", 0.0),
+            pre_roll_s=getattr(capture, "pre_roll_seconds", 0.0),
+        )
+        if not verify_result.accepted:
+            score_txt = f"{verify_result.score:.2f}" if verify_result.score is not None else "n/a"
+            print(f"(bỏ qua — không khớp giọng chủ máy, score={score_txt} < {verify_result.threshold:.2f})")
+            bus.emit_debug("voice", "Từ chối giọng không khớp chủ máy", {
+                "event_code": "speaker_rejected",
+                "score": verify_result.score,
+                "threshold": verify_result.threshold,
+                "reason": verify_result.reason,
+                "duration_s": verify_result.duration_s,
+            }, level="DEBUG")
+            bus.emit(state="idle")
+            return NO_INPUT
+
     text = recognizer.recognize_speech_from_data(audio_data)
     if not text:
         print("Không nghe rõ, vui lòng thử lại.")
@@ -228,10 +264,14 @@ def listen_voice(recorder, recognizer, bus, mark_fn=None):
                          capture=capture_data,
                          engine=getattr(result, "engine", getattr(recognizer, "engine", None)))
     print(f"🎤 Đã nghe: {text}")
-    bus.emit_debug("voice", f"Người dùng: {text}", {
+    debug_meta = {
         "source": "microphone", "stt_engine": utt.engine, "stt_confidence": utt.confidence,
         "alternative_count": len(utt.alternatives), "capture": utt.capture,
-    })
+    }
+    if verify_result is not None:
+        debug_meta["speaker_score"] = verify_result.score
+        debug_meta["speaker_reason"] = verify_result.reason
+    bus.emit_debug("voice", f"Người dùng: {text}", debug_meta)
     return utt
 
 def read_next_input(voice_io, bus, no_input=NO_INPUT, mark_fn=None):

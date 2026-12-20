@@ -133,6 +133,29 @@ class Config:
     SPEECH_START_TIMEOUT_SECONDS = _get_float("SPEECH_START_TIMEOUT_SECONDS", 15.0)
     SPEECH_PRE_ROLL_SECONDS = _get_float("SPEECH_PRE_ROLL_SECONDS", 0.35)
     SPEECH_THRESHOLD_RATIO = _get_float("SPEECH_THRESHOLD_RATIO", 1.2)
+    # VAD: silero (mặc định, ONNX; thiếu model/onnxruntime thì tự lùi về rms) | rms (ngưỡng năng lượng)
+    VAD_ENGINE = _get("VAD_ENGINE", "silero")
+    VAD_THRESHOLD = _get_float("VAD_THRESHOLD", 0.5)   # xác suất Silero coi là tiếng nói
+    VAD_MODEL_PATH = _get("VAD_MODEL_PATH", "")        # trống = dùng model trong gói silero-vad
+    # Nguồn thu audio: mic (PyAudio nội bộ) | websocket (ESP32 + INMP441 stream raw PCM 16kHz)
+    AUDIO_INPUT_SOURCE = _get("AUDIO_INPUT_SOURCE", "mic")
+    WS_AUDIO_HOST = _get("WS_AUDIO_HOST", "0.0.0.0")
+    WS_AUDIO_PORT = _get_int("WS_AUDIO_PORT", 8766)
+    WS_AUDIO_PATH = _get("WS_AUDIO_PATH", "/ws/audio")
+    WS_AUDIO_TOKEN = _get("WS_AUDIO_TOKEN", "")
+    # Tiền xử lý & khử ồn trước VAD (đồng bộ 16 kHz cho INMP441/mic)
+    AUDIO_HPF_ENABLED = _get_bool("AUDIO_HPF_ENABLED", True)
+    AUDIO_HPF_CUTOFF_HZ = _get_float("AUDIO_HPF_CUTOFF_HZ", 90.0)
+    DENOISE_ENGINE = _get("DENOISE_ENGINE", "gtcrn")      # gtcrn | none
+    DENOISE_MODEL_PATH = _get("DENOISE_MODEL_PATH", "")   # trống = src/models/audio/gtcrn_simple.onnx
+    DENOISE_FOR_STT = _get_bool("DENOISE_FOR_STT", True)
+    # Xác thực người nói (Sherpa-ONNX) đặt sau Silero VAD, trước STT.
+    # Mặc định tắt cho tới khi người dùng chạy `python scripts/enroll_speaker.py`.
+    SPEAKER_VERIFY_ENABLED = _get_bool("SPEAKER_VERIFY_ENABLED", False)
+    SPEAKER_VERIFY_MODEL_PATH = _get("SPEAKER_VERIFY_MODEL_PATH", "")
+    SPEAKER_VOICEPRINT_PATH = _get("SPEAKER_VOICEPRINT_PATH", "data/voiceprints/owner.json")
+    SPEAKER_VERIFY_THRESHOLD = _get_float("SPEAKER_VERIFY_THRESHOLD", 0.55)
+    SPEAKER_VERIFY_MIN_SPEECH_S = _get_float("SPEAKER_VERIFY_MIN_SPEECH_S", 0.8)
 
     # --- Nhận dạng giọng nói (STT) ---
     STT_LANGUAGE = _get("STT_LANGUAGE", "vi-VN")

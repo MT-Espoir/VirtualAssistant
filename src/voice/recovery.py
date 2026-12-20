@@ -183,18 +183,51 @@ def make_voice_input(cfg, log=None):
     """Dựng (recorder, recognizer) cho micro, hoặc None khi INPUT_MODE=text / fallback auto."""
     if cfg.INPUT_MODE == "text":
         return None
+    audio_source = None
     try:
         from voice.recorder import Recorder
         from voice.speech_recognizer import SpeechRecognizer
+        if str(getattr(cfg, "AUDIO_INPUT_SOURCE", "mic")).lower() == "websocket":
+            from voice.ws_audio_source import WsAudioSource
+            audio_source = WsAudioSource(
+                host=getattr(cfg, "WS_AUDIO_HOST", "0.0.0.0"),
+                port=getattr(cfg, "WS_AUDIO_PORT", 8766),
+                path=getattr(cfg, "WS_AUDIO_PATH", "/ws/audio"),
+                token=getattr(cfg, "WS_AUDIO_TOKEN", ""),
+                sample_rate=cfg.SAMPLE_RATE,
+                channels=cfg.CHANNELS,
+            )
+            audio_source.start()
         recorder = Recorder(
             channels=cfg.CHANNELS, rate=cfg.SAMPLE_RATE, chunk=cfg.CHUNK_SIZE,
             speech_threshold_ratio=cfg.SPEECH_THRESHOLD_RATIO,
             silence_duration=cfg.SILENCE_DURATION, max_utterance_s=cfg.MAX_UTTERANCE_SECONDS,
             speech_start_timeout_s=cfg.SPEECH_START_TIMEOUT_SECONDS,
             pre_roll_s=cfg.SPEECH_PRE_ROLL_SECONDS,
+            audio_source=audio_source,
+            vad_engine=getattr(cfg, "VAD_ENGINE", "silero"),
+            vad_threshold=getattr(cfg, "VAD_THRESHOLD", 0.5),
+            vad_model_path=getattr(cfg, "VAD_MODEL_PATH", ""),
+            hpf_enabled=getattr(cfg, "AUDIO_HPF_ENABLED", True),
+            hpf_cutoff_hz=getattr(cfg, "AUDIO_HPF_CUTOFF_HZ", 90.0),
+            denoise_engine=getattr(cfg, "DENOISE_ENGINE", "gtcrn"),
+            denoise_model_path=getattr(cfg, "DENOISE_MODEL_PATH", ""),
+            denoise_for_stt=getattr(cfg, "DENOISE_FOR_STT", True),
         )
+        recorder.speaker_verifier = None
+        if getattr(cfg, "SPEAKER_VERIFY_ENABLED", False):
+            from voice.speaker_verifier import SpeakerVerifier
+            recorder.speaker_verifier = SpeakerVerifier.load(
+                model_path=getattr(cfg, "SPEAKER_VERIFY_MODEL_PATH", ""),
+                voiceprint_path=getattr(cfg, "SPEAKER_VOICEPRINT_PATH", "data/voiceprints/owner.json"),
+                threshold=getattr(cfg, "SPEAKER_VERIFY_THRESHOLD", 0.55),
+                min_speech_s=getattr(cfg, "SPEAKER_VERIFY_MIN_SPEECH_S", 0.8),
+                sample_rate=cfg.SAMPLE_RATE,
+            )
         return recorder, SpeechRecognizer(language=cfg.STT_LANGUAGE, engine=cfg.STT_ENGINE)
     except Exception as exc:
+        if audio_source is not None:
+            audio_source.stop()
         if cfg.INPUT_MODE == "voice":
             raise
         if log is not None:

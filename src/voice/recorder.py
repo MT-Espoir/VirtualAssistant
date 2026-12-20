@@ -46,6 +46,9 @@ class CaptureInfo:
     tail_quiet_fraction: float = 0.0
     tail_rms_p20: int = 0
     tail_rms_p80: int = 0
+    vad_engine: str = "rms"
+    denoise_engine: str = "none"
+    hpf_enabled: bool = False
 
     def to_dict(self):
         return asdict(self)
@@ -56,7 +59,11 @@ class Recorder:
                  speech_threshold_ratio=1.2, calibration_duration=1.0,
                  recalibration_interval=60,  # Thêm tham số recalibration_interval - giây
                  silence_duration=1.5, max_utterance_s=15.0,
-                 speech_start_timeout_s=15.0, pre_roll_s=0.35, audio_source=None):
+                 speech_start_timeout_s=15.0, pre_roll_s=0.35, audio_source=None,
+                 vad_engine="rms", vad_threshold=0.5, vad_model_path="",
+                 hpf_enabled=False, hpf_cutoff_hz=90.0,
+                 denoise_engine="none", denoise_model_path="",
+                 denoise_for_stt=True):
         """
         Initialize recorder with audio settings
         
@@ -101,7 +108,35 @@ class Recorder:
         # Giữ một đoạn ngắn ngay trước chunk vượt ngưỡng để không mất phụ âm đầu nhẹ.
         self.pre_roll_s = max(0.0, float(pre_roll_s))
         self.last_capture = CaptureInfo(threshold=self.silence_threshold)
-        
+
+        # VAD: "silero" (neural, lọc tạp âm không phải tiếng người) | "rms" (ngưỡng năng lượng).
+        # Silero lỗi/thiếu model -> tự lùi về RMS để micro vẫn chạy.
+        self.vad_threshold = float(vad_threshold)
+        self.vad = None
+        if str(vad_engine).lower() == "silero":
+            from voice.silero_vad import SileroVAD
+            self.vad = SileroVAD.load(sample_rate=rate, model_path=vad_model_path)
+        self.vad_engine = "silero" if self.vad else "rms"
+
+        # Tiền xử lý: High-Pass Filter (cắt DC offset & bass trầm < 80-100 Hz)
+        # và khử ồn GTCRN 16 kHz (FP32 ONNX; thiếu model tự lùi về "none").
+        self.hpf = None
+        if hpf_enabled:
+            try:
+                from voice.audio_filters import HighPassFilter
+                self.hpf = HighPassFilter(cutoff_hz=hpf_cutoff_hz, sample_rate=rate)
+            except Exception as exc:
+                logger.warning("Không bật được HighPassFilter (%s) — bỏ qua HPF.", exc)
+        self.hpf_enabled = self.hpf is not None
+
+        self.denoise_for_stt = bool(denoise_for_stt)
+        self.denoiser = None
+        if str(denoise_engine).lower() == "gtcrn":
+            from voice.denoiser import GTCRNDenoiser
+            self.denoiser = GTCRNDenoiser.load(sample_rate=rate, model_path=denoise_model_path)
+        self.denoise_engine = "gtcrn" if self.denoiser else "none"
+        logger.info("Audio pipeline: hpf=%s, denoise=%s (for_stt=%s), vad=%s",
+                    self.hpf_enabled, self.denoise_engine, self.denoise_for_stt, self.vad_engine)
         # Recalibration tracking
         self.last_calibration_time = 0
         self.recalibration_interval = recalibration_interval  # seconds
@@ -147,13 +182,19 @@ class Recorder:
             
             # Calculate average noise level
             if noise_frames:
+                if self.hpf:
+                    self.hpf.reset()
                 levels = []
                 for frame in noise_frames:
                     try:
+                        if self.hpf:
+                            frame = self.hpf.process(frame)
                         level = pcm_rms(frame)
                         levels.append(level)
                     except (ValueError, TypeError):
                         pass
+                if self.hpf:
+                    self.hpf.reset()
                 
                 if levels:
                     self.noise_level = sum(levels) / len(levels)
@@ -239,6 +280,12 @@ class Recorder:
                           if self.pre_roll_s > 0 else 0)
 
         self.speech_started_at = None      # mốc của lượt TRƯỚC không được sống sót
+        if self.hpf:
+            self.hpf.reset()
+        if self.denoiser:
+            self.denoiser.reset()
+        if self.vad:
+            self.vad.reset()
         self.start_recording()
         if not self.stream:
             self.last_capture = CaptureInfo(threshold=self.silence_threshold)
@@ -278,16 +325,41 @@ class Recorder:
                 stream_failed = True
                 break
 
+            filtered = self.hpf.process(data) if self.hpf else data
+            vad_data = filtered
+            if self.denoiser:
+                try:
+                    vad_data = self.denoiser.process(filtered)
+                except Exception as exc:
+                    logger.warning("GTCRN denoiser lỗi (%s) — tạm tắt bước khử ồn.", exc)
+                    self.denoiser = None
+                    self.denoise_engine = "none"
+                    vad_data = filtered
+            frame_data = vad_data if self.denoise_for_stt else filtered
+
             try:
-                rms = pcm_rms(data)
+                rms = pcm_rms(vad_data)
             except (ValueError, TypeError):
                 rms = 0.0
-            silent = self.is_silent(data, rms=rms)
+            if self.vad:
+                try:
+                    voiced = self.vad.probability(vad_data) >= self.vad_threshold
+                except Exception as exc:
+                    logger.warning("Silero VAD lỗi (%s) — chuyển sang RMS VAD.", exc)
+                    self.vad = None
+                    self.vad_engine = "rms"
+                    voiced = None
+                if voiced is not None:
+                    silent = not voiced
+                else:
+                    silent = self.is_silent(vad_data, rms=rms)
+            else:
+                silent = self.is_silent(vad_data, rms=rms)
             if not speech_detected:
                 wait_chunks += 1
-                pre_roll.append(data)
+                pre_roll.append(frame_data)
             else:
-                self.frames.append(data)
+                self.frames.append(frame_data)
                 speech_chunks += 1
 
             if not speech_detected:
@@ -300,16 +372,18 @@ class Recorder:
                     peak_rms = rms
             else:
                 peak_rms = max(peak_rms, rms)
-                # Speech and the quieter fan/room sound often both exceed the
-                # onset threshold. Use bounded end-of-speech hysteresis only
-                # after a clearly louder voice has been heard; never lower the
-                # onset threshold or infer words from a cut transcript.
-                end_threshold = float(self.silence_threshold)
-                if peak_rms >= max(1000, 2 * self.silence_threshold):
-                    end_threshold = max(end_threshold, min(
-                        1.8 * self.silence_threshold, 0.45 * peak_rms))
-                tail_rms.append(rms)
-                if len(tail_rms) == silence_limit:
+                if self.vad:
+                    # Silero: mỗi chunk là có/không tiếng người -> "mức" 0/1 với ngưỡng 0.5.
+                    # Không cần hysteresis theo RMS (chỉ dành cho nhiễu năng lượng).
+                    end_threshold = 0.5
+                    tail_rms.append(0.0 if silent else 1.0)
+                else:
+                    end_threshold = float(self.silence_threshold)
+                    if peak_rms >= max(1000, 2 * self.silence_threshold):
+                        end_threshold = max(end_threshold, min(
+                            1.8 * self.silence_threshold, 0.45 * peak_rms))
+                    tail_rms.append(rms)
+                if len(tail_rms) == silence_limit and not self.vad:
                     ordered = sorted(tail_rms)
                     tail_p20 = ordered[int(0.2 * (silence_limit - 1))]
                     tail_p80 = ordered[int(0.8 * (silence_limit - 1))]
@@ -355,6 +429,9 @@ class Recorder:
                                  if tail_rms else 0.0),
             tail_rms_p20=round(tail_p20),
             tail_rms_p80=round(tail_p80),
+            vad_engine=self.vad_engine,
+            denoise_engine=self.denoise_engine,
+            hpf_enabled=self.hpf_enabled,
         )
         return self.get_audio_data() if speech_detected else None
 

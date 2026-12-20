@@ -9,6 +9,9 @@
 # --- Audio: recording & speech synthesis ---
 PyAudio>=0.2.11
 numpy>=1.24.0
+onnxruntime>=1.16.0       # chạy Silero VAD (mặc định) và GTCRN denoiser
+silero-vad>=5.1            # chứa file model silero_vad.onnx (VAD_ENGINE=silero)
+sherpa-onnx>=1.10.0        # xác thực người nói (SPEAKER_VERIFY_ENABLED=true)
 gTTS>=2.3.0
 pyttsx3>=2.90
 pygame>=2.5.0
