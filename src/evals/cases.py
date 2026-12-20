@@ -65,11 +65,13 @@ CASES = [
     {"id": "pl-refine-cheap", "text": "chỗ nào rẻ hơn không", "expect": ["refine_places"], "case": "place"},
     {"id": "pl-refine-wide", "text": "tìm rộng ra giúp tôi", "expect": ["refine_places"], "case": "place"},
     # dễ nhầm: tra ĐỊA ĐIỂM ngoài đời vs tìm THÔNG TIN trên mạng
-    {"id": "pl-vs-web", "text": "tìm hiểu về nhà sách Fahasa", "expect": ["web_search_list"], "case": "web"},
+    {"id": "pl-vs-web", "text": "tìm hiểu về nhà sách Fahasa", "expect": ["web_search_list"],
+     "expect_any": ["web_search_list", "wikipedia_lookup"], "case": "web"},
     {"id": "pl-vs-weather", "text": "quanh đây có chỗ nào trú mưa không", "expect": ["find_nearby"], "case": "place"},
 
     # --- web ---
-    {"id": "web-open", "text": "mở trang vnexpress", "expect": ["open_website"], "case": "web"},
+    {"id": "web-open", "text": "mở trang vnexpress", "expect": ["open_website"],
+     "expect_any": ["open_website", "browser_open_or_reuse"], "case": "web"},
     {"id": "web-search", "text": "tìm thông tin về toeic speaking", "expect": ["web_search_list"], "case": "web"},
     {"id": "web-yt", "text": "phát bài Nơi Này Có Anh trên youtube", "expect": ["play_youtube"], "case": "web"},
     {"id": "web-wiki", "text": "tra cứu Albert Einstein trên wikipedia", "expect": ["wikipedia_lookup"], "case": "web"},

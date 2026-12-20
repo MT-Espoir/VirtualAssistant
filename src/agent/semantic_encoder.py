@@ -120,20 +120,31 @@ class _FastJsonTokenizer:
 
     def __init__(self, tokenizer_json_path: Path, max_length: int) -> None:
         try:
-            from tokenizers import Tokenizer
+            import tokenizers as _tok_mod
         except ImportError as exc:
             raise SemanticEncoderUnavailableError(
                 "Thiếu thư viện `tokenizers` (pip install tokenizers onnxruntime)."
             ) from exc
 
-        self._tok = Tokenizer.from_file(str(tokenizer_json_path))
+        tok = _tok_mod.Tokenizer.from_file(str(tokenizer_json_path))
         self._max_length = int(max_length)
-        self._tok.enable_truncation(max_length=self._max_length)
-        pad_id = self._tok.token_to_id("<pad>")
-        if pad_id is None:
-            pad_id = self._tok.token_to_id("[PAD]")
-        self._pad_id = int(pad_id) if pad_id is not None else 0
-        self._tok.enable_padding(pad_id=self._pad_id)
+        if hasattr(tok, "enable_truncation"):
+            tok.enable_truncation(max_length=self._max_length)
+            pad_id = tok.token_to_id("<pad>")
+            if pad_id is None:
+                pad_id = tok.token_to_id("[PAD]")
+            self._pad_id = int(pad_id) if pad_id is not None else 0
+            tok.enable_padding(pad_id=self._pad_id)
+            self._tok = tok
+        else:
+            tok.truncation = _tok_mod.Truncation(max_length=self._max_length)
+            probe = tok.compile()
+            pad_tok, pad_id = "<pad>", probe.token_to_id("<pad>")
+            if pad_id is None:
+                pad_tok, pad_id = "[PAD]", probe.token_to_id("[PAD]")
+            self._pad_id = int(pad_id) if pad_id is not None else 0
+            tok.padding = _tok_mod.Padding(pad_id=self._pad_id, pad_token=pad_tok)
+            self._tok = tok.compile()
 
     def encode_batch(self, texts: Sequence[str]) -> Tuple[np.ndarray, np.ndarray]:
         encs = self._tok.encode_batch(list(texts))

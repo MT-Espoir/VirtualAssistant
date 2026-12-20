@@ -50,6 +50,10 @@ class _StubBrowser(_StubDep):
 
 
 def _build_parts():
+    from unittest.mock import MagicMock
+    from scheduler.alice_bridge import ScheduleHudController
+    from scheduler.service import SchedulerService
+
     # Bọc CountingLLM MỘT lần rồi dùng CHUNG cho agent lẫn router -> số call đếm được gồm
     # cả lượt classify của router (nếu chỉ bọc cho agent sẽ đếm thiếu 1 call/lượt).
     llm = CountingLLM(build_default_llm_client())
@@ -57,14 +61,19 @@ def _build_parts():
     # schedule/weather) -> LLM thấy đúng bộ tool như lúc chạy thật.
     registry, report = build_registry(FeatureContext(
         actions=AssistantActions(), activity_insights=_StubDep(),
-        scheduler=_StubDep(), browser=_StubBrowser(),
-        screen=_StubDep(), tasks=_StubDep(), routines=_StubDep(),
+        scheduler_core=MagicMock(spec=SchedulerService),
+        schedule_hud=MagicMock(spec=ScheduleHudController),
+        browser=_StubBrowser(),
+        screen=_StubDep(), habits=_StubDep(), routines=_StubDep(),
         places=_StubDep(), location=_StubDep(), profile=_StubDep(),
         contacts=_StubDep(), bus=_StubDep(), camera=_StubDep(), iot=_StubDep()))
     # Dùng CHUNG quyết định với app.py -> eval đo đúng cấu hình production sẽ chạy.
     che_do = config.surface_mode()
     if che_do == "router":
         surface, system = Router.from_report(llm, report), None
+    elif che_do == "semantic_indexed":
+        from agent.semantic_surface import build_semantic_indexed_surface
+        surface, system = build_semantic_indexed_surface(prompts.base(), report, config), None
     elif che_do == "indexed":
         from agent.surface import IndexedTools
         # `base()` chứ không `merged()` — giống hệt app.py. Khác đi là eval đo một hệ thống
@@ -157,7 +166,7 @@ def main(argv=None):
     # Tỉ lệ mở nhóm ĐO TRÊN MODEL THẬT — khác con số tĩnh của `tests/test_bo_loi.py` (vốn
     # chỉ hỏi "tool mong đợi có nằm trong lõi không"). Ở đây model có thể mở nhóm thừa,
     # hoặc chọn đúng tool trong lõi mà không cần mở. Tiêu chí 1 của `indexed_tools_spec` §7.
-    if che_do == "indexed":
+    if che_do in ("indexed", "semantic_indexed"):
         mo = sum(1 for r in results if "mo_nhom" in r["called"])
         print(f"Mở nhóm       : {mo}/{len(results)} ca ({mo/max(1,len(results))*100:.0f}%)")
     # Không exit khác 0 — đây là ĐO LƯỜNG, không phải cổng CI.

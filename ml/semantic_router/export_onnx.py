@@ -14,7 +14,9 @@ Also verifies:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -71,9 +73,12 @@ def export_bundle(
     fp32_path = bundle_dir / "model_fp32.onnx"
     int8_path = bundle_dir / "model_int8.onnx"
 
-    # 1. Load HF AutoModel + Tokenizer from the saved SentenceTransformer checkpoint
+    # 1. Load HF AutoModel (eager attention avoids SDPA tracing pitfalls) + Tokenizer
     print(f"[1/4] Loading checkpoint from {ckpt_dir}...")
-    hf_model = AutoModel.from_pretrained(str(ckpt_dir))
+    try:
+        hf_model = AutoModel.from_pretrained(str(ckpt_dir), attn_implementation="eager")
+    except TypeError:
+        hf_model = AutoModel.from_pretrained(str(ckpt_dir))
     hf_model.eval()
     hf_model.to("cpu")
     tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dir))
@@ -102,43 +107,67 @@ def export_bundle(
 
     wrapper = _EncoderWrapper(hf_model).eval()
     dummy = tokenizer(
-        ["mở ứng dụng chrome giúp tôi"],
+        [
+            "mở chrome",
+            "nhắc tôi họp nhóm lúc 3 giờ chiều mai với đội kỹ thuật",
+        ],
         padding=True,
         truncation=True,
         max_length=int(router_cfg.get("max_length", 256)),
         return_tensors="pt",
     )
 
+    export_kwargs: Dict[str, Any] = {
+        "input_names": ["input_ids", "attention_mask"],
+        "output_names": ["last_hidden_state"],
+        "dynamic_axes": {
+            "input_ids": {0: "batch", 1: "seq"},
+            "attention_mask": {0: "batch", 1: "seq"},
+            "last_hidden_state": {0: "batch", 1: "seq"},
+        },
+        "opset_version": opset,
+        "do_constant_folding": True,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
     with torch.no_grad():
         torch.onnx.export(
             wrapper,
             (dummy["input_ids"], dummy["attention_mask"]),
             str(fp32_path),
-            input_names=["input_ids", "attention_mask"],
-            output_names=["last_hidden_state"],
-            dynamic_axes={
-                "input_ids": {0: "batch", 1: "seq"},
-                "attention_mask": {0: "batch", 1: "seq"},
-                "last_hidden_state": {0: "batch", 1: "seq"},
-            },
-            opset_version=opset,
-            do_constant_folding=True,
+            **export_kwargs,
         )
 
-    # 3. Dynamic INT8 quantization (MatMul weights -> INT8 for fast CPU execution)
-    print("[3/4] Applying Dynamic INT8 quantization...")
+    # 3. Pre-process + Per-Channel Dynamic INT8 quantization (MatMul weights -> INT8)
+    print("[3/4] Pre-processing & applying Per-Channel Dynamic INT8 quantization...")
+    prep_path = bundle_dir / "model_fp32_prep.onnx"
+    quant_in_path = fp32_path
+    try:
+        from onnxruntime.quantization.shape_inference import quant_pre_process
+
+        try:
+            quant_pre_process(str(fp32_path), str(prep_path))
+        except Exception:
+            quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=True)
+        if prep_path.exists():
+            quant_in_path = prep_path
+    except Exception as exc:
+        print(f"WARNING: quant_pre_process skipped ({exc}); quantizing raw FP32 graph.")
+
     quantize_dynamic(
-        model_input=str(fp32_path),
+        model_input=str(quant_in_path),
         model_output=str(int8_path),
         weight_type=QuantType.QInt8,
+        per_channel=True,
         op_types_to_quantize=["MatMul"],
     )
 
     fp32_mb = round(fp32_path.stat().st_size / (1024 * 1024), 2)
     int8_mb = round(int8_path.stat().st_size / (1024 * 1024), 2)
 
-    # 4. Verify Numerical Parity & Measure CPU Latency
-    print("[4/4] Verifying PyTorch vs ONNX INT8 numerical parity & CPU latency...")
+    # 4. Verify Numerical Parity (FP32 & INT8) & Measure CPU Latency
+    print("[4/4] Verifying PyTorch vs ONNX FP32/INT8 parity & CPU latency...")
     st_model = SentenceTransformer(str(ckpt_dir), device="cpu")
     q_prefix = router_cfg.get("query_prefix", "")
     word_seg = bool(router_cfg.get("word_segment", False))
@@ -160,9 +189,8 @@ def export_bundle(
     )
 
     sess_opts = ort.SessionOptions()
-    sess_opts.intra_op_num_threads = 4
+    sess_opts.intra_op_num_threads = min(4, os.cpu_count() or 2)
     sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    sess = ort.InferenceSession(str(int8_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
 
     enc = tokenizer(
         prep_queries,
@@ -171,6 +199,24 @@ def export_bundle(
         max_length=int(router_cfg.get("max_length", 256)),
         return_tensors="np",
     )
+
+    # 4a. FP32 ONNX vs PyTorch parity check (verifies graph trace before quantization)
+    fp32_sess = ort.InferenceSession(str(fp32_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+    fp32_out = fp32_sess.run(
+        ["last_hidden_state"],
+        {
+            "input_ids": enc["input_ids"].astype(np.int64),
+            "attention_mask": enc["attention_mask"].astype(np.int64),
+        },
+    )[0]
+    fp32_embs = _mean_pool_l2(fp32_out, enc["attention_mask"])
+    fp32_cos = np.sum(pt_embs * fp32_embs, axis=1)
+    fp32_mean_cos = float(np.mean(fp32_cos))
+    fp32_min_cos = float(np.min(fp32_cos))
+    del fp32_sess
+
+    # 4b. INT8 ONNX vs PyTorch parity check
+    sess = ort.InferenceSession(str(int8_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
     ort_out = sess.run(
         ["last_hidden_state"],
         {
@@ -184,9 +230,10 @@ def export_bundle(
     mean_cos = float(np.mean(cos_sims))
     min_cos = float(np.min(cos_sims))
 
-    # Measure single-query CPU latency (warmup + 40 timed runs)
+    # Measure single-query CPU latency (warmup + 40 timed runs over short user queries)
+    short_queries = prep_queries[:8]
     single_enc = tokenizer(
-        [prep_queries[0]],
+        [short_queries[0]],
         padding=True,
         truncation=True,
         max_length=int(router_cfg.get("max_length", 256)),
@@ -202,7 +249,7 @@ def export_bundle(
     lat_ms: List[float] = []
     max_len_cfg = int(router_cfg.get("max_length", 256))
     for i in range(40):
-        q_i = prep_queries[i % len(prep_queries)]
+        q_i = short_queries[i % len(short_queries)]
         t0 = time.perf_counter()
         e_i = tokenizer([q_i], padding=True, truncation=True, max_length=max_len_cfg, return_tensors="np")
         o_i = sess.run(
@@ -237,15 +284,25 @@ def export_bundle(
                 st_model.encode(v_prep, normalize_embeddings=True, convert_to_numpy=True),
                 dtype=np.float32,
             )
-            v_enc = tokenizer(v_prep, padding=True, truncation=True, max_length=max_len_cfg, return_tensors="np")
-            v_ort = sess.run(
-                ["last_hidden_state"],
-                {
-                    "input_ids": v_enc["input_ids"].astype(np.int64),
-                    "attention_mask": v_enc["attention_mask"].astype(np.int64),
-                },
-            )[0]
-            v_onnx = _mean_pool_l2(v_ort, v_enc["attention_mask"])
+            v_onnx_chunks: List[np.ndarray] = []
+            for start in range(0, len(v_prep), 32):
+                batch_txt = v_prep[start : start + 32]
+                v_enc = tokenizer(
+                    batch_txt,
+                    padding=True,
+                    truncation=True,
+                    max_length=max_len_cfg,
+                    return_tensors="np",
+                )
+                v_ort = sess.run(
+                    ["last_hidden_state"],
+                    {
+                        "input_ids": v_enc["input_ids"].astype(np.int64),
+                        "attention_mask": v_enc["attention_mask"].astype(np.int64),
+                    },
+                )[0]
+                v_onnx_chunks.append(_mean_pool_l2(v_ort, v_enc["attention_mask"]))
+            v_onnx = np.vstack(v_onnx_chunks)
             v_cos = np.sum(v_pt * v_onnx, axis=1)
             # Top-1 neighbor agreement among queries/probes
             pt_nn = np.argmax(v_pt @ onnx_embs.T, axis=1)
@@ -257,14 +314,24 @@ def export_bundle(
                 "val_top1_probe_agreement": round(float(np.mean(pt_nn == ox_nn)), 4),
             }
 
-    if not keep_fp32 and fp32_path.exists():
-        fp32_path.unlink()
+    for p_tmp in (prep_path, Path(str(prep_path) + ".data")):
+        if p_tmp.exists():
+            p_tmp.unlink()
+
+    if not keep_fp32:
+        if fp32_path.exists():
+            fp32_path.unlink()
+        fp32_data_path = Path(str(fp32_path) + ".data")
+        if fp32_data_path.exists():
+            fp32_data_path.unlink()
 
     router_cfg["onnx_file"] = "model_int8.onnx"
     router_cfg["export_metrics"] = {
         "fp32_size_mb": fp32_mb,
         "int8_size_mb": int8_mb,
         "size_reduction_pct": round((1.0 - int8_mb / max(fp32_mb, 1e-6)) * 100.0, 1),
+        "fp32_parity_mean_cosine": round(fp32_mean_cos, 5),
+        "fp32_parity_min_cosine": round(fp32_min_cos, 5),
         "parity_mean_cosine": round(mean_cos, 5),
         "parity_min_cosine": round(min_cos, 5),
         "cpu_p50_ms": p50_ms,
@@ -275,11 +342,18 @@ def export_bundle(
         json.dumps(router_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
+    val_msg = (
+        f"\n  Val Parity ({val_parity['val_n']}q): mean_cos={val_parity['val_mean_cosine']:.5f}, "
+        f"min_cos={val_parity['val_min_cosine']:.5f}, top1_agree={val_parity['val_top1_probe_agreement']:.4f}"
+        if val_parity
+        else ""
+    )
     print(
         f"Bundle ready at {bundle_dir}\n"
         f"  Size: {fp32_mb} MB (FP32) -> {int8_mb} MB (INT8)\n"
-        f"  Parity (PyTorch vs ONNX INT8): mean_cos={mean_cos:.5f}, min_cos={min_cos:.5f}\n"
-        f"  CPU latency (single query): p50={p50_ms} ms, p95={p95_ms} ms"
+        f"  Parity FP32 (PyTorch vs ONNX FP32): mean_cos={fp32_mean_cos:.5f}, min_cos={fp32_min_cos:.5f}\n"
+        f"  Parity INT8 (PyTorch vs ONNX INT8): mean_cos={mean_cos:.5f}, min_cos={min_cos:.5f}{val_msg}\n"
+        f"  CPU latency (single short query): p50={p50_ms} ms, p95={p95_ms} ms"
     )
     if mean_cos < 0.98 or min_cos < 0.95:
         print("WARNING: cosine parity below gate (mean<0.98 or min<0.95) — inspect quantization sensitivity.")

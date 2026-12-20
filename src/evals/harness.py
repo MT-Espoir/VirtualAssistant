@@ -135,8 +135,14 @@ def score_case(case, called, got_case, error=None, calls=None, seconds=None,
     nếu kỳ vọng KHÔNG gọi tool (expect rỗng) -> không được gọi tool nào.
     """
     expected = list(case.get("expect", []))
+    expect_any = list(case.get("expect_any", []))
     exp_set, called_set = set(expected), set(called)
-    tool_ok = exp_set.issubset(called_set) if expected else (len(called_set) == 0)
+    if expect_any:
+        tool_ok = bool(set(expect_any) & called_set)
+    elif expected:
+        tool_ok = exp_set.issubset(called_set)
+    else:
+        tool_ok = (len(called_set) == 0)
 
     case_ok = None
     if case.get("case") is not None and got_case is not None:

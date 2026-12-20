@@ -111,15 +111,12 @@ def register_and_gate_tools(feature_ctx, *, cfg, bus, debug_state, emit_debug):
 
 
 def build_agent_surface(cfg, llm, report, logger):
-    """Select tool surface ('router' | 'indexed' | 'full') and merged system prompt."""
-    surface, system_prompt = None, None
+    """Select tool surface ('router' | 'indexed' | 'semantic_indexed' | 'full') and merged system prompt."""
+    from agent.semantic_surface import build_surface_for_mode
     che_do = cfg.surface_mode()
-    if che_do == "router":
-        surface = Router.from_report(llm, report, mcp_prefix=cfg.MCP_TOOL_PREFIX)
-    elif che_do == "indexed":
-        surface = IndexedTools(prompts.base(), report)
-    else:
-        system_prompt = prompts.merged(report)
+    surface, system_prompt = build_surface_for_mode(
+        che_do, llm, report, prompts, cfg, mcp_prefix=cfg.MCP_TOOL_PREFIX
+    )
     logger.info("🧭 bề mặt tool: %s", che_do)
     return surface, system_prompt
 
