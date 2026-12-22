@@ -79,6 +79,18 @@ def test_score_multi_needs_all_expected():
     assert score_case(case, ["open_app", "set_volume"], None)["tool_ok"] is True
 
 
+def test_score_case_expect_any():
+    case = {
+        "id": "alt",
+        "text": "mở trang vnexpress",
+        "expect": ["open_website"],
+        "expect_any": ["open_website", "browser_open_or_reuse"],
+    }
+    assert score_case(case, ["open_website"], None)["tool_ok"] is True
+    assert score_case(case, ["browser_open_or_reuse"], None)["tool_ok"] is True
+    assert score_case(case, ["web_search_list"], None)["tool_ok"] is False
+
+
 def test_score_case_classification():
     case = {"id": "c", "text": "t", "expect": ["get_weather"], "case": "weather"}
     assert score_case(case, ["get_weather"], "weather")["case_ok"] is True

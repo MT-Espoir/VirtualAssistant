@@ -5,13 +5,16 @@ Chuyển nguyên khối từ `agent/tools.py` (2026-08-25); thân hàm KHÔNG s�
 dòng nào. `register(reg, ctx)` chỉ là lớp bọc mỏng lấy dependency từ ctx.
 """
 
-from agent.tools import Tool, ToolRegistry, is_current_turn_tainted
+from agent.tools import Tool, ToolRegistry, is_current_turn_tainted, make_frozen_intent
 from datetime import datetime, timedelta
 from scheduler.alice_bridge import (
     ScheduleHudController,
+    SchedulerTurnGuard,
     cancel_core_reminder,
+    enrich_smart_schedule_args_from_text,
     format_confirm_phrase,
     list_core_reminders,
+    record_turn_allowed_times,
     run_smart_schedule,
     schedule_core_reminder,
     smart_schedule_needs_confirm,
@@ -27,6 +30,7 @@ def register(reg, ctx):
     hud = ctx.schedule_hud if isinstance(ctx.schedule_hud, ScheduleHudController) else None
     if core is None:
         return
+    reg.set_turn_guard(SchedulerTurnGuard())
     _register_schedule_tools(reg, core, hud=hud, mcp=ctx.mcp)
 
 
@@ -52,6 +56,7 @@ def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None
 
     def list_reminders():
         out = list_core_reminders(core)
+        record_turn_allowed_times(out)
         if hud is not None:
             hud.open_hud(view="today")
         return out
@@ -62,15 +67,29 @@ def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None
             hud.refresh_if_open()
         return out
 
-    def schedule_action(command, delay_minutes=None, at=None, delay_seconds=None):
+    def _freeze_command(command):
+        from features.fast import match_registered_command
+        hit = match_registered_command(str(command or ""), reg)
+        return make_frozen_intent(hit[0], hit[1]) if hit is not None else None
+
+    def _prepare_action_confirm(command=None, **kwargs):
+        args = dict(kwargs, command=command)
+        frozen = _freeze_command(command)
+        if frozen is not None:
+            args["_frozen_intent"] = frozen
+        return {"arguments": args, "phrase": f"hẹn tự làm: {command}"}
+
+    def schedule_action(command, delay_minutes=None, at=None, delay_seconds=None, _frozen_intent=None):
         fire = _parse_fire_time(delay_minutes=delay_minutes, at=at,
                                delay_seconds=delay_seconds)
         if fire is None:
             return "Cần cho biết thời điểm: delay_seconds, delay_minutes hoặc at (HH:MM)."
+        frozen = _frozen_intent if _frozen_intent is not None else _freeze_command(command)
         core.schedule_action(
             command,
             fire,
             tainted_at_schedule=is_current_turn_tainted(),
+            frozen_intent=frozen,
             actor="llm",
         )
         if hud is not None:
@@ -124,6 +143,7 @@ def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None
         # (prompt injection) tồn tại quá lượt hiện tại mà không cần đụng tới trí nhớ.
         destructive=True,
         confirm_message=lambda command=None, **_: f"hẹn tự làm: {command}",
+        prepare_confirmation=_prepare_action_confirm,
         cam=reject_care_policy_collision,
     ))
 
@@ -184,6 +204,7 @@ def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None
         handler=smart_schedule,
         destructive=lambda **kw: smart_schedule_needs_confirm(core, kw),
         confirm_message=lambda **kw: format_confirm_phrase(core, kw),
+        normalize_args=lambda a, ut=None: (lambda d: (enrich_smart_schedule_args_from_text(d, ut), d)[1])(dict(a or {})),
     ))
 
 

@@ -33,6 +33,7 @@ class AssistantEvent:
     activity: Optional[dict] = None  # aggregate read-only -> Activity Insights panel
     control: Optional[dict] = None   # main HUD system controls, separate from debug
     schedule_hud: Optional[dict] = None  # Lịch trình / Timeline / Tasklist HUD
+    proposal: Optional[dict] = None  # R4 background proposal preview card ({} = đóng)
 
 
 class AssistantBus:
@@ -126,6 +127,13 @@ class AssistantBus:
         if data and data.get("action") != "hide":
             self.set_ui_target("hud")
         self._put(AssistantEvent(schedule_hud=data))
+
+    def emit_proposal(self, payload):
+        """Gửi thẻ xem trước đề xuất nền (gắn proposal_id) sang main thread Tk; {} = đóng."""
+        data = deepcopy(dict(payload)) if payload else {}
+        if data:
+            self.set_ui_target("hud")
+        self._put(AssistantEvent(proposal=data))
 
     def set_debug_enabled(self, enabled):
         """Stop formatting and retaining diagnostics outside a debug session."""

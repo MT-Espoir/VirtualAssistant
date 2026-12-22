@@ -4,7 +4,7 @@ import threading
 import time
 
 from agent.results import ActionResult, Task
-from agent.tools import NeedsConfirmation
+from agent.tools import NeedsConfirmation, Tool
 from features.browser.tools import FAST_MEDIA_READBACK_S
 from features.camera.commands import extract_camera_off_command, turn_off_webcam
 from features.iot.fast import describe_ac_result, describe_automation_result
@@ -35,6 +35,17 @@ def match(text, report):
         hit = rule(text)
         if hit is not None:
             return hit
+    return None
+
+
+def match_registered_command(text, registry):
+    """Resolve text against deterministic fast paths whose tool exists in registry."""
+    from features.catalog import FEATURES
+    for feat in FEATURES:
+        for rule in getattr(feat, "fast_paths", ()) or ():
+            hit = rule(text)
+            if hit is not None and registry.has(hit[0]):
+                return hit
     return None
 
 
@@ -166,6 +177,11 @@ def run_fast(agent, fast, *, nhiem=False, fail_closed_on_confirm=False):
     if out.status == "refused":
         return out
     rendered = format_fast_reply(tool_name, out, tool_args)
+    if rendered is None and agent.registry.has(tool_name):
+        tool_obj = agent.registry.get(tool_name)
+        fmt = tool_obj.format_direct_reply if isinstance(tool_obj, Tool) else None
+        if fmt is not None:
+            rendered = fmt(out, tool_args)
     return out.with_render(rendered) if rendered is not None else out
 
 
@@ -180,7 +196,9 @@ def try_fast_or_ui_clause(
         exec_fast = run_fast_fn or run_fast
         if origin == "scheduled_do" and agent_lock is not None:
             with agent_lock:
-                eff = (True if scheduled_tainted is None else bool(scheduled_tainted)) or (getattr(agent, "_nhiem", 0) > 0)
+                eff = (True if scheduled_tainted is None else bool(scheduled_tainted)) or (
+                    agent.is_context_tainted() if hasattr(agent, "is_context_tainted") else False
+                )
                 noi = exec_fast(agent, fast, nhiem=eff, fail_closed_on_confirm=True)
         else:
             noi = exec_fast(agent, fast)

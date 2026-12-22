@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from agent.agent import CONFIRMATION_TTL_S
 from agent.results import ActionResult, Task
+from agent.tools import execute_frozen_intent
 from runtime.audio import NO_INPUT, flush_mic_after_speaking, read_next_input, reply_and_idle, say, speak_and_watch
 from services.routines import RoutineRuntime, resume_routine, run_routine
 from utils.config import config
@@ -127,16 +128,21 @@ class TurnController:
             self.deps.bus.emit(state="thinking", text="")
         return self.run_agent(text, parent_task_id=parent_task_id, origin=origin, tainted=tainted)
 
-    def run_scheduled(self, message, kind, *, task_id=None, tainted_at_schedule=True, frame_fn=None):
+    def run_scheduled(self, message, kind, *, task_id=None, tainted_at_schedule=True, frozen_intent=None, frame_fn=None):
         say_fn = self._hook("proactive_say")
         if kind != "do":
             print(f"\n🔔 Nhắc: {message}")
             return bool(say_fn(self.deps.dispatcher, self.deps.audio_io.synth, self.deps.bus, frame_fn(message) if frame_fn else message, "happy", "scheduled_reminder")) if say_fn else False
         print(f"\n⏰ Thực thi theo lịch: {message}")
         root, fn = Task("schedule", task_id=task_id), self._hook("dispatch_override")
-        resp, emo, task = (fn(self.deps.agent, message, self.deps.bus, self.deps.fast_match, proactive=True, parent_task_id=root.task_id, schedule_hud=self.deps.schedule_hud, origin="scheduled_do", scheduled_tainted=tainted_at_schedule)
-                           if fn is not None else self.dispatch(message, proactive=True, parent_task_id=root.task_id, origin="scheduled_do", tainted=tainted_at_schedule))
-        root.actions = list(task.actions) if task is not None else []
+        if frozen_intent is not None:
+            t_ctx = self.deps.agent.is_context_tainted() if hasattr(self.deps.agent, "is_context_tainted") else False
+            with self.deps.agent_lock:
+                resp, emo, root = execute_frozen_intent(getattr(self.deps.agent, "registry", None), frozen_intent, tainted=bool(tainted_at_schedule or t_ctx), task_id=task_id)
+        else:
+            resp, emo, task = (fn(self.deps.agent, message, self.deps.bus, self.deps.fast_match, proactive=True, parent_task_id=root.task_id, schedule_hud=self.deps.schedule_hud, origin="scheduled_do", scheduled_tainted=tainted_at_schedule)
+                               if fn is not None else self.dispatch(message, proactive=True, parent_task_id=root.task_id, origin="scheduled_do", tainted=tainted_at_schedule))
+            root.actions = list(task.actions) if task is not None else []
         self._record_task(root)
         if say_fn is not None:
             say_fn(self.deps.dispatcher, self.deps.audio_io.synth, self.deps.bus, resp, emo or self._hook("guess_emotion", lambda _t: "neutral")(resp), "scheduled_result")

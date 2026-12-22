@@ -24,7 +24,7 @@ DEFAULT_TASK_REMINDER_OFFSETS: Tuple[int, ...] = (0,)
 DEFAULT_EVENT_REMINDER_OFFSETS: Tuple[int, ...] = (60, 0)
 
 UTC_ISO_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-VALID_ITEM_KINDS = ("EVENT", "TASK", "ACTION")
+VALID_ITEM_KINDS = ("EVENT", "TASK", "ACTION", "GOAL")
 VALID_ITEM_STATUSES = ("UNSCHEDULED", "SCHEDULED", "DONE", "CANCELLED")
 VALID_HARDNESS = ("STRICT", "SOFT")
 VALID_FLEXIBILITY = ("FIXED", "MOVABLE")
@@ -116,7 +116,7 @@ class DayOverride:
 @dataclass
 class Item:
     id: Optional[int]
-    kind: str  # 'EVENT' | 'TASK' | 'ACTION'
+    kind: str  # 'EVENT' | 'TASK' | 'ACTION' | 'GOAL'
     title: str
     context_tag: str
     status: str = "SCHEDULED"
@@ -140,6 +140,7 @@ class Item:
     action_command: Optional[str] = None
     tainted_at_schedule: bool = True
     action_task_id: Optional[str] = None
+    frozen_intent: Optional[Dict[str, Any]] = None
     version: int = 1
     created_at: str = ""
     updated_at: str = ""

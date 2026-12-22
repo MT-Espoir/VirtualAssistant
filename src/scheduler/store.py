@@ -22,7 +22,7 @@ from scheduler.models import (
     format_utc,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 MIN_SQLITE_VERSION = (3, 31, 0)
 
 _MIGRATION_1 = """
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS day_overrides (
 
 CREATE TABLE IF NOT EXISTS items (
   id                    INTEGER PRIMARY KEY,
-  kind                  TEXT NOT NULL CHECK (kind IN ('EVENT','TASK','ACTION')),
+  kind                  TEXT NOT NULL CHECK (kind IN ('EVENT','TASK','ACTION','GOAL')),
   title                 TEXT NOT NULL,
   context_tag           TEXT NOT NULL,
   status                TEXT NOT NULL DEFAULT 'SCHEDULED'
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS items (
   action_command        TEXT,
   tainted_at_schedule   INTEGER NOT NULL DEFAULT 1,
   action_task_id        TEXT,
+  frozen_intent_json    TEXT,
   version               INTEGER NOT NULL DEFAULT 1,
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL
@@ -271,7 +272,7 @@ class SchedulerStore:
             if current == SCHEMA_VERSION:
                 return
             fk_disabled = False
-            if 0 < current < 3:
+            if 0 < current < 5:
                 # Must disable FK outside any transaction so DROP TABLE items preserves children.
                 conn.execute("PRAGMA foreign_keys = OFF")
                 fk_disabled = True
@@ -282,13 +283,13 @@ class SchedulerStore:
                     for stmt in _MIGRATION_1.split(";"):
                         if stmt.strip():
                             conn.execute(stmt)
-                    for ver in (1, 2, 3):
+                    for ver in (1, 2, 3, 4, 5):
                         conn.execute(
                             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)",
                             (ver, now_s),
                         )
                     self._seed_defaults_in_tx(conn)
-                    conn.execute("PRAGMA user_version = 3")
+                    conn.execute("PRAGMA user_version = 5")
                 else:
                     if current < 2:
                         cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
@@ -303,6 +304,17 @@ class SchedulerStore:
                         conn.execute("PRAGMA user_version = 2")
                     if current < 3:
                         self._migrate_v2_to_v3_in_tx(conn, now_s)
+                    if current < 4:
+                        icols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+                        if "frozen_intent_json" not in icols:
+                            conn.execute("ALTER TABLE items ADD COLUMN frozen_intent_json TEXT")
+                        conn.execute(
+                            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(4, ?)",
+                            (now_s,),
+                        )
+                        conn.execute("PRAGMA user_version = 4")
+                    if current < 5:
+                        self._migrate_v4_to_v5_in_tx(conn, now_s)
                 conn.execute("COMMIT")
             except Exception:
                 try:
@@ -315,12 +327,20 @@ class SchedulerStore:
                     conn.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
-    def _migrate_v2_to_v3_in_tx(conn: sqlite3.Connection, now_s: str) -> None:
+    def _rebuild_items_table_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        version: int,
+        now_s: str,
+        include_frozen_intent: bool,
+    ) -> None:
+        frozen_col_ddl = "  frozen_intent_json    TEXT,\n" if include_frozen_intent else ""
+        frozen_col = ", frozen_intent_json" if include_frozen_intent else ""
         conn.execute(
-            """
-            CREATE TABLE items_v3 (
+            f"""
+            CREATE TABLE items_new (
               id                    INTEGER PRIMARY KEY,
-              kind                  TEXT NOT NULL CHECK (kind IN ('EVENT','TASK','ACTION')),
+              kind                  TEXT NOT NULL CHECK (kind IN ('EVENT','TASK','ACTION','GOAL')),
               title                 TEXT NOT NULL,
               context_tag           TEXT NOT NULL,
               status                TEXT NOT NULL DEFAULT 'SCHEDULED'
@@ -347,42 +367,55 @@ class SchedulerStore:
               action_command        TEXT,
               tainted_at_schedule   INTEGER NOT NULL DEFAULT 1,
               action_task_id        TEXT,
-              version               INTEGER NOT NULL DEFAULT 1,
+{frozen_col_ddl}              version               INTEGER NOT NULL DEFAULT 1,
               created_at            TEXT NOT NULL,
               updated_at            TEXT NOT NULL
             )
             """
         )
+        select_extra = (
+            f"action_command, tainted_at_schedule, action_task_id{frozen_col}"
+            if include_frozen_intent
+            else "NULL, 1, NULL"
+        )
         conn.execute(
-            """
-            INSERT INTO items_v3 (
+            f"""
+            INSERT INTO items_new (
               id, kind, title, context_tag, status, hardness, flexibility,
               priority, duration_min, start_utc, end_utc, is_all_day, date_local,
               rrule, dtstart_local, tz, exdates, travel_before_min, travel_after_min,
               reminder_offsets_json, earliest_utc, deadline_utc,
-              action_command, tainted_at_schedule, action_task_id,
+              action_command, tainted_at_schedule, action_task_id{frozen_col},
               version, created_at, updated_at
             ) SELECT
               id, kind, title, context_tag, status, hardness, flexibility,
               priority, duration_min, start_utc, end_utc, is_all_day, date_local,
               rrule, dtstart_local, tz, exdates, travel_before_min, travel_after_min,
               reminder_offsets_json, earliest_utc, deadline_utc,
-              NULL, 1, NULL,
+              {select_extra},
               version, created_at, updated_at
             FROM items
             """
         )
         conn.execute("DROP TABLE items")
-        conn.execute("ALTER TABLE items_v3 RENAME TO items")
+        conn.execute("ALTER TABLE items_new RENAME TO items")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_status_start ON items(status, start_utc)")
         fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_errors:
             raise sqlite3.IntegrityError(f"PRAGMA foreign_key_check failed: {[tuple(r) for r in fk_errors]}")
         conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?)",
-            (now_s,),
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)",
+            (version, now_s),
         )
-        conn.execute("PRAGMA user_version = 3")
+        conn.execute(f"PRAGMA user_version = {version}")
+
+    @classmethod
+    def _migrate_v2_to_v3_in_tx(cls, conn: sqlite3.Connection, now_s: str) -> None:
+        cls._rebuild_items_table_in_tx(conn, version=3, now_s=now_s, include_frozen_intent=False)
+
+    @classmethod
+    def _migrate_v4_to_v5_in_tx(cls, conn: sqlite3.Connection, now_s: str) -> None:
+        cls._rebuild_items_table_in_tx(conn, version=5, now_s=now_s, include_frozen_intent=True)
 
     def _seed_defaults_in_tx(self, conn: sqlite3.Connection) -> None:
         if not self.seed_defaults:
@@ -433,6 +466,9 @@ class SchedulerStore:
         exdates_raw = row["exdates"]
         offsets_raw = row["reminder_offsets_json"]
         raw_taint = row["tainted_at_schedule"] if "tainted_at_schedule" in keys else None
+        action_tid = row["action_task_id"] if "action_task_id" in keys else None
+        frozen_raw = row["frozen_intent_json"] if "frozen_intent_json" in keys else None
+        frozen_val = json.loads(frozen_raw) if frozen_raw else None
         return Item(
             id=int(row["id"]),
             kind=row["kind"],
@@ -458,7 +494,8 @@ class SchedulerStore:
             deadline_utc=row["deadline_utc"],
             action_command=row["action_command"] if "action_command" in keys else None,
             tainted_at_schedule=True if raw_taint is None else bool(raw_taint),
-            action_task_id=row["action_task_id"] if "action_task_id" in keys else None,
+            action_task_id=action_tid,
+            frozen_intent=frozen_val,
             version=int(row["version"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -494,6 +531,7 @@ class SchedulerStore:
             "action_command": item.action_command,
             "tainted_at_schedule": item.tainted_at_schedule,
             "action_task_id": item.action_task_id,
+            "frozen_intent": dict(item.frozen_intent) if item.frozen_intent is not None else None,
             "version": item.version,
             "created_at": item.created_at,
             "updated_at": item.updated_at,

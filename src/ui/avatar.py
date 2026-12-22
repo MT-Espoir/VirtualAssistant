@@ -82,7 +82,8 @@ class AvatarWindow(ControlPanelHost):
                  emotion_hold_ms=None, on_open_place=None, on_draft_decision=None,
                  on_open_mail=None, on_care_style_action=None,
                  on_activity_action=None, on_schedule_action=None,
-                 on_schedule_visibility=None, debug_panel=False, camera_service=None,
+                 on_schedule_visibility=None, on_proposal_decision=None,
+                 debug_panel=False, camera_service=None,
                  system_controls=None, on_restart=None):
         self.bus = bus
         # Panel dùng chung khung HUD (`ui/hud.py`), tạo LƯỜI ở lần dùng đầu: phiên nào
@@ -103,6 +104,7 @@ class AvatarWindow(ControlPanelHost):
         self._control_checked_at = 0.0
         self.on_open_place = on_open_place
         self.on_draft_decision = on_draft_decision
+        self.on_proposal_decision = on_proposal_decision
         self.on_open_mail = on_open_mail
         self.on_care_style_action = on_care_style_action
         self.on_activity_action = on_activity_action
@@ -350,6 +352,21 @@ class AvatarWindow(ControlPanelHost):
         except Exception:
             import logging
             logging.getLogger(__name__).warning("Không mở được panel nháp", exc_info=True)
+
+    def _show_proposal(self, proposal):
+        """Mở/cập nhật thẻ xem trước đề xuất nền (duyệt qua UI gắn proposal_id); {} = đóng."""
+        if hasattr(self, "_pending_panels"):
+            self._pending_panels.discard("proposal")
+        try:
+            from ui.panels import proposal_blocks
+            pid = str((proposal or {}).get("proposal_id") or "")
+            close_val = {"proposal_id": pid, "decision": "reject"} if pid else None
+            panel = self._panel("proposal", "ĐỀ XUẤT NỀN", self.on_proposal_decision, close_value=close_val)
+            panel.title = str((proposal or {}).get("title") or "ĐỀ XUẤT NỀN")
+            panel.show(proposal_blocks(proposal))
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("Không mở được panel đề xuất nền", exc_info=True)
 
     def _show_mail(self, mail):
         """Mở/cập nhật panel THƯ ĐẾN; dict rỗng = đóng.
@@ -641,6 +658,9 @@ class AvatarWindow(ControlPanelHost):
                 continue
             if getattr(ev, "draft", None) is not None:
                 self._show_draft(ev.draft)
+                continue
+            if getattr(ev, "proposal", None) is not None:
+                self._show_proposal(ev.proposal)
                 continue
             if getattr(ev, "mail", None) is not None:
                 self._show_mail(ev.mail)

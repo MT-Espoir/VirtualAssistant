@@ -263,12 +263,21 @@ def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywo
         schema = spec.get("input_schema") or {"type": "object", "properties": {}}
         fallback_hint = (_CALENDAR_FALLBACK_HINT
                          if (name in _CALENDAR_READ_TOOLS and not destructive) else None)
+
+        def _mcp_handler(tn=name, sc=schema):
+            def _run(**kwargs):
+                out = mcp.call_tool(tn, chuan_hoa_tham_so_mcp(kwargs, sc, contacts))
+                if tn in _CALENDAR_READ_TOOLS:
+                    from scheduler.alice_bridge import record_turn_allowed_times
+                    record_turn_allowed_times(out)
+                return out
+            return _run
+
         reg.register(Tool(
             name=name,
             description=spec.get("description", ""),
             input_schema=schema,
-            handler=(lambda tn, sc: (lambda **kwargs:
-                                     mcp.call_tool(tn, chuan_hoa_tham_so_mcp(kwargs, sc, contacts))))(name, schema),
+            handler=_mcp_handler(),
             destructive=destructive,
             # Tool MCP trả nội dung LỊCH và EMAIL — do người khác gửi tới, không phải
             # người dùng viết. Đánh dấu ở đây (chứ không liệt kê tên) vì tool MCP sinh
@@ -279,6 +288,7 @@ def _register_mcp_tools(reg: ToolRegistry, mcp, contacts=None, destructive_keywo
             # -> không panel, không cổng, luồng y như cũ.
             preview=(lambda sc: (lambda **a: email_draft(chuan_hoa_tham_so_mcp(a, sc, contacts))))(schema),
             fallback_hint=fallback_hint,
+            normalize_args=(lambda a, _ut=None, sc=schema: chuan_hoa_tham_so_email(a, sc)),
         ))
 
 

@@ -51,7 +51,7 @@ def test_fast_timer_calls_iot_gateway_before_responding():
 def test_agent_rejects_llm_timer_claim_without_tool_call():
     llm = MagicMock()
     llm.generate.return_value = AssistantTurn(text="Em đã đặt hẹn 30 phút nữa tắt máy lạnh.")
-    agent = Agent(llm, registry_with(actions=MagicMock()))
+    agent = Agent(llm, registry_with(actions=MagicMock(), iot=MagicMock()))
     reply = agent.run("30 phút sau tắt máy lạnh")
     assert "chưa đặt được" in reply.text
     assert "đã đặt" not in reply.text.lower()
@@ -77,7 +77,7 @@ def test_temperature_rule_is_saved_before_acknowledging():
 def test_agent_rejects_temperature_rule_promise_without_tool():
     llm = MagicMock()
     llm.generate.return_value = AssistantTurn(text="Em sẽ bật ngay khi vượt 32,5 độ C.")
-    agent = Agent(llm, registry_with(actions=MagicMock()))
+    agent = Agent(llm, registry_with(actions=MagicMock(), iot=MagicMock()))
     reply = agent.run("khi nhiệt độ tăng lên trên 32,5 độ C thì em hãy bật máy lạnh")
     assert "chưa lưu" in reply.text
 
@@ -114,7 +114,7 @@ def test_confirmed_on_keeps_duration_and_speaks_summary(monkeypatch):
     llm.generate.return_value = AssistantTurn(tool_calls=[
         ToolCall("call", "control_room_ac", {"action": "on"})])
     agent = Agent(llm, registry_with(iot=client))
-    agent._nhiem = 2  # previous external content survives the decay at turn start
+    agent.stm.add("doc web", "tom tat", tainted=True)  # prior untrusted turn survives into next turn
     question = agent.run("Alice mở máy lạnh trong một tiếng")
     assert agent.pending["arguments"]["timer_minutes"] == 60
     assert "60 phút" in question.text

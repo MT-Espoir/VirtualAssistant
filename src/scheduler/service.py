@@ -200,6 +200,7 @@ class SchedulerService:
         action_command: Optional[str] = None,
         tainted_at_schedule: bool = True,
         action_task_id: Optional[str] = None,
+        frozen_intent: Optional[Dict[str, Any]] = None,
         actor: str = "user",
         reason: Optional[str] = None,
         now_utc: Optional[datetime] = None,
@@ -232,6 +233,7 @@ class SchedulerService:
             action_cmd_val = item.action_command
             tainted_val = bool(item.tainted_at_schedule)
             action_tid_val = item.action_task_id
+            frozen_val = item.frozen_intent
         else:
             if not kind or not title:
                 raise PolicyValidationError("create_item yêu cầu 'kind' và 'title'.")
@@ -259,6 +261,7 @@ class SchedulerService:
             action_cmd_val = action_command
             tainted_val = bool(tainted_at_schedule)
             action_tid_val = action_task_id
+            frozen_val = frozen_intent
 
         kind_norm = str(kind_val).strip().upper()
         if kind_norm not in VALID_ITEM_KINDS:
@@ -294,6 +297,7 @@ class SchedulerService:
         now_str = format_utc(now_dt)
         exdates_json = json.dumps(exdates_val, ensure_ascii=False) if exdates_val else None
         offsets_json = json.dumps(offsets_val, ensure_ascii=False) if offsets_val is not None else None
+        frozen_json = json.dumps(frozen_val, ensure_ascii=False, sort_keys=True) if frozen_val is not None else None
 
         with self.store.write() as conn:
             policy = PolicyEngine(conn)
@@ -306,9 +310,9 @@ class SchedulerService:
                     priority, duration_min, start_utc, end_utc, is_all_day, date_local,
                     rrule, dtstart_local, tz, exdates, travel_before_min, travel_after_min,
                     reminder_offsets_json, earliest_utc, deadline_utc,
-                    action_command, tainted_at_schedule, action_task_id,
+                    action_command, tainted_at_schedule, action_task_id, frozen_intent_json,
                     version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     kind_norm,
@@ -335,6 +339,7 @@ class SchedulerService:
                     action_cmd_val,
                     int(bool(tainted_val)),
                     action_tid_val,
+                    frozen_json,
                     now_str,
                     now_str,
                 ),
@@ -839,6 +844,7 @@ class SchedulerService:
         *,
         tainted_at_schedule: bool = True,
         task_id: Optional[str] = None,
+        frozen_intent: Optional[Dict[str, Any]] = None,
         actor: str = "user",
         now_utc: Optional[datetime] = None,
     ) -> Item:
@@ -860,6 +866,7 @@ class SchedulerService:
             action_command=cmd,
             tainted_at_schedule=bool(tainted_at_schedule),
             action_task_id=tid,
+            frozen_intent=frozen_intent,
             actor=actor,
             now_utc=now_utc,
         )

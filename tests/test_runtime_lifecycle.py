@@ -96,7 +96,8 @@ def test_agent_dump_pending_turns_respects_disabled_and_taint(tmp_path):
     ag_off._flushed = False
     ag_off.auto_extract = False
     ag_off.auto_tune = False
-    ag_off._nhiem = 0
+    ag_off._turn_tainted = False
+    ag_off._forced_taint = False
     ag_off._evicted = [SimpleNamespace(role="user", text="secret")]
     ag_off.stm = stm
     assert ag_off.dump_pending_turns(sink=written.append) == []
@@ -106,7 +107,8 @@ def test_agent_dump_pending_turns_respects_disabled_and_taint(tmp_path):
     ag_tainted._flushed = False
     ag_tainted.auto_extract = True
     ag_tainted.auto_tune = False
-    ag_tainted._nhiem = 1
+    ag_tainted._turn_tainted = False
+    ag_tainted._forced_taint = True
     ag_tainted._evicted = [SimpleNamespace(role="user", text="injected")]
     ag_tainted.stm = stm
     assert ag_tainted.dump_pending_turns(sink=written.append) == []
@@ -116,7 +118,8 @@ def test_agent_dump_pending_turns_respects_disabled_and_taint(tmp_path):
     ag_ok._flushed = False
     ag_ok.auto_extract = True
     ag_ok.auto_tune = False
-    ag_ok._nhiem = 0
+    ag_ok._turn_tainted = False
+    ag_ok._forced_taint = False
     ag_ok._evicted = [SimpleNamespace(role="user", text="evicted")]
     ag_ok.stm = stm
     dumped = ag_ok.dump_pending_turns(sink=written.append)

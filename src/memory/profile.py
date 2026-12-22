@@ -18,8 +18,13 @@ import re
 from datetime import datetime
 
 from utils.atomic_json import write_json
+from utils.config import config
 from utils.logger import get_logger
 from utils.text_norm import norm
+from memory.projection import (
+    llm_destination_for_provider,
+    suppress_contradicted_entries,
+)
 from memory.timefmt import describe_age, is_past, older_than_days, parse_iso
 
 logger = get_logger(__name__)
@@ -131,6 +136,7 @@ def rank_memory_entries(entries, query, k=_RETRIEVAL_K):
     bản sao evaluator âm thầm lệch khỏi code thực tế. Entry trả về là bản sao có thêm
     ``id`` và ``score``; thứ tự mới hơn vẫn thắng khi điểm bằng nhau.
     """
+    entries = suppress_contradicted_entries(list(entries or []))
     qt = set(norm(query or "").split())
     scored = []
     for i, original in enumerate(entries or []):
@@ -162,6 +168,7 @@ def retrieve_profile_facts(data, query=None, k=_RETRIEVAL_K,
             text = str(text)
             entries.append({"source": source, "text": text,
                             "id": _memory_ref(source, text)})
+    entries = suppress_contradicted_entries(entries)
 
     if not entries:
         selected = []
@@ -318,9 +325,10 @@ class UserProfile:
     database, file hiện hữu chỉ được import một lần rồi SQLite trở thành nguồn chính.
     """
 
-    def __init__(self, path=None, database=None, import_legacy=True):
+    def __init__(self, path=None, database=None, import_legacy=True, destination=None):
         self.path = path or _DEFAULT_PATH
         self.database = database
+        self.destination = destination
         self._last_retrieval_trace = None
         if self.database is not None:
             try:
@@ -358,7 +366,8 @@ class UserProfile:
         self.database = None
         self._save()
 
-    def remember(self, name=None, address_form=None, location=None, note=None, when=None):
+    def remember(self, name=None, address_form=None, location=None, note=None, when=None,
+                 *, sensitivity="private", consent_scope="personalization"):
         """Ghi nhớ thông tin cá nhân lâu dài + lưu file. Trả câu xác nhận tiếng Việt."""
         self.data, changes = apply_update(self.data, name=name, address_form=address_form,
                                           location=location, note=note, when=when)
@@ -379,7 +388,9 @@ class UserProfile:
                     if when:
                         self.database.add_profile_event(self.data["events"][-1], inferred=False)
                     else:
-                        self.database.add_profile_note(note.strip(), inferred=False)
+                        self.database.add_profile_note(
+                            note.strip(), inferred=False,
+                            sensitivity=sensitivity, consent_scope=consent_scope)
             except Exception as e:
                 self._database_failed("ghi nhớ thông tin người dùng", e)
         else:
@@ -460,7 +471,7 @@ class UserProfile:
         """Thay tham chiếu tượng trưng bằng giá trị thật, ngay trước khi nói ra."""
         return thay_tham_chieu(text, self.data)
 
-    def summary(self, query=None):
+    def summary(self, query=None, *, destination=None):
         # Dọn sự kiện quá hạn ngay lúc đọc -> hồ sơ không phình theo thời gian.
         events = self.data.get("events")
         if events:
@@ -474,7 +485,15 @@ class UserProfile:
                         self._database_failed("dọn sự kiện hết hạn", e)
                 else:
                     self._save()
-        text, trace = summarize_with_trace(self.data, query=query)
+        dest = destination or self.destination or llm_destination_for_provider(
+            getattr(config, "LLM_PROVIDER", "ollama")
+        )
+        data = (
+            self.database.load_user_profile(destination=dest)
+            if self.database is not None and dest == "cloud"
+            else self.data
+        )
+        text, trace = summarize_with_trace(data, query=query)
         self._last_retrieval_trace = trace
         return text
 

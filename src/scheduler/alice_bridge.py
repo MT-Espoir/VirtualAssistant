@@ -17,6 +17,7 @@ from scheduler.calendar_sources import (
 from scheduler.hud_controller import ScheduleHudController
 from scheduler.llm_adapter import (
     MUTATING_INTENTS,
+    SchedulerTurnGuard,
     add_core_task,
     build_task_intent,
     cancel_core_reminder,
@@ -43,6 +44,7 @@ __all__ = [
     "GoogleCalendarResult",
     "MUTATING_INTENTS",
     "ScheduleHudController",
+    "SchedulerTurnGuard",
     "add_core_task",
     "build_task_intent",
     "cancel_core_reminder",

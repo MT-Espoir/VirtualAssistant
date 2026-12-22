@@ -151,7 +151,7 @@ def test_historical_taint_allows_explicit_user_list_processes_but_blocks_abuse()
     ])
     ag = Agent(llm, reg)
     ag.run("đọc trang https://example.com")
-    assert ag._nhiem > 0
+    assert ag.is_context_tainted()
 
     reply = ag.run("mở Notepad rồi cho tôi xem danh sách tiến trình đang muốn ram nhất")
     acts.open_application.assert_called_once_with("Notepad")

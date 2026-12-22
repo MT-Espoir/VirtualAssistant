@@ -79,9 +79,10 @@ def _read_battery():
 
 class ProactiveMonitor:
     def __init__(self, on_brief, on_battery, brief_time=(7, 0),
-                 battery_threshold=20, poll_interval=60):
+                 battery_threshold=20, poll_interval=60, on_idle_tick=None):
         self.on_brief = on_brief
         self.on_battery = on_battery
+        self.on_idle_tick = on_idle_tick
         self.brief_time = brief_time
         self.battery_threshold = battery_threshold
         self.poll_interval = poll_interval
@@ -107,6 +108,11 @@ class ProactiveMonitor:
                     self.on_battery(pct)
             except Exception as ex:                 # callback lỗi không được làm chết vòng nền
                 logger.error("Lỗi khi chủ động '%s': %s", e, ex)
+        if self.on_idle_tick is not None:
+            try:
+                self.on_idle_tick()
+            except Exception as ex:
+                logger.error("Lỗi khi chạy tác vụ nền opt-in: %s", ex)
 
     def start(self):
         if self._thread and self._thread.is_alive():

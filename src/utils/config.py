@@ -279,10 +279,8 @@ class Config:
     #
     # Khi nào xét lại: (a) N vượt ~70-80 và tool-acc của `AllTools` bắt đầu tụt, hoặc
     # (b) chi phí token API quan trọng hơn độ trễ — lúc đó −32% ký tự là món hời.
-    # Bật bằng `TOOL_SURFACE=indexed`, không phải sửa code.
-    #
-    # Và với model local thì đừng bật kể cả lúc đó: mở nhóm giữa lượt nối tool vào cuối,
-    # tiền tố đổi giữa hai vòng của CÙNG một lượt, Ollama mất 16-20 giây mỗi lần.
+    # Bật bằng `TOOL_SURFACE=indexed` hoặc `semantic_indexed`, không phải sửa code.
+    # Với model local thì đừng bật `indexed`: mở nhóm giữa lượt làm nguội KV cache Ollama (16-20s).
     TOOL_SURFACE = _get("TOOL_SURFACE", "auto").strip().lower()
     # Đọc THẲNG kết quả tool khi tool đó đã trả câu hoàn chỉnh (thời tiết, thông tin máy,
     # "Đã mở Chrome") -> bớt 1 lượt LLM soạn lời.
@@ -536,6 +534,8 @@ class Config:
         `TOOL_SURFACE`. Giữ ba giá trị chứ không xoá bớt vì `auto` là chỗ ghi câu trả lời
         ĐANG ĐÚNG — số đo đổi thì sửa đúng một hàm này.
         """
+        if self.TOOL_SURFACE == "semantic_indexed":
+            return "semantic_indexed"
         if self.TOOL_SURFACE == "indexed":
             return "indexed"
         if self.use_router():

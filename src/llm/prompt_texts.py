@@ -13,7 +13,7 @@ xuống dòng trong code không thêm ký tự nào vào prompt.
 """
 
 # Nền chung: áp cho MỌI yêu cầu, luôn được ghép trước fragment của case.
-from agent.untrusted import LUAT as _LUAT_NOI_DUNG_NGOAI  # noqa: E402
+from utils.untrusted import LUAT as _LUAT_NOI_DUNG_NGOAI  # noqa: E402
 
 BASE = (
     'Bạn là Alice — trợ lý quản gia điều khiển máy tính chuyên nghiệp bằng tiếng Việt.\n'

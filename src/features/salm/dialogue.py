@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from features.salm.checkin import match_snooze
-from llm.client import Message
+from llm.gateway import Message
 from utils.logger import get_logger
 from utils.text_norm import norm
 
@@ -139,10 +139,19 @@ class CareDialogue:
         # Context coarse nằm trong system để raw utterance vẫn là duy nhất một user message.
         context = f"\nCurrent care context: clock={clock or 'unknown'}, level={level or 'unknown'}."
         try:
-            turn = self.llm.generate(
-                system=_SYSTEM + context,
-                messages=[Message(role="user", text=raw)],
-                tools=[CARE_INTENT_TOOL],
+            turn = (
+                self.llm.complete(
+                    lane="micro",
+                    system=_SYSTEM + context,
+                    messages=[Message(role="user", text=raw)],
+                    tools=[CARE_INTENT_TOOL],
+                )
+                if hasattr(self.llm, "complete")
+                else self.llm.generate(
+                    system=_SYSTEM + context,
+                    messages=[Message(role="user", text=raw)],
+                    tools=[CARE_INTENT_TOOL],
+                )
             )
         except Exception as exc:
             # Không log raw utterance: log chỉ loại lỗi để giữ privacy contract.

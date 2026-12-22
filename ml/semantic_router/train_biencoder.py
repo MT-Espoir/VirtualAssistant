@@ -32,9 +32,18 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from agent.semantic_encoder import GENERAL_PASSAGE  # noqa: E402
+_DEFAULT_GENERAL_PASSAGE = (
+    "nhóm general: trò chuyện đời thường, chào hỏi, cảm ơn, kể chuyện, "
+    "giải thích kiến thức chung, tư vấn, suy ngẫm ý kiến cá nhân, "
+    "KHÔNG gọi công cụ điều khiển máy hay tra cứu bên ngoài"
+)
+try:
+    from agent.semantic_encoder import GENERAL_PASSAGE  # noqa: E402
+except ImportError:
+    GENERAL_PASSAGE = _DEFAULT_GENERAL_PASSAGE
 
-DATA_DIR = REPO_ROOT / "data" / "semantic_router"
+_V2_DATA_DIR = REPO_ROOT / "data" / "semantic_router_v2"
+DATA_DIR = _V2_DATA_DIR if _V2_DATA_DIR.exists() else (REPO_ROOT / "data" / "semantic_router")
 ARTIFACTS_DIR = REPO_ROOT / "artifacts" / "semantic_router"
 UNSEEN_HOLDOUT_GROUPS = ("iot", "camera", "activity")
 
@@ -105,6 +114,7 @@ def evaluate_group_routing(
     margin: float = 0.08,
     top_k: int = 2,
     general_emb: Optional[np.ndarray] = None,
+    general_margin: float = 0.0,
 ) -> Dict[str, Any]:
     """Evaluate Recall@1, Recall@2, Multi-Intent, Hard-Neg, ASR, and General Specificity."""
     sims = q_embs @ g_embs.T  # [N_q, N_g]
@@ -131,7 +141,9 @@ def evaluate_group_routing(
         g_sc = float(gen_scores[i]) if gen_scores is not None else 0.0
 
         selected: List[str] = []
-        if not (g_sc > 0.0 and g_sc >= top1_score):
+        if (row.get("query") or "").strip() and not (
+            g_sc > 0.0 and g_sc >= (top1_score - general_margin)
+        ):
             for idx in order[:top_k]:
                 sc = float(scores[idx])
                 if sc >= threshold and (top1_score - sc) <= margin:
@@ -501,13 +513,17 @@ def run_full_eval(
     scale_200_rows: Sequence[Dict[str, Any]],
     *,
     experiment: str = "main",
+    holdout_groups: Sequence[str] = UNSEEN_HOLDOUT_GROUPS,
+    extra_eval_splits: Optional[Dict[str, Sequence[Dict[str, Any]]]] = None,
     threshold: Optional[float] = None,
     margin: Optional[float] = None,
 ) -> Dict[str, Any]:
     qp, pp = spec["query_prefix"], spec["passage_prefix"]
 
     gen_emb = encode_texts(model, [prep_passage(GENERAL_PASSAGE, pp, word_segment)])[0]
-    cal_val_rows, cal_groups = _calibration_subset(val_rows, real_groups, experiment)
+    cal_val_rows, cal_groups = _calibration_subset(
+        val_rows, real_groups, experiment, holdout_groups=holdout_groups
+    )
     cal_group_names = [g["name"] for g in cal_groups]
     cal_g_embs = encode_texts(model, [prep_passage(g["passage"], pp, word_segment) for g in cal_groups])
     cal_val_embs = encode_texts(model, [prep_query(r["query"], qp, word_segment) for r in cal_val_rows])
@@ -529,7 +545,7 @@ def run_full_eval(
     scale_t_embs = encode_texts(model, [prep_passage(t["passage"], pp, word_segment) for t in scale_tools])
     scale_q_embs = encode_texts(model, [prep_query(r["query"], qp, word_segment) for r in scale_200_rows])
 
-    return {
+    out: Dict[str, Any] = {
         "calibration": cal,
         "used_threshold": thr,
         "used_margin": mrg,
@@ -547,6 +563,17 @@ def run_full_eval(
         ),
         "test_scale_200": evaluate_scale_200(scale_200_rows, scale_q_embs, scale_tools, scale_t_embs),
     }
+    for split_name, rows in (extra_eval_splits or {}).items():
+        if not rows:
+            continue
+        sp_embs = encode_texts(model, [prep_query(r.get("query") or "", qp, word_segment) for r in rows])
+        res = evaluate_group_routing(
+            rows, sp_embs, all_group_names, all_g_embs, thr, mrg, general_emb=gen_emb
+        )
+        if split_name == "test_v2_synth_diag":
+            res["sample_errors"] = []
+        out[split_name] = res
+    return out
 
 
 def _train_contrastive_epochs(
@@ -731,6 +758,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     test_unseen_rows = read_jsonl(args.data_dir / unseen_file)
     scale_200_rows = read_jsonl(args.data_dir / "test_scale_200.jsonl")
 
+    optional_split_paths = {
+        "test_real_human_clean": args.data_dir / "real_eval" / "test_real_human_clean.jsonl",
+        "test_real_stt_sim": args.data_dir / "real_eval" / "test_real_stt_sim.jsonl",
+        "test_v2_synth_diag": args.data_dir / "test_v2_synth_diag.jsonl",
+    }
+    extra_eval_splits: Dict[str, List[Dict[str, Any]]] = {
+        name: read_jsonl(p) for name, p in optional_split_paths.items() if p.exists()
+    }
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"=== Run: {run_name} | backbone={spec['hf_id']} | device={device} | word_segment={word_segment} ===")
     model = SentenceTransformer(spec["hf_id"], device=device)
@@ -744,6 +780,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         real_groups, scale_200["tools"],
         val_rows, test_seen_rows, evals_rows, test_unseen_rows, scale_200_rows,
         experiment=args.experiment,
+        holdout_groups=holdout_groups,
+        extra_eval_splits=extra_eval_splits,
     )
     print(
         f"  Zero-shot -> evals R@1={zero_shot_metrics['evals_cases']['recall_at_1']:.3f}, "
@@ -785,6 +823,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         real_groups, scale_200["tools"],
         val_rows, test_seen_rows, evals_rows, test_unseen_rows, scale_200_rows,
         experiment=args.experiment,
+        holdout_groups=holdout_groups,
+        extra_eval_splits=extra_eval_splits,
     )
     print(
         f"  Fine-tuned -> evals R@1={finetuned_metrics['evals_cases']['recall_at_1']:.3f}, "
@@ -794,8 +834,35 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         f"unseen R@2={finetuned_metrics['test_unseen_features']['recall_at_2']:.3f}, "
         f"200-tool R@10={finetuned_metrics['test_scale_200']['overall']['tool_r10']:.3f}"
     )
+    for _rs in ("test_real_human_clean", "test_real_stt_sim"):
+        if _rs in finetuned_metrics:
+            _rm = finetuned_metrics[_rs]
+            print(
+                f"  {_rs} -> R@1={_rm['recall_at_1']:.3f}, R@2={_rm['recall_at_2']:.3f}, "
+                f"gen={_rm['general_specificity']}, mo_nhom={_rm['simulated_mo_nhom_rate']:.3f}"
+            )
 
     cal = finetuned_metrics["calibration"]["calibrated"]
+    benchmark_summary: Dict[str, Any] = {
+        "zero_shot_evals_r1": zero_shot_metrics["evals_cases"]["recall_at_1"],
+        "finetuned_evals_r1": finetuned_metrics["evals_cases"]["recall_at_1"],
+        "finetuned_evals_r2": finetuned_metrics["evals_cases"]["recall_at_2"],
+        "finetuned_test_seen_r1": finetuned_metrics["test_seen"]["recall_at_1"],
+        "finetuned_test_seen_r2": finetuned_metrics["test_seen"]["recall_at_2"],
+        "finetuned_unseen_r2": finetuned_metrics["test_unseen_features"]["recall_at_2"],
+        "finetuned_scale200_r8": finetuned_metrics["test_scale_200"]["overall"]["tool_r8"],
+        "finetuned_scale200_r10": finetuned_metrics["test_scale_200"]["overall"]["tool_r10"],
+        "simulated_mo_nhom_rate": finetuned_metrics["evals_cases"]["simulated_mo_nhom_rate"],
+        "val_general_specificity": finetuned_metrics["val"]["general_specificity"],
+    }
+    for _rs in ("test_real_human_clean", "test_real_stt_sim"):
+        if _rs in finetuned_metrics:
+            _rm = finetuned_metrics[_rs]
+            benchmark_summary[f"{_rs}_r1"] = _rm["recall_at_1"]
+            benchmark_summary[f"{_rs}_r2"] = _rm["recall_at_2"]
+            benchmark_summary[f"{_rs}_gen_spec"] = _rm["general_specificity"]
+            benchmark_summary[f"{_rs}_mo_nhom"] = _rm["simulated_mo_nhom_rate"]
+
     router_config = {
         "schema_version": 1,
         "backbone": args.backbone,
@@ -812,18 +879,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "default_top_k": cal["top_k"],
         "best_epoch": train_history["best_epoch"],
         "train_seconds": train_seconds,
-        "benchmark_summary": {
-            "zero_shot_evals_r1": zero_shot_metrics["evals_cases"]["recall_at_1"],
-            "finetuned_evals_r1": finetuned_metrics["evals_cases"]["recall_at_1"],
-            "finetuned_evals_r2": finetuned_metrics["evals_cases"]["recall_at_2"],
-            "finetuned_test_seen_r1": finetuned_metrics["test_seen"]["recall_at_1"],
-            "finetuned_test_seen_r2": finetuned_metrics["test_seen"]["recall_at_2"],
-            "finetuned_unseen_r2": finetuned_metrics["test_unseen_features"]["recall_at_2"],
-            "finetuned_scale200_r8": finetuned_metrics["test_scale_200"]["overall"]["tool_r8"],
-            "finetuned_scale200_r10": finetuned_metrics["test_scale_200"]["overall"]["tool_r10"],
-            "simulated_mo_nhom_rate": finetuned_metrics["evals_cases"]["simulated_mo_nhom_rate"],
-            "val_general_specificity": finetuned_metrics["val"]["general_specificity"],
-        },
+        "benchmark_summary": benchmark_summary,
     }
     (out_dir / "router_config.json").write_text(
         json.dumps(router_config, ensure_ascii=False, indent=2), encoding="utf-8"

@@ -13,9 +13,9 @@ KHÔNG bị "hijack" như fast-path. Không rõ case / lỗi -> dùng full tool 
 gọi được tool nữa, nên GIỮ NGUYÊN lượt LLM phân loại.)
 """
 
-from features.contract import GENERAL_CASE as GENERAL
-from llm import prompts
-from llm.client import Message
+from utils.text_norm import GENERAL_CASE as GENERAL
+import llm.prompts as prompts
+from llm.gateway import Message, call_llm
 from utils.logger import get_logger
 from utils.text_norm import norm
 
@@ -66,8 +66,10 @@ class Router:
         if not router_prompt:
             return GENERAL
         try:
-            turn = self.llm.generate(system=router_prompt,
-                                     messages=[Message(role="user", text=text)], tools=[])
+            turn = call_llm(
+                self.llm, lane="interactive", system=router_prompt,
+                messages=[Message(role="user", text=text)], tools=[],
+            )
         except Exception as e:
             logger.warning("Router phân loại lỗi: %s — dùng 'general'.", e)
             return GENERAL

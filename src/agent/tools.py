@@ -13,14 +13,17 @@ chúng lại theo danh mục `features/catalog.py`.
 """
 
 import contextvars
+import hashlib
+import hmac
+import json
 import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Callable, Dict, List
+from typing import Any, Callable, Dict, List
 
-from agent.results import EVIDENCE_POLICIES, ActionResult, RemoteError
+from agent.results import EVIDENCE_POLICIES, ActionResult, RemoteError, Task
 from utils.config import config
 from utils.logger import get_logger
 from utils.telemetry import measured
@@ -44,6 +47,38 @@ def turn_taint_scope(tainted: bool):
         yield
     finally:
         _TURN_TAINTED.reset(token)
+
+
+@dataclass(frozen=True)
+class ExecutionContext:
+    """Origin and provenance metadata carried across TurnController -> Agent -> ToolRegistry."""
+    origin: str = "interactive"
+    tainted: bool = False
+    same_turn_tainted: bool = False
+    user_text: Any = None
+    voice_late: bool = False
+
+
+def make_frozen_intent(tool_name: str, args: dict) -> dict:
+    """Freeze a confirmed scheduled tool name + canonical SHA-256 args hash."""
+    clean_args = dict(args or {})
+    canonical = json.dumps(clean_args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    args_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {"tool_name": str(tool_name), "args_hash": args_hash, "args": clean_args}
+
+
+def verify_frozen_intent(frozen_intent: Any) -> bool:
+    """Verify frozen_intent structure and canonical SHA-256 hash integrity."""
+    if not isinstance(frozen_intent, dict):
+        return False
+    name = frozen_intent.get("tool_name")
+    args = frozen_intent.get("args")
+    digest = frozen_intent.get("args_hash")
+    if not isinstance(name, str) or not name.strip() or not isinstance(args, dict) or not isinstance(digest, str):
+        return False
+    canonical = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, expected)
 
 
 @dataclass
@@ -147,6 +182,9 @@ class Tool:
     # Gợi ý nguồn thay thế CHỈ ĐỌC khi tool read-only này lỗi (`RemoteError`/`handler_exception`).
     # Tuyệt đối không áp dụng nếu tool là destructive (chốt ở `_classified`).
     fallback_hint: str = None
+    normalize_args: Callable = None
+    format_direct_reply: Callable = None
+    verify_turn_reply: Callable = None
 
     def __post_init__(self):
         if self.evidence_policy is not None and self.evidence_policy not in EVIDENCE_POLICIES:
@@ -252,6 +290,10 @@ class ToolRegistry:
         self._tools: Dict[str, Tool] = {}
         self._debug_sink = None
         self._feature_gate = None
+        self.turn_guard = None
+
+    def set_turn_guard(self, guard):
+        self.turn_guard = guard
 
     def set_feature_gate(self, gate):
         self._feature_gate = gate
@@ -300,7 +342,7 @@ class ToolRegistry:
 
     def tu_choi(self, name: str, arguments: dict, nhiem: bool = False,
                 tu_dong: bool = False, user_text: str = None,
-                same_turn_nhiem: bool = False) -> str:
+                same_turn_nhiem: bool = False, ctx: ExecutionContext = None) -> str:
         """Lý do lời gọi này KHÔNG được phép chạy, hoặc None nếu được phép.
 
         Tách hẳn khỏi `gate()` vì đây là câu hỏi khác: `gate()` hỏi *có phải hỏi người
@@ -322,6 +364,11 @@ class ToolRegistry:
            luật trên ở chỗ nó xét THAM SỐ chứ không xét ngữ cảnh: cùng một tool, tắt máy
            lúc bình thường thì được, tắt máy giữa lúc Windows đang cài cập nhật thì không.
         """
+        if ctx is not None:
+            nhiem = bool(nhiem or ctx.tainted)
+            same_turn_nhiem = bool(same_turn_nhiem or ctx.same_turn_tainted)
+            user_text = ctx.user_text if user_text is None else user_text
+            tu_dong = bool(tu_dong or ctx.origin == "background")
         tool = self._tools.get(name)
         if tool is None:
             return None
@@ -349,7 +396,8 @@ class ToolRegistry:
         return None
 
     def gate(self, name: str, arguments: dict, nhiem: bool = False,
-             user_text: str = None, voice_late: bool = False) -> dict:
+             user_text: str = None, voice_late: bool = False,
+             ctx: ExecutionContext = None) -> dict:
         """{name, arguments, phrase, preview} nếu lời gọi này CẦN duyệt; None nếu không.
 
         `nhiem=True` = ngữ cảnh lượt này ĐÃ chạm nội dung ngoài (web/email/OCR). Khi đó
@@ -375,10 +423,16 @@ class ToolRegistry:
 
         Tên tool không có -> None (không phải việc của cổng; `run` sẽ ném KeyError).
         """
+        if ctx is not None:
+            nhiem = bool(nhiem or ctx.tainted)
+            user_text = ctx.user_text if user_text is None else user_text
+            voice_late = bool(voice_late or ctx.voice_late)
         tool = self._tools.get(name)
         if tool is None:
             return None
-        args = arguments or {}
+        args = dict(arguments or {})
+        if tool.normalize_args is not None:
+            args = dict(tool.normalize_args(args, user_text) or args)
         try:
             preview = tool.preview(**args) if tool.preview else None
         except Exception as e:            # dựng bản xem trước lỗi -> coi như không có
@@ -430,7 +484,8 @@ class ToolRegistry:
     @measured("tool", "tool_call")
     def run(self, name: str, arguments: dict, confirmed: bool = False,
             nhiem: bool = False, tu_dong: bool = False,
-            user_text: str = None, same_turn_nhiem: bool = False) -> str:
+            user_text: str = None, same_turn_nhiem: bool = False,
+            ctx: ExecutionContext = None) -> str:
         """Thực thi tool. Ném KeyError nếu không có tool tên đó.
 
         Chưa `confirmed` mà `gate()` bảo cần duyệt -> ném `NeedsConfirmation`, handler
@@ -444,6 +499,11 @@ class ToolRegistry:
         `confirmed` — tool tự động nào lỡ thành `destructive` thì nó dừng lại ở đây chứ
         không âm thầm chạy, vì đường này không có ai để hỏi.
         """
+        if ctx is not None:
+            nhiem = bool(nhiem or ctx.tainted)
+            same_turn_nhiem = bool(same_turn_nhiem or ctx.same_turn_tainted)
+            user_text = ctx.user_text if user_text is None else user_text
+            tu_dong = bool(tu_dong or ctx.origin == "background")
         started = time.perf_counter()
         meta = {"name": name, "arguments": arguments or {}, "confirmed": confirmed,
                 "automatic": tu_dong, "tainted_context": nhiem}
@@ -453,19 +513,22 @@ class ToolRegistry:
         self.debug_event(f"Bắt đầu {name}", meta)
         try:
             tool = self._tools[name]
+            norm_args = dict(arguments or {})
+            if tool.normalize_args is not None:
+                norm_args = dict(tool.normalize_args(norm_args, user_text) or norm_args)
             # Từ chối xét TRƯỚC `confirmed`: đây là thứ một câu "có" không mở được, nên nó
             # phải đứng trên cả đường đã-được-duyệt.
-            ly_do = self.tu_choi(name, arguments, nhiem=nhiem, tu_dong=tu_dong,
+            ly_do = self.tu_choi(name, norm_args, nhiem=nhiem, tu_dong=tu_dong,
                                  user_text=user_text, same_turn_nhiem=same_turn_nhiem)
             if ly_do is not None:
-                raise ActionRefused(name, arguments, ly_do)
+                raise ActionRefused(name, norm_args, ly_do)
             if not confirmed:
-                can_duyet = self.gate(name, arguments, nhiem=nhiem,
+                can_duyet = self.gate(name, norm_args, nhiem=nhiem,
                                       user_text=user_text)
                 if can_duyet is not None:
                     raise NeedsConfirmation(**can_duyet)
-            logger.debug("Chạy tool %s(%s)", name, arguments)
-            output = tool.handler(**(arguments or {}))
+            logger.debug("Chạy tool %s(%s)", name, norm_args)
+            output = tool.handler(**norm_args)
         except NeedsConfirmation as exc:
             self.debug_event(f"Chờ xác nhận: {name}",
                              dict(meta, phrase=exc.phrase, event_code='awaiting_confirmation'), level="WARNING")
@@ -531,5 +594,51 @@ class ToolRegistry:
             return ActionResult(f"Lỗi khi chạy: {exc}{hint}", name=name, status="failed",
                                 reason="handler_exception", layer="local")
         return _classify_output(tool, output)
+
+
+def execute_frozen_intent(registry: ToolRegistry, frozen_intent: Any, *, tainted: bool = True, task_id: str = None):
+    """Execute a verified frozen_intent directly (0 LLM) under fail-closed taint gates."""
+    if not verify_frozen_intent(frozen_intent) or registry is None or not registry.has(frozen_intent["tool_name"]):
+        res = ActionResult(
+            "Không thực hiện: lệnh hẹn không hợp lệ hoặc đã bị thay đổi.",
+            name="schedule.do", status="refused", reason="policy_refused", layer="local",
+        )
+        return res.render, "sad", Task("schedule", [res], task_id=task_id)
+    name = frozen_intent["tool_name"]
+    tool = registry.get(name)
+    args = dict(frozen_intent["args"])
+    if tool.normalize_args is not None:
+        args = dict(tool.normalize_args(args, None) or args)
+    eff_taint = bool(tainted)
+    ctx = ExecutionContext(origin="scheduled_do", tainted=eff_taint, same_turn_tainted=eff_taint)
+    reason = registry.tu_choi(name, args, ctx=ctx)
+    if reason is not None:
+        res = ActionResult(
+            f"Không thực hiện: {reason}.",
+            name=name, status="refused", reason="policy_refused", layer="local",
+        )
+        return res.render, "sad", Task("schedule", [res], task_id=task_id)
+    if eff_taint and registry.gate(name, args, ctx=ctx) is not None:
+        res = ActionResult(
+            f"Không thực hiện: lệnh hẹn '{name}' bị chặn vì ngữ cảnh nhiễm.",
+            name=name, status="refused", reason="policy_refused", layer="local",
+        )
+        return res.render, "sad", Task("schedule", [res], task_id=task_id)
+    try:
+        with turn_taint_scope(eff_taint):
+            res = registry.run_result(name, args, confirmed=not eff_taint, ctx=ctx)
+    except NeedsConfirmation:
+        res = ActionResult(
+            f"Không thực hiện: lệnh hẹn '{name}' cần xác nhận lại.",
+            name=name, status="refused", reason="policy_refused", layer="local",
+        )
+        return res.render, "sad", Task("schedule", [res], task_id=task_id)
+    emo = "sad" if res.is_error else "happy"
+    text = (
+        tool.format_direct_reply(res.render, args)
+        if (not res.is_error and tool.format_direct_reply is not None)
+        else res.render
+    )
+    return text, emo, Task("schedule", [res], task_id=task_id)
 
 # Bộ tool mặc định (điều khiển máy tính) dựng từ AssistantActions
