@@ -31,7 +31,8 @@ anthropic>=0.40.0        # optional - only when using Claude API
 requests>=2.31.0         # call Ollama + fetch page (web_fetch) + videoId YouTube + thời tiết Open-Meteo
 
 # --- Điều khiển Chrome (tùy chọn: BROWSER_BRIDGE_ENABLED=true) ---
-websockets>=13.0         # cầu nối WebSocket tới Chrome extension (API asyncio mới)
+websockets>=13.0         # cầu nối WebSocket tới Chrome extension & nhận audio từ ESP32
+cryptography>=42.0.0     # giải mã AES-256-GCM cho audio E2EE từ ESP32 (WS_AUDIO_E2EE_KEY)
 
 # --- Giao diện ---
 # Bắt buộc: avatar hiện nhân vật bằng ảnh PNG và phải thu ảnh theo kích thước cửa sổ

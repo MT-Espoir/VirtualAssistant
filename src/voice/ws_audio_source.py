@@ -80,7 +80,8 @@ class WsAudioSource:
 
     def __init__(self, host="0.0.0.0", port=8766, path="/ws/audio", token="",
                  sample_rate=16000, channels=1, max_buffer_seconds=2.0,
-                 read_timeout_s=0.5):
+                 read_timeout_s=0.5, e2ee_key="", e2ee_version=1,
+                 max_consecutive_decrypt_errors=10):
         self.host = str(host)
         self.port = int(port)
         self.path = "/" + str(path or "/ws/audio").lstrip("/")
@@ -94,6 +95,12 @@ class WsAudioSource:
             int(float(max_buffer_seconds) * self.sample_rate * self._frame_bytes),
         )
         self.read_timeout_s = max(0.05, float(read_timeout_s))
+        self.max_consecutive_decrypt_errors = max(1, int(max_consecutive_decrypt_errors))
+
+        self._e2ee = None
+        if e2ee_key:
+            from voice.audio_e2ee import AudioE2ee
+            self._e2ee = AudioE2ee(e2ee_key, version=e2ee_version)
 
         self._cond = threading.Condition()
         self._buf = bytearray()
@@ -103,6 +110,7 @@ class WsAudioSource:
         self._clients_seen = 0
         self._bytes_received = 0
         self._bytes_dropped = 0
+        self._decrypt_errors = 0
 
         self.loop = None
         self._server = None
@@ -128,6 +136,8 @@ class WsAudioSource:
                 "buffered_bytes": len(self._buf),
                 "bytes_received": self._bytes_received,
                 "bytes_dropped": self._bytes_dropped,
+                "decrypt_errors": self._decrypt_errors,
+                "e2ee_enabled": self._e2ee is not None,
                 "clients_seen": self._clients_seen,
                 "host": self.host,
                 "port": self.port,
@@ -254,8 +264,11 @@ class WsAudioSource:
         # Nếu port=0 (OS tự cấp), cập nhật lại port thực tế để log và test đọc được.
         if self._server.sockets:
             self.port = int(self._server.sockets[0].getsockname()[1])
-        logger.info("WebSocket audio lắng nghe tại ws://%s:%d%s (PCM 16-bit, %d Hz, %d ch)",
-                    self.host, self.port, self.path, self.sample_rate, self.channels)
+        logger.info(
+            "WebSocket audio lắng nghe tại ws://%s:%d%s (PCM 16-bit, %d Hz, %d ch, e2ee=%s)",
+            self.host, self.port, self.path, self.sample_rate, self.channels,
+            f"AES-256-GCM/v{self._e2ee.version}" if self._e2ee else "off",
+        )
 
     async def _handler(self, ws):
         path, token = _extract_path_and_token(ws)
@@ -286,11 +299,33 @@ class WsAudioSource:
 
         remote = getattr(ws, "remote_address", "?")
         logger.info("ESP32 audio đã kết nối từ %s", remote)
+        consecutive_decrypt_errors = 0
         try:
             async for message in ws:
                 if isinstance(message, (bytes, bytearray)):
-                    if message:
-                        self._push_pcm(bytes(message))
+                    if not message:
+                        continue
+                    payload = bytes(message)
+                    if self._e2ee is not None:
+                        try:
+                            payload = self._e2ee.decrypt(payload)
+                            consecutive_decrypt_errors = 0
+                        except Exception as exc:
+                            consecutive_decrypt_errors += 1
+                            with self._cond:
+                                self._decrypt_errors += 1
+                            if consecutive_decrypt_errors <= 3:
+                                logger.warning("Giải mã gói audio ESP32 thất bại (%s): %s", remote, exc)
+                            if consecutive_decrypt_errors >= self.max_consecutive_decrypt_errors:
+                                logger.error(
+                                    "Đóng kết nối ESP32 (%s) do %d gói giải mã AES-GCM lỗi liên tiếp.",
+                                    remote, consecutive_decrypt_errors,
+                                )
+                                await ws.close(code=1008, reason="e2ee_decrypt_failed")
+                                break
+                            continue
+                    if payload:
+                        self._push_pcm(payload)
                 else:
                     logger.debug("Bỏ qua gói text từ ESP32 audio: %s", str(message)[:120])
         except Exception as exc:

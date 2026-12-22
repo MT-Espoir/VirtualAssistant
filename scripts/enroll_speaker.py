@@ -83,6 +83,8 @@ def _enroll_live(backend, args):
             token=config.WS_AUDIO_TOKEN,
             sample_rate=config.SAMPLE_RATE,
             channels=config.CHANNELS,
+            e2ee_key=getattr(config, "WS_AUDIO_E2EE_KEY", ""),
+            e2ee_version=getattr(config, "WS_AUDIO_E2EE_VERSION", 1),
         )
         audio_source.start()
         print(

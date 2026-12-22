@@ -42,6 +42,8 @@ class NgheConfig:
     ws_audio_port: int = 8766
     ws_audio_path: str = "/ws/audio"
     ws_audio_token: str = ""
+    ws_audio_e2ee_key: str = ""
+    ws_audio_e2ee_version: int = 1
     hpf_enabled: bool = True
     hpf_cutoff_hz: float = 90.0
     denoise_engine: str = "gtcrn"      # gtcrn | none
@@ -134,6 +136,8 @@ def from_config(config) -> VoiceConfig:
             ws_audio_port=g("WS_AUDIO_PORT", 8766),
             ws_audio_path=g("WS_AUDIO_PATH", "/ws/audio"),
             ws_audio_token=g("WS_AUDIO_TOKEN", ""),
+            ws_audio_e2ee_key=g("WS_AUDIO_E2EE_KEY", ""),
+            ws_audio_e2ee_version=g("WS_AUDIO_E2EE_VERSION", 1),
             hpf_enabled=g("AUDIO_HPF_ENABLED", True),
             hpf_cutoff_hz=g("AUDIO_HPF_CUTOFF_HZ", 90.0),
             denoise_engine=g("DENOISE_ENGINE", "gtcrn"),

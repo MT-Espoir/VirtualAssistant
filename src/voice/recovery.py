@@ -196,6 +196,8 @@ def make_voice_input(cfg, log=None):
                 token=getattr(cfg, "WS_AUDIO_TOKEN", ""),
                 sample_rate=cfg.SAMPLE_RATE,
                 channels=cfg.CHANNELS,
+                e2ee_key=getattr(cfg, "WS_AUDIO_E2EE_KEY", ""),
+                e2ee_version=getattr(cfg, "WS_AUDIO_E2EE_VERSION", 1),
             )
             audio_source.start()
         recorder = Recorder(
