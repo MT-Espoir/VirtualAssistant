@@ -167,3 +167,31 @@ def from_config(config) -> VoiceConfig:
         wake_words=wake,
         require_wake_word=g("REQUIRE_WAKE_WORD", True),
     )
+
+
+def bind_voice_env_attrs(cfg_cls, get_str, get_int, get_float, get_bool):
+    """Gắn các biến môi trường pipeline giọng nói (VAD/WS/E2EE/HPF/GTCRN/SV) lên `Config`."""
+    specs = (
+        ("VAD_ENGINE", get_str, "silero"),
+        ("VAD_THRESHOLD", get_float, 0.5),
+        ("VAD_MODEL_PATH", get_str, ""),
+        ("AUDIO_INPUT_SOURCE", get_str, "mic"),
+        ("WS_AUDIO_HOST", get_str, "0.0.0.0"),
+        ("WS_AUDIO_PORT", get_int, 8766),
+        ("WS_AUDIO_PATH", get_str, "/ws/audio"),
+        ("WS_AUDIO_TOKEN", get_str, ""),
+        ("WS_AUDIO_E2EE_KEY", get_str, ""),
+        ("WS_AUDIO_E2EE_VERSION", get_int, 1),
+        ("AUDIO_HPF_ENABLED", get_bool, True),
+        ("AUDIO_HPF_CUTOFF_HZ", get_float, 90.0),
+        ("DENOISE_ENGINE", get_str, "gtcrn"),
+        ("DENOISE_MODEL_PATH", get_str, ""),
+        ("DENOISE_FOR_STT", get_bool, True),
+        ("SPEAKER_VERIFY_ENABLED", get_bool, False),
+        ("SPEAKER_VERIFY_MODEL_PATH", get_str, ""),
+        ("SPEAKER_VOICEPRINT_PATH", get_str, "data/voiceprints/owner.json"),
+        ("SPEAKER_VERIFY_THRESHOLD", get_float, 0.55),
+        ("SPEAKER_VERIFY_MIN_SPEECH_S", get_float, 0.8),
+    )
+    for name, reader, default in specs:
+        setattr(cfg_cls, name, reader(name, default))

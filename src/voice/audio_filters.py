@@ -72,3 +72,75 @@ class HighPassFilter:
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
         filtered = self.process_float(samples)
         return np.clip(np.rint(filtered), -32768.0, 32767.0).astype(np.int16).tobytes()
+
+
+def init_recorder_pipeline(
+    recorder, *, rate, vad_engine, vad_threshold, vad_model_path,
+    hpf_enabled, hpf_cutoff_hz, denoise_engine, denoise_model_path, denoise_for_stt, logger,
+):
+    """Khởi tạo HPF, GTCRN denoiser và Silero VAD cho Recorder (có fallback an toàn)."""
+    recorder.vad_threshold = float(vad_threshold)
+    recorder.vad = None
+    if str(vad_engine).lower() == "silero":
+        from voice.silero_vad import SileroVAD
+        recorder.vad = SileroVAD.load(sample_rate=rate, model_path=vad_model_path)
+    recorder.vad_engine = "silero" if recorder.vad else "rms"
+
+    recorder.hpf = None
+    if hpf_enabled:
+        try:
+            recorder.hpf = HighPassFilter(cutoff_hz=hpf_cutoff_hz, sample_rate=rate)
+        except Exception as exc:
+            logger.warning("Không bật được HighPassFilter (%s) — bỏ qua HPF.", exc)
+    recorder.hpf_enabled = recorder.hpf is not None
+
+    recorder.denoise_for_stt = bool(denoise_for_stt)
+    recorder.denoiser = None
+    if str(denoise_engine).lower() == "gtcrn":
+        from voice.denoiser import GTCRNDenoiser
+        recorder.denoiser = GTCRNDenoiser.load(sample_rate=rate, model_path=denoise_model_path)
+    recorder.denoise_engine = "gtcrn" if recorder.denoiser else "none"
+    logger.info("Audio pipeline: hpf=%s, denoise=%s (for_stt=%s), vad=%s",
+                recorder.hpf_enabled, recorder.denoise_engine, recorder.denoise_for_stt, recorder.vad_engine)
+
+
+def reset_recorder_pipeline(recorder):
+    """Đặt lại trạng thái HPF, denoiser và VAD đầu mỗi lượt nghe."""
+    if recorder.hpf:
+        recorder.hpf.reset()
+    if recorder.denoiser:
+        recorder.denoiser.reset()
+    if recorder.vad:
+        recorder.vad.reset()
+
+
+def process_recorder_chunk(recorder, data, rms_fn, logger):
+    """Chạy chunk qua HPF -> GTCRN -> Silero/RMS VAD; trả `(frame_data, rms, silent)`."""
+    filtered = recorder.hpf.process(data) if recorder.hpf else data
+    vad_data = filtered
+    if recorder.denoiser:
+        try:
+            vad_data = recorder.denoiser.process(filtered)
+        except Exception as exc:
+            logger.warning("GTCRN denoiser lỗi (%s) — tạm tắt bước khử ồn.", exc)
+            recorder.denoiser = None
+            recorder.denoise_engine = "none"
+            vad_data = filtered
+    frame_data = vad_data if recorder.denoise_for_stt else filtered
+
+    try:
+        rms = rms_fn(vad_data)
+    except (ValueError, TypeError):
+        rms = 0.0
+    if recorder.vad:
+        try:
+            voiced = recorder.vad.probability(vad_data) >= recorder.vad_threshold
+        except Exception as exc:
+            logger.warning("Silero VAD lỗi (%s) — chuyển sang RMS VAD.", exc)
+            recorder.vad = None
+            recorder.vad_engine = "rms"
+            voiced = None
+        silent = (not voiced) if voiced is not None else recorder.is_silent(vad_data, rms=rms)
+    else:
+        silent = recorder.is_silent(vad_data, rms=rms)
+    return frame_data, rms, silent

@@ -22,7 +22,7 @@ LOC_LIMITS = {
     "src/scheduler/calendar_sources.py": 452,
     "src/scheduler/resolver.py": 467,
     "src/ui/panels.py": 484,                # ADR-19: proposal_blocks preview card
-    "src/voice/recorder.py": 475,
+    "src/voice/recorder.py": 445,
     "src/features/salm/late_night.py": 489,
     "src/ui/debug_panel.py": 490,
     "src/scheduler/audit.py": 505,

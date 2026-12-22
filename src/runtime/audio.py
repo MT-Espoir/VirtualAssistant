@@ -9,6 +9,7 @@ from typing import Any, Optional, Tuple
 from utils.logger import get_logger
 from utils.telemetry import mark as _default_mark
 from voice.recovery import VoiceUtterance
+from voice.speaker_verifier import verify_captured_speech
 from voice.wake_word import match_wake_word, wake_words_not_in
 
 logger = get_logger(__name__)
@@ -42,12 +43,10 @@ class AudioChannelArbiter:
     def is_listening(self) -> bool:
         with self._cond:
             return self._listening
-
     @property
     def is_speaking(self) -> bool:
         with self._cond:
             return self._speaking
-
     def _emit_state(self, listening: bool, speaking: bool) -> None:
         if self._on_state_change is None:
             return
@@ -122,6 +121,12 @@ def emit_tts_input(bus, text, emotion, proactive=False, mode="sync") -> str:
     })
     return raw
 
+def _emit_tts_done(bus, started, raw, mode, interrupted=False):
+    bus.emit_debug("assistant", "TTS hoàn tất", {
+        "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+        "characters": len(raw), "mode": mode, "interrupted": interrupted,
+    }, level="SUCCESS")
+
 def say(synth, bus, text, emotion, proactive=False, mark_fn=None) -> None:
     """Emit speaking state and run blocking TTS to enforce half-duplex echo guard."""
     (mark_fn or _default_mark)("response_ready")
@@ -135,16 +140,12 @@ def say(synth, bus, text, emotion, proactive=False, mark_fn=None) -> None:
     except Exception as exc:
         logger.error("Lỗi khi phát giọng nói: %s", exc)
     finally:
-        bus.emit_debug("assistant", "TTS hoàn tất", {
-            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
-            "characters": len(raw), "mode": "sync", "interrupted": False,
-        }, level="SUCCESS")
+        _emit_tts_done(bus, started, raw, "sync")
 
 def flush_mic_after_speaking(recorder) -> None:
     """Discard buffered TTS audio without creating a post-speech blind window."""
     recorder.discard_buffered(SPEAK_BUFFER_FLUSH_MAX_S)
     recorder.reset()
-
 def reply_and_idle(synth, bus, voice_io, text, emotion="happy", mark_fn=None) -> float:
     """Speak one turn reply, flush buffered mic audio, emit idle, return timestamp."""
     say(synth, bus, text, emotion, mark_fn=mark_fn)
@@ -152,7 +153,6 @@ def reply_and_idle(synth, bus, voice_io, text, emotion="happy", mark_fn=None) ->
         flush_mic_after_speaking(voice_io[0])
     bus.emit(state="idle")
     return time.monotonic()
-
 def tts_active(synth) -> bool:
     """Return True if TTS is still speaking or has queued sentences."""
     try:
@@ -165,19 +165,8 @@ def _poll_barge_in(recorder, recognizer, synth, bargein_words):
     capture = getattr(recorder, "last_capture", None)
     recorder.reset()
     active = tts_active(synth)
-    if audio is None or not bargein_words:
+    if audio is None or not bargein_words or not verify_captured_speech(recorder, audio, capture)[0]:
         return active, False, None
-    verifier = getattr(recorder, "speaker_verifier", None)
-    if verifier is not None:
-        check = verifier.verify(
-            audio,
-            sample_rate=getattr(recorder, "rate", 16000),
-            speech_seconds=getattr(capture, "speech_seconds", None),
-            trailing_silence_s=getattr(capture, "trailing_silence_seconds", 0.0),
-            pre_roll_s=getattr(capture, "pre_roll_seconds", 0.0),
-        )
-        if not check.accepted:
-            return active, False, None
     heard = recognizer.recognize_speech_from_data(audio)
     if not heard:
         return active, False, None
@@ -188,7 +177,6 @@ def _poll_barge_in(recorder, recognizer, synth, bargein_words):
         synth.stop()
     print(f"⏸ Ngắt lời (barge-in): {heard}")
     return active, True, (remainder or None)
-
 def speak_and_watch(audio_io: AudioIO, text, emotion, mark_fn=None):
     """Speak async while listening for wake words to support soft barge-in."""
     (mark_fn or _default_mark)("response_ready")
@@ -209,10 +197,7 @@ def speak_and_watch(audio_io: AudioIO, text, emotion, mark_fn=None):
     except Exception as exc:
         logger.error("Lỗi khi nghe ngắt lời: %s", exc)
     finally:
-        audio_io.bus.emit_debug("assistant", "TTS hoàn tất", {
-            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
-            "characters": len(raw), "mode": "async_barge_in", "interrupted": interrupted,
-        }, level="SUCCESS")
+        _emit_tts_done(audio_io.bus, started, raw, "async_barge_in", interrupted)
     return None
 
 def listen_voice(recorder, recognizer, bus, mark_fn=None, speaker_verifier=None):
@@ -228,50 +213,25 @@ def listen_voice(recorder, recognizer, bus, mark_fn=None, speaker_verifier=None)
     capture = getattr(recorder, "last_capture", None)
     if getattr(capture, "ended_by_silence", False):
         mark("vad_end_proxy", seconds_ago=getattr(capture, "trailing_silence_seconds", 0.0))
-
-    verifier = speaker_verifier if speaker_verifier is not None else getattr(recorder, "speaker_verifier", None)
-    verify_result = None
-    if verifier is not None:
-        verify_result = verifier.verify(
-            audio_data,
-            sample_rate=getattr(recorder, "rate", 16000),
-            speech_seconds=getattr(capture, "speech_seconds", None),
-            trailing_silence_s=getattr(capture, "trailing_silence_seconds", 0.0),
-            pre_roll_s=getattr(capture, "pre_roll_seconds", 0.0),
-        )
-        if not verify_result.accepted:
-            score_txt = f"{verify_result.score:.2f}" if verify_result.score is not None else "n/a"
-            print(f"(bỏ qua — không khớp giọng chủ máy, score={score_txt} < {verify_result.threshold:.2f})")
-            bus.emit_debug("voice", "Từ chối giọng không khớp chủ máy", {
-                "event_code": "speaker_rejected",
-                "score": verify_result.score,
-                "threshold": verify_result.threshold,
-                "reason": verify_result.reason,
-                "duration_s": verify_result.duration_s,
-            }, level="DEBUG")
-            bus.emit(state="idle")
-            return NO_INPUT
-
+    ok, vr = verify_captured_speech(recorder, audio_data, capture, speaker_verifier=speaker_verifier, bus=bus)
+    if not ok:
+        return NO_INPUT
     text = recognizer.recognize_speech_from_data(audio_data)
     if not text:
         print("Không nghe rõ, vui lòng thử lại.")
         return NO_INPUT
     mark("input_ready")
-    result = getattr(recognizer, "last_result", None)
-    capture_data = capture.to_dict() if hasattr(capture, "to_dict") else {}
-    utt = VoiceUtterance(text, confidence=getattr(result, "confidence", None),
-                         alternatives=getattr(result, "alternatives", (text,)),
-                         capture=capture_data,
-                         engine=getattr(result, "engine", getattr(recognizer, "engine", None)))
+    res = getattr(recognizer, "last_result", None)
+    utt = VoiceUtterance(text, confidence=getattr(res, "confidence", None),
+                         alternatives=getattr(res, "alternatives", (text,)),
+                         capture=capture.to_dict() if hasattr(capture, "to_dict") else {},
+                         engine=getattr(res, "engine", getattr(recognizer, "engine", None)))
     print(f"🎤 Đã nghe: {text}")
-    debug_meta = {
-        "source": "microphone", "stt_engine": utt.engine, "stt_confidence": utt.confidence,
-        "alternative_count": len(utt.alternatives), "capture": utt.capture,
-    }
-    if verify_result is not None:
-        debug_meta["speaker_score"] = verify_result.score
-        debug_meta["speaker_reason"] = verify_result.reason
-    bus.emit_debug("voice", f"Người dùng: {text}", debug_meta)
+    meta = {"source": "microphone", "stt_engine": utt.engine, "stt_confidence": utt.confidence,
+            "alternative_count": len(utt.alternatives), "capture": utt.capture}
+    if vr is not None:
+        meta.update(speaker_score=vr.score, speaker_reason=vr.reason)
+    bus.emit_debug("voice", f"Người dùng: {text}", meta)
     return utt
 
 def read_next_input(voice_io, bus, no_input=NO_INPUT, mark_fn=None):

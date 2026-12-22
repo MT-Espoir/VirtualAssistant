@@ -319,3 +319,26 @@ class SpeakerVerifier:
                 reason="error_bypass",
                 duration_s=round(active_duration, 3),
             )
+
+
+def verify_captured_speech(recorder, audio_data, capture=None, *, speaker_verifier=None, bus=None):
+    """Kiểm tra một lượt audio vừa thu; trả về `(accepted, VerifyResult | None)`."""
+    verifier = speaker_verifier if speaker_verifier is not None else getattr(recorder, "speaker_verifier", None)
+    if verifier is None:
+        return True, None
+    res = verifier.verify(
+        audio_data,
+        sample_rate=getattr(recorder, "rate", 16000),
+        speech_seconds=getattr(capture, "speech_seconds", None),
+        trailing_silence_s=getattr(capture, "trailing_silence_seconds", 0.0),
+        pre_roll_s=getattr(capture, "pre_roll_seconds", 0.0),
+    )
+    if not res.accepted and bus is not None:
+        score_txt = f"{res.score:.2f}" if res.score is not None else "n/a"
+        print(f"(bỏ qua — không khớp giọng chủ máy, score={score_txt} < {res.threshold:.2f})")
+        bus.emit_debug("voice", "Từ chối giọng không khớp chủ máy", {
+            "event_code": "speaker_rejected", "score": res.score,
+            "threshold": res.threshold, "reason": res.reason, "duration_s": res.duration_s,
+        }, level="DEBUG")
+        bus.emit(state="idle")
+    return res.accepted, res
