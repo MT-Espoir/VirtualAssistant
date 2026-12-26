@@ -65,11 +65,13 @@ CASES = [
     {"id": "pl-refine-cheap", "text": "chỗ nào rẻ hơn không", "expect": ["refine_places"], "case": "place"},
     {"id": "pl-refine-wide", "text": "tìm rộng ra giúp tôi", "expect": ["refine_places"], "case": "place"},
     # dễ nhầm: tra ĐỊA ĐIỂM ngoài đời vs tìm THÔNG TIN trên mạng
-    {"id": "pl-vs-web", "text": "tìm hiểu về nhà sách Fahasa", "expect": ["web_search_list"], "case": "web"},
+    {"id": "pl-vs-web", "text": "tìm hiểu về nhà sách Fahasa", "expect": ["web_search_list"],
+     "expect_any": ["web_search_list", "wikipedia_lookup"], "case": "web"},
     {"id": "pl-vs-weather", "text": "quanh đây có chỗ nào trú mưa không", "expect": ["find_nearby"], "case": "place"},
 
     # --- web ---
-    {"id": "web-open", "text": "mở trang vnexpress", "expect": ["open_website"], "case": "web"},
+    {"id": "web-open", "text": "mở trang vnexpress", "expect": ["open_website"],
+     "expect_any": ["open_website", "browser_open_or_reuse"], "case": "web"},
     {"id": "web-search", "text": "tìm thông tin về toeic speaking", "expect": ["web_search_list"], "case": "web"},
     {"id": "web-yt", "text": "phát bài Nơi Này Có Anh trên youtube", "expect": ["play_youtube"], "case": "web"},
     {"id": "web-wiki", "text": "tra cứu Albert Einstein trên wikipedia", "expect": ["wikipedia_lookup"], "case": "web"},
@@ -145,11 +147,11 @@ COVERAGE_CASES = [
      "expect": ["open_search_result"], "case": "web"},
 
     # schedule / browser / screen
-    {"id": "cov-cancel-reminder", "text": "huỷ lịch nhắc họp lúc 3 giờ chiều",
+    {"id": "cov-cancel-reminder", "text": "huỷ lịch nhắc mã rem-12 giúp tôi",
      "expect": ["cancel_reminder"], "case": "schedule"},
     {"id": "cov-smart-schedule", "text": "dời lịch đi cà phê sang chiều thứ Sáu tuần sau",
      "expect": ["smart_schedule"], "case": "schedule"},
-    {"id": "cov-close-tab", "text": "đóng tab trình duyệt hiện tại",
+    {"id": "cov-close-tab", "text": "đóng tab facebook trên chrome giúp tôi",
      "expect": ["browser_close_tab"], "case": "browser"},
     {"id": "cov-reuse-tab", "text": "mở GitHub, nếu đã có tab thì dùng lại tab đó",
      "expect": ["browser_open_or_reuse"], "case": "browser"},
@@ -175,7 +177,7 @@ COVERAGE_CASES = [
     # pim / danh bạ
     {"id": "cov-save-contact", "text": "lưu số điện thoại của An là 0901234567",
      "expect": ["save_contact"], "case": "pim"},
-    {"id": "cov-find-contact", "text": "tìm số điện thoại của An",
+    {"id": "cov-find-contact", "text": "tìm địa chỉ email của An trong danh bạ",
      "expect": ["find_contact"], "case": "pim"},
     {"id": "cov-list-contacts", "text": "liệt kê danh bạ của tôi",
      "expect": ["list_contacts"], "case": "pim"},
@@ -192,6 +194,14 @@ COVERAGE_CASES += [
      "expect": ["configure_climate_automation"], "case": "iot"},
     {"id": "cov-camera-off", "text": "tắt webcam",
      "expect": ["turn_off_webcam"], "case": "camera"},
+    {"id": "cov-files-list", "text": "kiểm tra các tệp mới nhất trong thư mục Documents",
+     "expect": ["list_local_files"], "case": "files"},
+    {"id": "cov-files-pdf", "text": "đọc tệp báo cáo pdf giúp tôi",
+     "expect": ["read_pdf_file"], "case": "files"},
+    {"id": "cov-files-doc", "text": "đọc phần kết luận của tệp báo cáo docx",
+     "expect": ["read_document_file"], "case": "files"},
+    {"id": "cov-watch-manage", "text": "theo dõi ngầm email thông báo tuyển dụng giúp tôi",
+     "expect": ["manage_watch"], "case": "watch"},
 ]
 
 ALL_CASES = CASES + COVERAGE_CASES

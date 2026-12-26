@@ -2,8 +2,9 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from features.salm.intervention import (Intervention, InterventionGate,
-                                         ProactiveDispatcher)
+from features.salm.intervention import InterventionGate
+from runtime.attention import AttentionDispatcher
+from utils.attention import Intervention
 from features.salm.models import (ActivityKind, ActivitySnapshot, Confidence,
                                   DerivedState, DisplayState, Presence)
 
@@ -58,7 +59,7 @@ def test_dispatcher_checks_again_after_queueing():
     gate.update_activity(snap, state, now=0)
     called = threading.Event()
     dropped = threading.Event()
-    dispatcher = ProactiveDispatcher(gate)
+    dispatcher = AttentionDispatcher(gate)
     assert dispatcher.submit(Intervention("queued", called.set,
                                           on_drop=dropped.set))
     gate.set_work_mode(True)
@@ -77,7 +78,7 @@ def test_gate_change_cancels_active_intervention_once():
     started = threading.Event()
     cancelled = threading.Event()
     calls = []
-    dispatcher = ProactiveDispatcher(gate, poll_seconds=0.01)
+    dispatcher = AttentionDispatcher(gate, poll_seconds=0.01)
     dispatcher.start()
     try:
         item = Intervention(
@@ -105,9 +106,9 @@ def test_fullscreen_blocks_break_care_but_not_unrelated_global_scope():
 def test_stopping_dispatcher_drops_queued_item():
     gate = InterventionGate()
     dropped = threading.Event()
-    dispatcher = ProactiveDispatcher(gate)
-    assert dispatcher.submit(Intervention("queued", lambda: None,
-                                          on_drop=dropped.set))
+    dispatcher = AttentionDispatcher(gate)
+    assert dispatcher.submit(Intervention("scheduled_result", lambda: None,
+                                          scope="global", on_drop=dropped.set))
     dispatcher.stop()
     assert dropped.is_set()
 
@@ -115,8 +116,8 @@ def test_stopping_dispatcher_drops_queued_item():
 def test_submit_after_dispatcher_stopped_is_rejected_and_dropped():
     gate = InterventionGate()
     dropped = threading.Event()
-    dispatcher = ProactiveDispatcher(gate)
+    dispatcher = AttentionDispatcher(gate)
     dispatcher.stop()
     assert not dispatcher.submit(Intervention(
-        "late", lambda: None, on_drop=dropped.set))
+        "scheduled_result", lambda: None, scope="global", on_drop=dropped.set))
     assert dropped.is_set()

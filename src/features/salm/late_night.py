@@ -12,7 +12,7 @@ from typing import Optional, Tuple
 from features.salm.models import ActivityKind, DisplayState, Presence
 from features.salm.voice import compose_speech_system
 from features.salm.welcome import safe_address_form
-from llm.client import Message
+from llm.gateway import Message
 from utils.atomic_json import write_json
 from utils.logger import get_logger
 from utils.text_norm import norm
@@ -455,16 +455,13 @@ class LateNightLanguage:
 
         def call_model():
             try:
-                turn = self.llm.generate(
-                    system=compose_speech_system(
-                        _LANGUAGE_SYSTEM, self.persona_context_provider),
-                    messages=[Message(
-                        role="user",
-                        text=("purpose: late_night_checkin\n"
-                              f"addressing_style: {address}\n"
-                              "basis: explicit_cutoff\n"
-                              "baseline_status: insufficient_data"))],
-                    tools=[])
+                sys_msg = compose_speech_system(_LANGUAGE_SYSTEM, self.persona_context_provider)
+                usr_msgs = [Message(role="user", text=(
+                    "purpose: late_night_checkin\n" f"addressing_style: {address}\n"
+                    "basis: explicit_cutoff\nbaseline_status: insufficient_data"))]
+                turn = (self.llm.complete(lane="micro", system=sys_msg, messages=usr_msgs, tools=[])
+                        if hasattr(self.llm, "complete")
+                        else self.llm.generate(system=sys_msg, messages=usr_msgs, tools=[]))
                 if not getattr(turn, "tool_calls", ()):
                     result.append(clean_late_night_language(
                         getattr(turn, "text", None), address))

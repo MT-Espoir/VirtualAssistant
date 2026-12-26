@@ -233,3 +233,28 @@ def test_monotonic_duration_independent_from_wall_clock_and_histogram(tmp_path, 
     assert data["unit"] == "s"
     assert data["data"]["data_points"][0]["count"] == 1
     assert data["data"]["data_points"][0]["sum"] == .25
+
+
+def test_audio_response_path_landmarks_split_synthesis_and_playback(tmp_path, monkeypatch):
+    """R3.C: đường phản hồi audio có mốc tổng hợp/đoạn đầu/phát, cùng turn, không suy âm
+    thanh tới tai. Dùng engine giả để không gọi mạng hay phát loa."""
+    from voice import speech_synthesizer as module
+
+    synth = module.SpeechSynthesizer.__new__(module.SpeechSynthesizer)
+    synth._speak_gen, synth.engine_type, synth.robot, synth.speed = 0, "vieneu", False, 1.0
+    synth._giong_rieng = SimpleNamespace(san_sang=True, synth_wav=lambda _t, _p: True)
+    monkeypatch.setattr(module.SpeechSynthesizer, "_play_mp3",
+                        lambda self, path, gen: module.mark("playback_requested"))
+    session = Session(tmp_path, mode="runtime")
+    with use_session(session):
+        with measure("voice", "turn", scenario="test") as turn:
+            mark("response_ready")
+            synth._speak_with_gtts("Xin chào.")
+    session.close()
+    phases = {g["phase"] for g in summarize(session.directory)["groups"]}
+    assert {"response_to_synthesis_start", "first_chunk_synthesis",
+            "first_audio_to_playback", "response_to_playback_proxy", "tts_synthesis"} <= phases
+    turn_row = next(r for r in rows(session) if r["attributes"]["alice.phase"] == "turn")
+    names = [e["name"] for e in turn_row["events"]]
+    assert names == ["response_ready", "tts_synthesis_started", "first_audio_ready",
+                     "playback_requested"]

@@ -238,3 +238,70 @@ def test_khong_trung_cache_van_ghi_de_thay_0(caplog):
     with caplog.at_level(logging.INFO):
         _log_cache_usage("m", {"promptTokenCount": 1400})
     assert "cached_tokens=0 cache_hit_percent=0" in caplog.text
+
+
+def test_error_cooldown_skips_failing_model_then_recovers():
+    """Model lỗi 5xx/timeout phải bị tạm cooldown để lượt sau đi thẳng model khoẻ, rồi tự hồi phục."""
+    clock = [1000.0]
+    calls = {"a": 0, "b": 0}
+    fail_a = [True]
+
+    def dispatch(url, payload):
+        model = url.split("/models/")[1].split(":")[0]
+        calls[model] += 1
+        if model == "a" and fail_a[0]:
+            return _Resp({"error": {"message": "Service Unavailable"}}, status=503)
+        return _Resp(_cand([{"text": f"từ {model.upper()}"}]))
+
+    rot = RotatingGeminiClient(
+        "key",
+        [("a", 0, 0), ("b", 0, 0)],
+        http_post=dispatch,
+        now=lambda: clock[0],
+        error_cooldown_s=60.0,
+    )
+
+    # Lượt 1: A lỗi 503 -> xoay sang B và đánh dấu A cooldown 60s
+    t1 = rot.generate(system="", messages=[Message(role="user", text="1")], tools=[])
+    assert t1.text == "từ B" and calls == {"a": 1, "b": 1}
+
+    # Lượt 2 (trong cửa sổ 60s): bỏ qua A hoàn toàn, gọi thẳng B
+    clock[0] = 1030.0
+    t2 = rot.generate(system="", messages=[Message(role="user", text="2")], tools=[])
+    assert t2.text == "từ B" and calls == {"a": 1, "b": 2}
+
+    # Lượt 3 (qua 60s): A hết cooldown -> thử lại và thành công
+    fail_a[0] = False
+    clock[0] = 1061.0
+    t3 = rot.generate(system="", messages=[Message(role="user", text="3")], tools=[])
+    assert t3.text == "từ A" and calls == {"a": 2, "b": 2}
+
+
+def test_build_rotating_gemini_uses_request_timeout_and_cooldown():
+    """build_rotating_gemini ưu tiên GEMINI_REQUEST_TIMEOUT (< LLM_TURN_CAP_SECONDS) và error cooldown."""
+    from types import SimpleNamespace
+    from llm.gemini import build_rotating_gemini
+
+    cfg = SimpleNamespace(
+        GEMINI_API_KEY="k",
+        GEMINI_MODELS="m1:15:500,m2:0:0",
+        LLM_TIMEOUT=180,
+        LLM_MAX_TOKENS=1024,
+        GEMINI_REQUEST_TIMEOUT=7.0,
+        GEMINI_ERROR_COOLDOWN_SECONDS=45.0,
+    )
+    rot = build_rotating_gemini(cfg)
+    assert all(client.timeout == 7.0 for client, _ in rot._entries)
+    assert rot._error_cooldown_s == 45.0
+
+    # Fallback về LLM_TIMEOUT nếu config không khai báo GEMINI_REQUEST_TIMEOUT
+    cfg_min = SimpleNamespace(
+        GEMINI_API_KEY="k",
+        GEMINI_MODELS="m1:0:0",
+        LLM_TIMEOUT=120,
+        LLM_MAX_TOKENS=512,
+    )
+    rot_min = build_rotating_gemini(cfg_min)
+    assert rot_min._entries[0][0].timeout == 120
+    assert rot_min._error_cooldown_s == 60.0
+

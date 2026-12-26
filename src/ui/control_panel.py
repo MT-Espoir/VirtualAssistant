@@ -9,7 +9,8 @@ def control_blocks(snapshot, section="Thiết bị trong phòng"):
     if snapshot.get("browser") is not None:
         sections.append("Chrome")
     labels = {"Hoạt động và chăm sóc": "Chăm sóc", "Giọng nói và trí nhớ": "Giọng & nhớ",
-              "Thiết bị trong phòng": "IoT", "Nhóm công cụ": "Công cụ"}
+              "Thiết bị trong phòng": "IoT", "Nhóm công cụ": "Công cụ",
+              "Quyền trí tuệ nền (R4)": "Quyền R4"}
     blocks = [("body", "Lựa chọn được lưu tự động, trừ chế độ debug chỉ áp dụng cho phiên này. Dùng các mục bên dưới để chuyển nhóm chức năng.")]
     for start in range(0, len(sections), 2):
         blocks.append(("buttons", [(labels.get(name, name), {"section": name}, "go" if name == section else "off")

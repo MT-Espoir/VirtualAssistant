@@ -38,6 +38,8 @@ class VieneuVoice:
         self.precision = cfg.vieneu_precision
         self.mode = cfg.vieneu_mode
         self._tts = None
+        self._voice_name = None
+        self.sample_rate = 48_000
         self._loi_nap = None
         self._ly_do = None
         self._thread = None
@@ -88,9 +90,13 @@ class VieneuVoice:
 
             t0 = time.time()
             tts = Vieneu(mode=self.mode, precision=self.precision)
+            self.sample_rate = int(getattr(tts, "sample_rate", 48_000) or 48_000)
+            # Enroll reference voice once instead of re-encoding ref_audio on every utterance.
+            if hasattr(tts, "add_voice"):
+                self._voice_name = tts.add_voice("alice_clone", self.ref_audio)
             # Lượt đầu tốn ~5,7s khởi tạo ONNX session. Trả giá NGAY tại đây, trong thread
             # nền, để câu thật đầu tiên của người dùng không phải gánh.
-            tts.infer(text="Xin chào.", ref_audio=self.ref_audio)
+            tts.infer(text="Xin chào.", **self._ref_kwargs())
             self._tts = tts
             logger.info("🎙 giọng riêng (VieNeu) sẵn sàng sau %.1fs", time.time() - t0)
         except Exception as e:
@@ -122,6 +128,12 @@ class VieneuVoice:
         self._nap_xong.wait(timeout)
         return self.san_sang
 
+    def _ref_kwargs(self):
+        """Dùng voice đã enroll sẵn nếu có; fallback về ref_audio cho mock/bản cũ."""
+        if self._voice_name:
+            return {"voice": self._voice_name}
+        return {"ref_audio": self.ref_audio}
+
     # --- tổng hợp ------------------------------------------------------------------
 
     def synth_wav(self, text: str, duong_dan: str) -> bool:
@@ -133,7 +145,7 @@ class VieneuVoice:
         if not self.san_sang:
             return False
         try:
-            audio = self._tts.infer(text=text, ref_audio=self.ref_audio)
+            audio = self._tts.infer(text=text, **self._ref_kwargs())
             self._tts.save(audio, duong_dan)
             if os.path.getsize(duong_dan) < 1024:
                 logger.error("Giọng riêng sinh ra file rỗng — quay về giọng mặc định.")
@@ -143,6 +155,34 @@ class VieneuVoice:
             logger.error("Giọng riêng lỗi (%s) — quay về giọng mặc định.", e)
             return False
 
+    def stream_pcm(self, text: str, should_stop=None):
+        """Phát luồng PCM int16 (mảng 1D, sample_rate) để tránh khựng giữa các câu.
+
+        VieNeu tự chia câu theo ngữ cảnh (~256 ký tự) và sinh gối đầu bằng
+        `infer_stream` nên không bị khoảng dừng dài ở dấu chấm như khi tách file rời.
+        """
+        if not self.san_sang:
+            return
+        import numpy as np
+
+        sr = int(getattr(self._tts, "sample_rate", self.sample_rate) or self.sample_rate)
+        stream_fn = getattr(self._tts, "infer_stream", None)
+        kwargs = self._ref_kwargs()
+        if callable(stream_fn):
+            chunks = stream_fn(text=text, apply_watermark=False, **kwargs)
+        else:
+            wav = self._tts.infer(text=text, **kwargs)
+            chunks = (wav,) if wav is not None and len(wav) else ()
+
+        for sub in chunks:
+            if should_stop is not None and should_stop():
+                break
+            arr = np.asarray(sub, dtype=np.float32).reshape(-1)
+            if arr.size == 0:
+                continue
+            pcm = np.clip(arr * 32767.0, -32768.0, 32767.0).astype(np.int16)
+            yield pcm, sr
+
     def dong(self):
         if self._tts is not None:
             try:
@@ -150,6 +190,7 @@ class VieneuVoice:
             except Exception:
                 pass
             self._tts = None
+        self._voice_name = None
 
 
 def tao(cfg):

@@ -34,6 +34,7 @@ _TARGET_STOP_TOKENS = frozenset({
     "cai", "nay", "do", "di", "toi", "ban", "minh", "hen", "nhac",
     "vao", "luc", "ngay", "thang", "nam",
 })
+_WILDCARD_TARGET_KEYWORDS = frozenset({"*", "**", ".*", "all", "any", "tat ca", "toan bo"})
 
 
 def _distinctive_tokens(text_norm: str) -> set[str]:
@@ -278,6 +279,8 @@ class TargetResolver:
             return TargetResolution(status="not_found", item=None, candidates=[], reminder=None)
 
         keywords_norm = [normalize_vi(k) for k in q.title_keywords if normalize_vi(k)]
+        if q.date is not None:
+            keywords_norm = [k for k in keywords_norm if k not in _WILDCARD_TARGET_KEYWORDS]
         scored: List[Tuple[Tuple[int, int, int], float, Item]] = []
 
         if keywords_norm:

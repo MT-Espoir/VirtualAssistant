@@ -298,6 +298,22 @@ def test_read_search_result_index_out_of_range():
     assert "chỉ có 2 kết quả" in out.lower()
 
 
+def test_web_search_list_falls_back_to_searxng_when_browser_data_locked(monkeypatch):
+    from research import acquire as acq
+
+    br = _FakeBrowser({"type": "ERROR", "reason": "data_scope_not_authorized",
+                       "message": "Đường đọc nội dung trang đang tạm khóa."})
+    actions = _FakeActionsWithFetch()
+    reg = _registry_with_fetch(br, actions)
+    monkeypatch.setattr(acq, "searxng_search_items",
+                        lambda q, limit=5: ([{"title": "Box Karaoke A", "url": "https://a.vn/k"}], None))
+
+    out = reg.run("web_search_list", {"query": "box karaoke thu duc"})
+    assert "1. Box Karaoke A" in out
+    read_out = reg.run("read_search_result", {"index": 1})
+    assert actions.fetched_url == "https://a.vn/k" and "Box Karaoke A" in read_out
+
+
 if __name__ == "__main__":
     if pytest is not None:
         raise SystemExit(pytest.main([__file__, "-v"]))

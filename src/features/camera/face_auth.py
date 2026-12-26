@@ -140,36 +140,68 @@ class OwnerTemplateStore:
             self.path.unlink(missing_ok=True)
 
 
-def detect_yunet(detector, frame):
+def configure_opencv_threads(num_threads=1):
+    """Bound OpenCV's internal thread pool so camera inference doesn't starve TTS."""
+    import cv2
+    setter = getattr(cv2, "setNumThreads", None)
+    if callable(setter):
+        setter(max(1, int(num_threads)))
+
+
+def _rescale_yunet_faces(faces, src_width, src_height, dst_width, dst_height):
+    if faces is None or len(faces) == 0 or (src_width == dst_width and src_height == dst_height):
+        return faces
+    scaled = faces.copy()
+    scaled[:, [0, 2, 4, 6, 8, 10, 12]] *= dst_width / src_width
+    scaled[:, [1, 3, 5, 7, 9, 11, 13]] *= dst_height / src_height
+    return scaled
+
+
+def detect_yunet(detector, frame, max_width=320):
     """Handle both OpenCV 4 variable-size DNN and OpenCV 5 fixed-size runtimes."""
     import cv2
     height, width = frame.shape[:2]
+    if max_width and width > max_width:
+        small_w = int(max_width)
+        small_h = max(1, round(height * small_w / width))
+        work = cv2.resize(frame, (small_w, small_h))
+    else:
+        small_w, small_h = width, height
+        work = frame
     try:
-        detector.setInputSize((width, height))
-        return detector.detect(frame)[1]
+        detector.setInputSize((small_w, small_h))
+        faces = detector.detect(work)[1]
+        return _rescale_yunet_faces(faces, small_w, small_h, width, height)
     except cv2.error:
         detector.setInputSize((320, 320))
         small = cv2.resize(frame, (320, 320))
         faces = detector.detect(small)[1]
-        if faces is None:
-            return None
-        faces = faces.copy()
-        faces[:, [0, 2, 4, 6, 8, 10, 12]] *= width / 320
-        faces[:, [1, 3, 5, 7, 9, 11, 13]] *= height / 320
-        return faces
+        return _rescale_yunet_faces(faces, 320, 320, width, height)
 
 
 class FaceEngine:
-    def __init__(self, directory=MODEL_DIR):
+    def __init__(self, directory=MODEL_DIR, load_detector=True):
         import cv2
+        configure_opencv_threads(1)
         paths = model_paths(directory)
-        self.detector = cv2.FaceDetectorYN.create(str(paths["yunet"]), "", (320, 320),
-                                                  score_threshold=0.9, nms_threshold=0.3)
+        self._cv2 = cv2
+        self._yunet_path = paths["yunet"]
+        self.detector = (cv2.FaceDetectorYN.create(str(self._yunet_path), "", (320, 320),
+                                                   score_threshold=0.9, nms_threshold=0.3)
+                         if load_detector else None)
         self.recognizer = cv2.FaceRecognizerSF.create(str(paths["sface"]), "")
 
-    def embedding(self, frame):
+    def _ensure_detector(self):
+        if self.detector is None:
+            self.detector = self._cv2.FaceDetectorYN.create(
+                str(self._yunet_path), "", (320, 320),
+                score_threshold=0.9, nms_threshold=0.3)
+        return self.detector
+
+    def embedding(self, frame, faces=None):
         import numpy as np
-        faces = detect_yunet(self.detector, frame)
+        if faces is None:
+            faces = detect_yunet(self._ensure_detector(), frame)
         if faces is None or len(faces) == 0:
             return "no_face", None
         if len(faces) != 1:

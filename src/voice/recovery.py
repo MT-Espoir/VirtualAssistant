@@ -2,8 +2,11 @@
 
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import time
 
+from utils.telemetry import annotate
 from utils.text_norm import norm
+from voice.wake_word import in_follow_up_window, match_wake_word
 
 
 class VoiceUtterance(str):
@@ -93,3 +96,107 @@ def assess_voice_utterance(value, *, allow_short_confirmation=False):
     return VoiceAssessment(
         True, tuple(dict.fromkeys(reasons)),
         "Em nghe câu vừa rồi chưa trọn hoặc chưa đủ chắc. Bạn nói lại giúp em nhé.")
+
+
+def gate_voice_utterance(
+    raw, *, gate_wake, work_mode, wake_words, follow_up_s, answered_at,
+    speech_started_at, has_pending, awaiting_confirm, bus, say_idle_fn,
+    care_response_fn=None,
+):
+    """Apply SALM care check-in, wake-word gate, follow-up window, and STT recovery.
+
+    Returns (gated_text_or_None, new_answered_at_or_None).
+    """
+    assessment = assess_voice_utterance(raw, allow_short_confirmation=awaiting_confirm)
+    if care_response_fn is not None and not assessment.retry:
+        care_reply = care_response_fn(raw)
+        if care_reply:
+            return None, say_idle_fn(care_reply, "happy")
+    follow_up = (
+        in_follow_up_window(answered_at, speech_started_at or time.monotonic(), follow_up_s)
+        and ((not has_pending) or awaiting_confirm)
+    )
+    text = raw
+    if gate_wake and not work_mode and not awaiting_confirm and not follow_up:
+        matched, remainder = match_wake_word(raw, wake_words)
+        if not matched:
+            print(f"(bỏ qua — không có từ khoá kích hoạt): {raw}")
+            bus.emit_debug("voice", "Bỏ qua câu không có từ khoá kích hoạt",
+                           {"event_code": "wake_word_missing"}, level="DEBUG")
+            bus.emit(state="idle")
+            return None, None
+        if not remainder:
+            return None, say_idle_fn("Vâng, tôi đang lắng nghe. Xin cho biết chỉ dẫn ạ.")
+        text = with_text(raw, remainder)
+    elif follow_up and not work_mode:
+        print("↩ (nối lời — trong cửa sổ sau câu trả lời, khỏi gọi tên)")
+    if assessment.retry:
+        annotate(channel="voice", outcome="fallback")
+        bus.emit_debug("voice", "Yêu cầu nói lại vì STT không chắc",
+                       {"event_code": "repeat_required", "reason_codes": list(assessment.reason_codes)},
+                       level="WARNING")
+        return None, say_idle_fn(assessment.prompt, "neutral")
+    return text, None
+
+
+def read_turn_input(voice_io, voice_turn, bus, reader_fn, stop_event, waiter, fails, max_fails=5, *, no_input=None):
+    """Read one raw turn input with bounded device/network retry and clean exit check."""
+    try:
+        raw = voice_turn.next_input(lambda: reader_fn(voice_io, bus)) if (voice_io and voice_turn) else reader_fn(voice_io, bus)
+        if stop_event is not None and stop_event.is_set():
+            return None, True, fails
+        fails = 0
+    except Exception as exc:
+        fails += 1
+        if fails >= max_fails:
+            return None, True, fails
+        waiter.wait(1.0)
+        return ("__retry__", exc), False, fails
+    if raw is None or (isinstance(raw, str) and raw.lower() in ("thoát", "exit", "quit")):
+        return None, True, fails
+    if raw is no_input or not raw:
+        bus.emit(state="idle")
+        return None, False, fails
+    return raw, False, fails
+
+
+def make_speaker(cfg, log=None):
+    """Tạo bộ tổng hợp giọng nói (TTS); lỗi thì trả None."""
+    try:
+        from voice import config as voice_config, piper_voice, vieneu_voice
+        from voice.speech_synthesizer import SpeechSynthesizer
+
+        vc = voice_config.from_config(cfg)
+        giong = vieneu_voice.tao(vc.noi) or piper_voice.tao(vc.noi)
+        return SpeechSynthesizer(
+            engine=vc.noi.engine, language=vc.noi.language,
+            robot=vc.noi.robot, robot_carrier=vc.noi.robot_carrier,
+            speed=vc.noi.speed, giong_rieng=giong,
+        )
+    except Exception as exc:
+        if log is not None:
+            log.warning("TTS không khả dụng (%s) — chạy không có giọng nói.", exc)
+        return None
+
+
+def make_voice_input(cfg, log=None):
+    """Dựng (recorder, recognizer) cho micro, hoặc None khi INPUT_MODE=text / fallback auto."""
+    if cfg.INPUT_MODE == "text":
+        return None
+    try:
+        from voice.recorder import Recorder
+        from voice.speech_recognizer import SpeechRecognizer
+        recorder = Recorder(
+            channels=cfg.CHANNELS, rate=cfg.SAMPLE_RATE, chunk=cfg.CHUNK_SIZE,
+            speech_threshold_ratio=cfg.SPEECH_THRESHOLD_RATIO,
+            silence_duration=cfg.SILENCE_DURATION, max_utterance_s=cfg.MAX_UTTERANCE_SECONDS,
+            speech_start_timeout_s=cfg.SPEECH_START_TIMEOUT_SECONDS,
+            pre_roll_s=cfg.SPEECH_PRE_ROLL_SECONDS,
+        )
+        return recorder, SpeechRecognizer(language=cfg.STT_LANGUAGE, engine=cfg.STT_ENGINE)
+    except Exception as exc:
+        if cfg.INPUT_MODE == "voice":
+            raise
+        if log is not None:
+            log.warning("Không dùng được micro (%s) — chuyển sang gõ phím.", exc)
+        return None

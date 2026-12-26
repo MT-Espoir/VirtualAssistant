@@ -4,10 +4,16 @@ LLM provider Gemini + XOAY VÒNG MODEL cho free tier.
 
 import json
 import re
+import threading
 import time
 from collections import deque
 
 from llm.client import AssistantTurn, Message, ToolCall
+from llm.thinking import (
+    attempt_timeout,
+    gemini_thinking_config,
+    retry_options_after_max_tokens,
+)
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -31,6 +37,7 @@ class RateTracker:
     def __init__(self, rpm, rpd):
         self.rpm = rpm
         self.rpd = rpd
+        self._lock = threading.RLock()
         self._calls = deque()          # mốc thời gian các lượt gần đây (cho RPM)
         self._date = None              # ngày (chuỗi) của bộ đếm RPD hiện tại
         self._day = 0                  # số lượt trong ngày
@@ -48,27 +55,36 @@ class RateTracker:
         return today
 
     def available(self, now):
-        while self._calls and now - self._calls[0] >= 60:   # bỏ lượt cũ hơn 60s
-            self._calls.popleft()
-        today = self._sync_day(now)
-        if self._rpd_blocked_date == today:
-            return False
-        if now < self._rpm_until:
-            return False
-        rpm_ok = self.rpm <= 0 or len(self._calls) < self.rpm
-        rpd_ok = self.rpd <= 0 or self._day < self.rpd
-        return rpm_ok and rpd_ok
+        with self._lock:
+            while self._calls and now - self._calls[0] >= 60:   # bỏ lượt cũ hơn 60s
+                self._calls.popleft()
+            today = self._sync_day(now)
+            if self._rpd_blocked_date == today:
+                return False
+            if now < self._rpm_until:
+                return False
+            rpm_ok = self.rpm <= 0 or len(self._calls) < self.rpm
+            rpd_ok = self.rpd <= 0 or self._day < self.rpd
+            return rpm_ok and rpd_ok
 
     def record(self, now):
-        self._sync_day(now)
-        self._calls.append(now)
-        self._day += 1
+        with self._lock:
+            self._sync_day(now)
+            self._calls.append(now)
+            self._day += 1
 
     def block_rpm(self, now):
-        self._rpm_until = now + 60
+        with self._lock:
+            self._rpm_until = now + 60
+
+    def block_error(self, now, seconds=60.0):
+        if seconds and seconds > 0:
+            with self._lock:
+                self._rpm_until = max(self._rpm_until, now + float(seconds))
 
     def block_rpd(self, now):
-        self._rpd_blocked_date = self._today(now)
+        with self._lock:
+            self._rpd_blocked_date = self._today(now)
 
 
 # Trường Gemini function-declaration hiểu. CHỈ giữ các trường này -> tự bỏ
@@ -150,26 +166,33 @@ class GeminiModelClient:
         self._http_post = http_post
         self.log_usage = log_usage
 
-    def _post(self, payload):
+    def _post(self, payload, timeout=None):
         if self._http_post is not None:
             return self._http_post(self.url, payload)
         import requests
-        return requests.post(self.url, json=payload, timeout=self.timeout,
+        return requests.post(self.url, json=payload,
+                             timeout=self.timeout if timeout is None else timeout,
                              headers={"x-goog-api-key": self.api_key,
                                       "Content-Type": "application/json"})
 
-    def generate(self, *, system, messages, tools):
-        payload = {
-            "contents": to_gemini_contents(messages),
-            "generationConfig": {"maxOutputTokens": self.max_tokens},
-        }
+    def _call_once(self, *, system, messages, tools, options=None):
+        req_timeout = attempt_timeout(self.timeout, options)
+        if req_timeout is None:
+            raise TimeoutError("Gemini deadline exhausted")
+        max_out = options.max_tokens if (options and options.max_tokens) else self.max_tokens
+        gen_cfg = {"maxOutputTokens": max_out}
+        if options is not None:
+            tcfg = gemini_thinking_config(self.model, options.reasoning_effort)
+            if tcfg is not None:
+                gen_cfg["thinkingConfig"] = tcfg
+        payload = {"contents": to_gemini_contents(messages), "generationConfig": gen_cfg}
         if system:
             payload["system_instruction"] = {"parts": [{"text": system}]}
         gtools = to_gemini_tools(tools)
         if gtools:
             payload["tools"] = gtools
 
-        resp = self._post(payload)
+        resp = self._post(payload, timeout=req_timeout)
         status = getattr(resp, "status_code", 200)
         try:
             data = resp.json()
@@ -188,18 +211,42 @@ class GeminiModelClient:
 
         candidates = data.get("candidates") or []
         if not candidates:
-            return AssistantTurn(text="", tool_calls=[])
-        parts = (candidates[0].get("content") or {}).get("parts") or []
-        text_parts, tool_calls = [], []
+            return AssistantTurn(text="", tool_calls=[]), "", max_out
+        cand = candidates[0]
+        finish_reason = str(cand.get("finishReason") or "").upper()
+        parts = (cand.get("content") or {}).get("parts") or []
+        text_parts, thinking_parts, tool_calls = [], [], []
         for i, p in enumerate(parts):
-            if "text" in p:
+            if p.get("thought") is True:
+                if "text" in p and p["text"]:
+                    thinking_parts.append(p["text"])
+            elif "text" in p:
                 text_parts.append(p["text"])
             elif "functionCall" in p:
                 fc = p["functionCall"]
                 tool_calls.append(ToolCall(id=f"call_{i}", name=fc.get("name", ""),
                                            arguments=dict(fc.get("args") or {}),
                                            thought_signature=p.get("thoughtSignature")))
-        return AssistantTurn(text="".join(text_parts), tool_calls=tool_calls)
+        turn = AssistantTurn(
+            text="".join(text_parts),
+            tool_calls=tool_calls,
+            thinking="\n".join(thinking_parts),
+        )
+        return turn, finish_reason, max_out
+
+    def generate(self, *, system, messages, tools, options=None):
+        turn, finish_reason, max_out = self._call_once(
+            system=system, messages=messages, tools=tools, options=options,
+        )
+        if finish_reason == "MAX_TOKENS" and not turn.text and not turn.tool_calls:
+            retry_opts = retry_options_after_max_tokens(options, max_out)
+            if attempt_timeout(self.timeout, retry_opts) is not None:
+                turn, finish_reason, _ = self._call_once(
+                    system=system, messages=messages, tools=tools, options=retry_opts,
+                )
+            if finish_reason == "MAX_TOKENS" and not turn.text and not turn.tool_calls:
+                raise RuntimeError("Gemini hết ngân sách token suy luận (MAX_TOKENS).")
+        return turn
 
 
 def _log_cache_usage(model, usage):
@@ -230,32 +277,67 @@ class RotatingGeminiClient:
     """Hiện thực LLMClient: chọn model khả dụng đầu tiên; xoay khi hết lượt/lỗi."""
 
     def __init__(self, api_key, model_specs, http_post=None, timeout=60,
-                 max_tokens=1024, now=time.time):
+                 max_tokens=1024, now=time.time, error_cooldown_s=60.0):
         self._now = now
+        self._error_cooldown_s = max(0.0, float(error_cooldown_s))
+        self._bg_lock = threading.Lock()
+        self._bg_rpm_until = {}
+        self._bg_rpd_date = {}
         self._entries = [
             (GeminiModelClient(name, api_key, http_post, timeout, max_tokens),
              RateTracker(rpm, rpd))
             for name, rpm, rpd in model_specs
         ]
 
-    def generate(self, *, system, messages, tools):
+    def total_rpd(self) -> int:
+        return sum(tracker.rpd for _, tracker in self._entries if tracker.rpd > 0)
+
+    def _bg_blocked(self, model_name: str, now: float) -> bool:
+        today = RateTracker._today(now)
+        with self._bg_lock:
+            if self._bg_rpd_date.get(model_name) == today:
+                return True
+            return now < self._bg_rpm_until.get(model_name, 0.0)
+
+    def _mark_bg_rate_limit(self, model_name: str, scope: str, now: float) -> None:
+        today = RateTracker._today(now)
+        with self._bg_lock:
+            if scope == "rpd":
+                self._bg_rpd_date[model_name] = today
+            else:
+                self._bg_rpm_until[model_name] = max(self._bg_rpm_until.get(model_name, 0.0), now + 60.0)
+
+    def generate(self, *, system, messages, tools, lane: str = "interactive", options=None):
         now = self._now()
         last_err = None
+        is_bg = lane != "interactive"
         for client, tracker in self._entries:
-            if not tracker.available(now):
+            if not tracker.available(now) or (is_bg and self._bg_blocked(client.model, now)):
                 continue
+            if options is not None and attempt_timeout(client.timeout, options) is None:
+                last_err = TimeoutError("Gemini rotation deadline exhausted")
+                break
             try:
-                turn = client.generate(system=system, messages=messages, tools=tools)
+                kw = {"system": system, "messages": messages, "tools": tools}
+                if options is not None:
+                    kw["options"] = options
+                turn = client.generate(**kw)
                 tracker.record(now)
                 logger.info("🔮 Gemini: dùng model %s", client.model)
                 return turn
             except GeminiRateLimit as e:
-                tracker.block_rpd(now) if e.scope == "rpd" else tracker.block_rpm(now)
+                if is_bg:
+                    self._mark_bg_rate_limit(client.model, e.scope, now)
+                else:
+                    tracker.block_rpd(now) if e.scope == "rpd" else tracker.block_rpm(now)
                 logger.warning("Gemini %s hết lượt (%s) — xoay sang model khác.",
                                client.model, e.scope)
                 last_err = e
-            except Exception as e:   # lỗi khác: thử model kế, giữ lỗi cuối
-                logger.error("Gemini %s lỗi: %s — thử model khác.", client.model, e)
+            except Exception as e:   # lỗi khác (5xx/timeout/mạng): tạm cooldown và thử model kế
+                if not is_bg and self._error_cooldown_s > 0:
+                    tracker.block_error(self._now(), self._error_cooldown_s)
+                logger.error("Gemini %s lỗi: %s — tạm bỏ qua %.0fs và thử model khác.",
+                             client.model, e, self._error_cooldown_s)
                 last_err = e
         raise RuntimeError(f"Tất cả model Gemini đều hết lượt hoặc lỗi (gần nhất: {last_err}).")
 
@@ -281,5 +363,13 @@ def build_rotating_gemini(config):
     specs = parse_model_specs(config.GEMINI_MODELS)
     if not specs:
         raise RuntimeError("GEMINI_MODELS trống hoặc không hợp lệ.")
-    return RotatingGeminiClient(config.GEMINI_API_KEY, specs,
-                                timeout=config.LLM_TIMEOUT, max_tokens=config.LLM_MAX_TOKENS)
+    req_timeout = getattr(config, "GEMINI_REQUEST_TIMEOUT", None)
+    timeout = req_timeout if req_timeout and req_timeout > 0 else config.LLM_TIMEOUT
+    error_cooldown_s = getattr(config, "GEMINI_ERROR_COOLDOWN_SECONDS", 60.0)
+    return RotatingGeminiClient(
+        config.GEMINI_API_KEY,
+        specs,
+        timeout=timeout,
+        max_tokens=config.LLM_MAX_TOKENS,
+        error_cooldown_s=error_cooldown_s,
+    )

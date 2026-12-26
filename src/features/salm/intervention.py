@@ -1,17 +1,12 @@
-"""Cổng an toàn và dispatcher duy nhất cho output chủ động.
+"""Cổng an toàn cho output chủ động (GateSnapshot & InterventionGate)."""
 
-Direct reply do người dùng khởi xướng không đi qua module này. Producer chủ động chỉ
-nộp callback; dispatcher kiểm gate lúc nhận và ngay trước khi thực thi.
-"""
-
-import queue
 import threading
 import time
-import uuid
 from dataclasses import dataclass, replace
-from typing import Callable, Optional, Tuple
+from typing import Optional
 
 from features.salm.models import ActivityKind, Confidence, DisplayState, Presence
+from utils.attention import Intervention
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -27,6 +22,7 @@ class GateSnapshot:
     meeting_open: bool = False
     meeting_signal: Optional[bool] = None
     assistant_busy: bool = False
+    listening: bool = False
     presence: Presence = Presence.UNKNOWN
     display: DisplayState = DisplayState.UNKNOWN
     activity: ActivityKind = ActivityKind.NONE
@@ -78,6 +74,9 @@ class InterventionGate:
     def set_assistant_state(self, state):
         return self._commit(assistant_busy=state in ("thinking", "speaking"))
 
+    def set_listening(self, listening):
+        return self._commit(listening=bool(listening))
+
     def set_user_care_dnd(self, enabled):
         """Chỉ chặn Break Care; các producer global/direct reply vẫn hoạt động."""
         return self._commit(user_care_dnd=bool(enabled))
@@ -127,6 +126,8 @@ class InterventionGate:
             reasons.append("meeting_open")
         if value.assistant_busy:
             reasons.append("assistant_busy")
+        if value.listening:
+            reasons.append("listening")
 
         if scope == "break_care":
             if not value.salm_enabled:
@@ -154,139 +155,4 @@ class InterventionGate:
         return tuple(reasons)
 
 
-@dataclass(frozen=True)
-class Intervention:
-    kind: str
-    present: Callable[[], None]
-    cancel: Optional[Callable[[], None]] = None
-    on_drop: Optional[Callable[[], None]] = None
-    scope: str = "global"
-    active_seconds: float = 0.0
-    token: str = ""
-
-    def __post_init__(self):
-        if not self.token:
-            object.__setattr__(self, "token", uuid.uuid4().hex)
-
-
-class ProactiveDispatcher:
-    def __init__(self, gate, poll_seconds=0.05):
-        self.gate = gate
-        self.poll_seconds = max(0.01, float(poll_seconds))
-        self._queue = queue.Queue()
-        self._stop = threading.Event()
-        self._thread = None
-        self._active = None
-        self._active_cancelled = False
-        self._lock = threading.Lock()
-        gate.subscribe(self._on_gate_changed)
-
-    def start(self):
-        if self._thread is not None:
-            return False
-        self._thread = threading.Thread(target=self._run, name="proactive-dispatcher",
-                                        daemon=True)
-        self._thread.start()
-        return True
-
-    def submit(self, intervention):
-        if self._stop.is_set():
-            self._drop(intervention)
-            return False
-        if self.gate.reasons(intervention.scope):
-            return False
-        self._queue.put(intervention)
-        return True
-
-    def stop(self):
-        self._stop.set()
-        self._cancel_active()
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if item is not None:
-                self._drop(item)
-        self._queue.put(None)
-        if self._thread and self._thread is not threading.current_thread():
-            self._thread.join(timeout=3)
-
-    def _on_gate_changed(self, snapshot):
-        with self._lock:
-            active = self._active
-        if active is not None and self.gate.reasons(active.scope, snapshot=snapshot):
-            self._cancel(active)
-        retained = []
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            if item is not None:
-                if self.gate.reasons(item.scope, snapshot=snapshot):
-                    self._drop(item)
-                else:
-                    retained.append(item)
-        for item in retained:
-            self._queue.put(item)
-
-    def _cancel(self, intervention):
-        with self._lock:
-            if self._active is intervention:
-                if self._active_cancelled:
-                    return
-                self._active_cancelled = True
-        if intervention.cancel:
-            try:
-                intervention.cancel()
-            except Exception:
-                logger.debug("Không cancel gọn được intervention %s", intervention.kind,
-                             exc_info=True)
-
-    @staticmethod
-    def _drop(intervention):
-        if intervention.on_drop:
-            try:
-                intervention.on_drop()
-            except Exception:
-                logger.debug("Không drop gọn được intervention %s", intervention.kind,
-                             exc_info=True)
-
-    def _cancel_active(self):
-        with self._lock:
-            active = self._active
-        if active is not None:
-            self._cancel(active)
-
-    def _run(self):
-        while not self._stop.is_set():
-            item = self._queue.get()
-            if item is None:
-                break
-            if self.gate.reasons(item.scope):
-                self._drop(item)
-                continue
-            with self._lock:
-                self._active = item
-                self._active_cancelled = False
-            try:
-                # Kiểm lần hai sát biên output, sau khi item đã rời queue.
-                if self.gate.reasons(item.scope):
-                    self._drop(item)
-                    continue
-                item.present()
-                deadline = time.monotonic() + max(0.0, item.active_seconds)
-                while not self._stop.is_set() and time.monotonic() < deadline:
-                    if self.gate.reasons(item.scope):
-                        self._cancel(item)
-                        break
-                    self._stop.wait(min(self.poll_seconds,
-                                        max(0.0, deadline - time.monotonic())))
-            except Exception:
-                logger.warning("Proactive intervention '%s' lỗi", item.kind, exc_info=True)
-            finally:
-                with self._lock:
-                    if self._active is item:
-                        self._active = None
-                        self._active_cancelled = False
+__all__ = ["GateSnapshot", "Intervention", "InterventionGate", "MEETING_DND_EXIT_GRACE", "POST_DND_GRACE"]

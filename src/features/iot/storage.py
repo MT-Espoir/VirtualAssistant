@@ -62,9 +62,25 @@ class IoTStore:
                 CREATE TABLE IF NOT EXISTS automation_state (
                     room_id TEXT PRIMARY KEY, run_until TEXT,
                     cooldown_until TEXT, manual_lockout_until TEXT,
-                    timer_source TEXT
+                    timer_source TEXT, pending_off_request_id TEXT,
+                    pending_off_retries INTEGER NOT NULL DEFAULT 0,
+                    pending_off_next_retry_at TEXT, pending_off_state TEXT
                 );
             """)
+            cols = {
+                row["name"]
+                for row in self._db.execute("PRAGMA table_info(automation_state)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("pending_off_request_id", "TEXT"),
+                ("pending_off_retries", "INTEGER NOT NULL DEFAULT 0"),
+                ("pending_off_next_retry_at", "TEXT"),
+                ("pending_off_state", "TEXT"),
+            ):
+                if col_name not in cols:
+                    self._db.execute(
+                        f"ALTER TABLE automation_state ADD COLUMN {col_name} {col_ddl}"
+                    )
 
     def record_measurement(self, device, metric, value, unit, *, received_at=None,
                            quality="fresh", sample=None):
@@ -205,17 +221,28 @@ class IoTStore:
         return result
 
     def save_automation(self, room_id, run_until=None, cooldown_until=None,
-                        manual_lockout_until=None, timer_source=None):
+                        manual_lockout_until=None, timer_source=None,
+                        pending_off_request_id=None, pending_off_retries=0,
+                        pending_off_next_retry_at=None, pending_off_state=None):
         with self._lock, self._db:
             self._db.execute("""
-                INSERT INTO automation_state(room_id,run_until,cooldown_until,
-                                             manual_lockout_until,timer_source)
-                VALUES(?,?,?,?,?) ON CONFLICT(room_id) DO UPDATE SET
+                INSERT INTO automation_state(
+                    room_id,run_until,cooldown_until,manual_lockout_until,timer_source,
+                    pending_off_request_id,pending_off_retries,
+                    pending_off_next_retry_at,pending_off_state
+                )
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(room_id) DO UPDATE SET
                   run_until=excluded.run_until,
                   cooldown_until=excluded.cooldown_until,
                   manual_lockout_until=excluded.manual_lockout_until,
-                  timer_source=excluded.timer_source
-            """, (room_id, run_until, cooldown_until, manual_lockout_until, timer_source))
+                  timer_source=excluded.timer_source,
+                  pending_off_request_id=excluded.pending_off_request_id,
+                  pending_off_retries=excluded.pending_off_retries,
+                  pending_off_next_retry_at=excluded.pending_off_next_retry_at,
+                  pending_off_state=excluded.pending_off_state
+            """, (room_id, run_until, cooldown_until, manual_lockout_until, timer_source,
+                  pending_off_request_id, int(pending_off_retries or 0),
+                  pending_off_next_retry_at, pending_off_state))
 
     def automations(self):
         with self._lock:

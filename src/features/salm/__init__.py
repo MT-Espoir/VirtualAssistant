@@ -5,15 +5,14 @@ chỉ dựng/tắt `SalmRuntime`; SALM cố ý không nằm trong catalog tool v
 động nào người dùng cần yêu cầu qua LLM.
 """
 
-__all__ = ["InterventionGate", "ProactiveDispatcher", "SalmRuntime"]
+__all__ = ["InterventionGate", "SalmRuntime"]
 
 
 def __getattr__(name):
     """Giữ package import nhẹ: avatar chỉ cần presenter không kéo collector Win32 vào."""
-    if name in ("InterventionGate", "ProactiveDispatcher"):
-        from features.salm.intervention import InterventionGate, ProactiveDispatcher
-        return {"InterventionGate": InterventionGate,
-                "ProactiveDispatcher": ProactiveDispatcher}[name]
+    if name == "InterventionGate":
+        from features.salm.intervention import InterventionGate
+        return InterventionGate
     if name == "SalmRuntime":
         from features.salm.runtime import SalmRuntime
         return SalmRuntime

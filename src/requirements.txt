@@ -53,3 +53,7 @@ screen-brightness-control>=0.16.0
 # --- Context-Aware Scheduling Core ---
 pydantic>=2.0
 python-dateutil>=2.8
+
+# --- Đọc tài liệu cục bộ (tùy chọn cho feature files) ---
+PyMuPDF>=1.24.0           # optional - đọc file .pdf
+python-docx>=1.1.0        # optional - đọc file .docx

@@ -76,14 +76,108 @@ _RULES = [
 # Lệnh chỉnh HUD phải có từ chỉ đích rõ ràng để không cướp các câu "phóng to" vốn đang
 # điều khiển avatar. Giá trị là số thực liên tục: giọng nói chỉ là một nguồn input; bộ
 # nhận diện pinch/gesture sau này có thể phát cùng payload ``scale_delta`` nhỏ tuỳ ý.
-_HUD_CONTEXT = ("hud", "panel", "bang thong tin", "bang hien thi", "bang thong ke",
-                "bang nay", "khung thong tin", "khung nay", "cua so thong tin",
-                "cua so nay", "man hinh thong ke", "thong ke nay")
+_HUD_CONTEXT = ("hud", "panel", "bang thong tin", "ban thong tin", "bang hien thi",
+                "bang thong ke", "bang nay", "khung thong tin", "khung nay",
+                "cua so thong tin", "cua so nay", "man hinh thong ke", "thong ke nay")
 _AVATAR_CONTEXT = ("avatar", "nhan vat", "hinh dai dien")
 _HUD_BIGGER = ("to hon", "lon hon", "phong to", "to len", "mo rong")
 _HUD_SMALLER = ("nho hon", "nho lai", "thu nho", "be lai", "be hon", "thu gon")
 _HUD_RESET = ("mac dinh", "ban dau", "binh thuong", "reset")
 _NUMBER = r"(\d+(?:[\.,]\d+)?)"
+
+_COMPOUND_SPLIT_RE = re.compile(
+    r"\s+(?:và|va|rồi|roi|sau đó|sau do|xong rồi|xong roi|cộng với|cong voi|đồng thời|dong thoi)\s+"
+    r"|(?<!\d)[,;]\s*(?=\S)",
+    re.IGNORECASE,
+)
+_NON_COMMAND_ACCENTED_RE = re.compile(r"\bđừng\b", re.IGNORECASE)
+_NON_COMMAND_NORM_RE = re.compile(
+    r"\b(?:khong|chua|neu|gia su|tai sao|vi sao|lam sao|the nao|la gi|co phai|co nen|bao nhieu|o dau)\b"
+)
+_FILLER_TOKENS = frozenset({
+    "alice", "hay", "vui", "long", "lam", "on", "giup", "gium", "ho",
+    "toi", "minh", "ban", "em", "anh", "chi", "cho", "voi", "nhe", "nha",
+    "di", "a", "len", "xuong", "lai", "ra", "vao", "them", "bot", "ve",
+    "o", "tren", "trong", "cua", "cai", "nay", "kia", "no", "noi",
+    "bang", "muc", "con", "so", "phan", "tram", "lan", "chut", "xiu", "nua",
+    "vua", "nhat", "duoc",
+})
+_CONFLICTING_VERBS = frozenset({
+    "tim", "kiem", "tra", "hoi", "ke", "doc", "viet", "gui", "soan",
+    "dich", "giai", "thich", "tom", "nhac", "chay",
+})
+_UI_ACTION_VERBS = (
+    "phong to", "thu nho", "thu gon", "lam mo", "lam nho", "tang", "giam",
+    "dat", "dua", "bot mo", "reset", "mo rong",
+)
+_DEFERRED_NUM = r"(?:\d+(?:[.,]\d+)?|mot|hai|ba|bon|nam|sau|bay|tam|chin|muoi)"
+_DEFERRED_UNIT = r"(?:giay|phut|gio|tieng|ngay)"
+_DEFERRED_SCHEDULE_RE = re.compile(
+    rf"\bsau\s+{_DEFERRED_NUM}\s*{_DEFERRED_UNIT}\b"
+    rf"|\b{_DEFERRED_NUM}\s*(?:giay|phut|gio|tieng)\s+(?:nua|sau)\b"
+    rf"|\b(?:doi|cho|trong)\s+{_DEFERRED_NUM}\s*(?:giay|phut|gio|tieng)\b"
+    r"|\b(?:luc|vao luc|den|toi|hen)\s+\d{1,2}\s*(?:gio|g|h|:)\b"
+    r"|\bhen\s+(?:gio|tu lam|lenh)\b"
+)
+
+
+def has_deferred_schedule(text):
+    """True khi câu chứa mốc hẹn giờ / trì hoãn ('sau 5 giây', '5 phút nữa', 'lúc 8 giờ')."""
+    t = _norm(text)
+    if not t:
+        return False
+    return bool(_DEFERRED_SCHEDULE_RE.search(t))
+
+
+def is_simple_fast_clause(text, matched_phrases=(), extra_tokens=(), max_leftover=3):
+    """Kiểm tra câu/vế có thật sự là MỘT lệnh ngắn gọn thay vì câu phức/hỏi/phủ định."""
+    raw = (text or "").strip()
+    if not raw or raw.endswith("?") or any(q in raw for q in ('"', "“", "”")):
+        return False
+    if has_deferred_schedule(raw):
+        return False
+    if _NON_COMMAND_ACCENTED_RE.search(raw):
+        return False
+    t = _norm(raw)
+    if not t or _NON_COMMAND_NORM_RE.search(t):
+        return False
+
+    matched_tokens = set(extra_tokens)
+    for phrase in matched_phrases:
+        matched_tokens.update(_norm(phrase).split())
+
+    leftover = [
+        tok for tok in t.split()
+        if tok not in matched_tokens
+        and tok not in _FILLER_TOKENS
+        and not re.fullmatch(r"\d+(?:[.,]\d+)?", tok)
+    ]
+    if len(leftover) > max_leftover:
+        return False
+    if any(tok in _CONFLICTING_VERBS for tok in leftover):
+        return False
+    return True
+
+
+def split_compound_clauses(text):
+    """Tách câu ghép thành danh sách vế; câu đơn, có dấu ngoặc hoặc hẹn giờ giữ nguyên [text]."""
+    raw = (text or "").strip()
+    if not raw or any(q in raw for q in ('"', "“", "”")) or has_deferred_schedule(raw):
+        return [raw] if raw else []
+    parts = [p.strip() for p in _COMPOUND_SPLIT_RE.split(raw) if p and p.strip()]
+    return parts if len(parts) >= 2 else [raw]
+
+
+def has_ui_action_or_target(text):
+    """Trong câu ghép, phân biệt lệnh UI thực sự ('phóng to bảng') với tính từ ('và to hơn')."""
+    t = _norm(text)
+    if not t:
+        return False
+    if explicit_ui_target(text) is not None:
+        return True
+    if any(v in t for v in _UI_ACTION_VERBS):
+        return True
+    return bool(re.search(_NUMBER + r"\s*(?:%|phan tram|lan)", _strip_accents(text.lower())))
 
 
 def _number(raw):
@@ -124,7 +218,10 @@ def match_hud_command(text, contextual_target=False):
     raw = _strip_accents((text or "").lower())
 
     if any(word in t for word in _HUD_RESET):
-        return {"target": "hud", "scale": 1.0}
+        matched = [w for w in _HUD_RESET if w in t]
+        if is_simple_fast_clause(text, (*_HUD_CONTEXT, *matched)):
+            return {"target": "hud", "scale": 1.0}
+        return None
 
     percent = re.search(_NUMBER + r"\s*(?:%|phan tram)", raw)
     if percent:
@@ -132,23 +229,30 @@ def match_hud_command(text, contextual_target=False):
         if amount is None:
             return None
         delta = amount / 100.0
-        if any(word in t for word in ("giam", "bot", "thu nho", "nho di")):
-            return {"target": "hud", "scale_delta": -delta}
-        if ("them" in t or
-                any(word in t for word in ("tang", "phong to", "to them", "lon them"))):
-            return {"target": "hud", "scale_delta": delta}
-        return {"target": "hud", "scale": delta}
+        for words, sign in ((("giam", "bot", "thu nho", "nho di"), -1.0),
+                            (("tang", "phong to", "to them", "lon them"), 1.0)):
+            hit = [w for w in words if w in t]
+            if hit:
+                if is_simple_fast_clause(text, (*_HUD_CONTEXT, *hit)):
+                    return {"target": "hud", "scale_delta": sign * delta}
+                return None
+        if is_simple_fast_clause(text, _HUD_CONTEXT):
+            return {"target": "hud", "scale": delta}
+        return None
 
     multiple = re.search(_NUMBER + r"\s*lan", raw)
     if multiple:
         amount = _number(multiple.group(1))
-        if amount is not None:
+        if amount is not None and is_simple_fast_clause(text, _HUD_CONTEXT):
             return {"target": "hud", "scale": amount}
+        return None
 
-    if any(word in t for word in _HUD_SMALLER):
-        return {"target": "hud", "scale_delta": -0.10}
-    if any(word in t for word in _HUD_BIGGER):
-        return {"target": "hud", "scale_delta": 0.10}
+    for words, delta in ((_HUD_SMALLER, -0.10), (_HUD_BIGGER, 0.10)):
+        hit = [w for w in words if w in t]
+        if hit:
+            if is_simple_fast_clause(text, (*_HUD_CONTEXT, *hit)):
+                return {"target": "hud", "scale_delta": delta}
+            return None
     return None
 
 
@@ -168,7 +272,13 @@ _UI_RULES = [
 def match_avatar_command(text):
     """Trả dict lệnh giao diện (vd {'scale_delta': -0.15}) nếu khớp; ngược lại None."""
     m = _first_match(text, _UI_RULES)
-    return dict(m[1]) if m else None
+    if not m:
+        return None
+    t = _norm(text)
+    hit = [p for p in m[0] if p in t]
+    if not is_simple_fast_clause(text, (*_AVATAR_CONTEXT, *hit)):
+        return None
+    return dict(m[1])
 
 
 # Chuyển chế độ nghe: "làm việc" (tắt wake word, ra lệnh trực tiếp) vs "bình thường"
@@ -241,9 +351,17 @@ def match_persona_command(text):
     if not t:
         return None
     if any(k in t for k in _PERSONA_RESET_KWS):
-        return {"reset": True, "say": "Rõ, tôi đã khôi phục lại phong cách ban đầu ạ."}
+        hit = [k for k in _PERSONA_RESET_KWS if k in t]
+        if is_simple_fast_clause(text, hit):
+            return {"reset": True, "say": "Rõ, tôi đã khôi phục lại phong cách ban đầu ạ."}
+        return None
     m = _first_match(text, _PERSONA_RULES)
-    return dict(m[1]) if m else None
+    if not m:
+        return None
+    hit = [p for p in m[0] if p in t]
+    if not is_simple_fast_clause(text, hit):
+        return None
+    return dict(m[1])
 
 
 # Chạy routine bằng lời: "chạy routine X" -> trả tên X (đã chuẩn hoá). YÊU CẦU có từ

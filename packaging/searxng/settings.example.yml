@@ -1,0 +1,16 @@
+# Bản mẫu cấu hình SearXNG local cho Alice.
+# Khi chạy cài đặt, file thực tế nằm ở `packaging/searxng/searxng/settings.yml`.
+use_default_settings: true
+
+server:
+  secret_key: "REPLACE_WITH_RANDOM_HEX"
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "vi-VN"
+  formats:
+    - html
+    - json

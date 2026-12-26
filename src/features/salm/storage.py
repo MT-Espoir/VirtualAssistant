@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -83,12 +84,13 @@ def _merge_metrics(base, current):
 class SalmStorage:
     def __init__(self, directory, ttl_days=TTL_DAYS, daily_ttl_days=DAILY_TTL_DAYS,
                  database=None,
-                 import_legacy=True, recording=True):
+                 import_legacy=True, recording=True, session_id=None):
         self.recording = bool(recording)
         self.directory = Path(directory)
         self.ttl_days = max(1, int(ttl_days))
         self.daily_ttl_days = max(self.ttl_days, int(daily_ttl_days))
         self.database = database
+        self.session_id = str(session_id or uuid.uuid4().hex[:12])
         self._lock = threading.RLock()
         self._daily_base = {}
         if self.recording and self.database is not None and import_legacy:
@@ -127,24 +129,37 @@ class SalmStorage:
             return
         with self._lock:
             for day, metrics in daily.items():
-                payload = {"schema_version": 3, "day": day,
-                           "metrics": metrics.to_dict()}
+                payload = {
+                    "schema_version": 3,
+                    "day": day,
+                    "session_id": self.session_id,
+                    "metrics": metrics.to_dict(),
+                }
                 _assert_private(payload)
                 if self.database is not None:
                     try:
-                        if day not in self._daily_base:
-                            existing = self.database.salm_daily(day)
-                            self._daily_base[day] = (
-                                existing.get("metrics") if existing is not None else {})
-                        combined = _merge_metrics(
-                            self._daily_base[day], payload["metrics"])
-                        self.database.replace_salm_daily(
-                            day, combined, schema_version=payload["schema_version"])
+                        self.database.upsert_salm_session_daily(
+                            self.session_id, day, payload["metrics"],
+                            schema_version=payload["schema_version"],
+                        )
                         continue
                     except Exception as exc:
                         logger.warning("SQLite SALM daily lỗi; fallback JSON: %s", exc)
                 self.directory.mkdir(parents=True, exist_ok=True)
                 path = self.directory / f"daily-{day}.json"
+                sessions = {}
+                if path.exists():
+                    try:
+                        old = json.loads(path.read_text(encoding="utf-8"))
+                        if isinstance(old, dict):
+                            if isinstance(old.get("sessions"), dict):
+                                sessions = dict(old["sessions"])
+                            elif old.get("session_id") and isinstance(old.get("metrics"), dict):
+                                sessions[str(old["session_id"])] = old["metrics"]
+                    except (OSError, ValueError):
+                        sessions = {}
+                sessions[self.session_id] = payload["metrics"]
+                payload["sessions"] = sessions
                 temp = path.with_suffix(".json.tmp")
                 temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                                 encoding="utf-8")

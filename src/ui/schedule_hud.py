@@ -28,7 +28,7 @@ def _source_label(item: Dict[str, Any]) -> str:
     src = item.get("source")
     if src == "google":
         return "Google (chỉ đọc)"
-    if src == "legacy_do":
+    if src == "action":
         return "Hẹn tự làm"
     return "Cục bộ"
 
@@ -257,10 +257,10 @@ def schedule_detail_blocks(
     if item.get("priority") is not None:
         blocks.append(("field", "Ưu tiên", f"Mức {item['priority']}"))
 
-    if source == "legacy_do":
+    if source == "action":
         blocks.append(("body", "Đây là lệnh tự động chạy theo lịch (schedule_action)."))
         blocks.append(("buttons", [
-            ("HUỶ LỆNH", {"action": "cancel_legacy_do", "item_id": item.get("item_id")}, "off"),
+            ("HUỶ LỆNH", {"action": "cancel_action", "item_id": item.get("item_id")}, "off"),
             ("QUAY LẠI", {"action": "back_main"}, "go"),
         ]))
         return blocks

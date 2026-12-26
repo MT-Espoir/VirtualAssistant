@@ -16,7 +16,6 @@ from scheduler.models import SchedulerConfig
 from scheduler.reminders import ReminderEngine
 from scheduler.service import SchedulerService
 from scheduler.store import SchedulerStore
-from services.scheduler import ReminderScheduler
 from ui.schedule_hud import schedule_hud_blocks
 from utils.events import AssistantBus
 from voice.fast_commands import match_schedule_hud_command
@@ -30,16 +29,14 @@ def _make_env(tmp_path: Path, *, mcp=None):
     cfg = SchedulerConfig()
     engine = ReminderEngine(store, config=cfg)
     svc = SchedulerService(store, config=cfg, reminder_engine=engine)
-    legacy = ReminderScheduler(store_path=str(tmp_path / "legacy_rem.json"))
     bus = AssistantBus()
     ctrl = ScheduleHudController(
         svc,
-        legacy_scheduler=legacy,
         mcp=mcp,
         bus=bus,
         google_ttl_s=60.0,
     )
-    return store, svc, legacy, bus, ctrl
+    return store, svc, bus, ctrl
 
 
 def test_parse_google_calendar_lines():
@@ -60,7 +57,7 @@ def test_parse_google_calendar_lines():
 
 
 def test_schedule_hud_blocks_tabs_and_readonly_google(tmp_path):
-    _, svc, legacy, _, ctrl = _make_env(tmp_path)
+    _, svc, _, ctrl = _make_env(tmp_path)
     d = date(2026, 12, 8)
     svc.create_item(
         kind="EVENT",
@@ -80,7 +77,7 @@ def test_schedule_hud_blocks_tabs_and_readonly_google(tmp_path):
         status="UNSCHEDULED",
         priority=2,
     )
-    legacy.add("mở youtube", datetime(2026, 12, 8, 22, 30), kind="do")
+    svc.schedule_action("mở youtube", datetime(2026, 12, 8, 22, 30, tzinfo=TZ), tainted_at_schedule=False)
 
     # Inject cached Google event
     ctrl._google_events = parse_google_calendar_lines("- 2026-12-08T14:00:00+07:00: Họp Google")
@@ -115,7 +112,7 @@ def test_schedule_hud_blocks_tabs_and_readonly_google(tmp_path):
 
 
 def test_gui_crud_and_conflict_suggestion_flow(tmp_path):
-    _, svc, _, _, ctrl = _make_env(tmp_path)
+    _, svc, _, ctrl = _make_env(tmp_path)
     # Existing strict item 09:00-11:00 on 2026-12-08
     svc.create_item(
         kind="EVENT",
@@ -186,7 +183,7 @@ def test_async_google_calendar_cache_and_live_refresh(tmp_path):
         return "- 2026-12-08T15:00:00+07:00: Họp MCP"
 
     mcp.call_tool.side_effect = _slow_gcal
-    _, _, _, bus, ctrl = _make_env(tmp_path, mcp=mcp)
+    _, _, bus, ctrl = _make_env(tmp_path, mcp=mcp)
 
     ctrl.open_hud(view="today", target_date=date(2026, 12, 8))
     events = bus.drain()
@@ -213,8 +210,8 @@ def test_async_google_calendar_cache_and_live_refresh(tmp_path):
 
 
 def test_tools_and_fast_commands_trigger_schedule_hud(tmp_path):
-    _, svc, legacy, bus, ctrl = _make_env(tmp_path)
-    reg = registry_with(scheduler=legacy, scheduler_core=svc, schedule_hud=ctrl, bus=bus)
+    _, svc, bus, ctrl = _make_env(tmp_path)
+    reg = registry_with(scheduler_core=svc, schedule_hud=ctrl, bus=bus)
 
     reg.run("add_task", {"text": "Đọc sách"})
     reg.run("list_tasks", {})

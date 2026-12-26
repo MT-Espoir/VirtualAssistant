@@ -311,6 +311,9 @@ def gws_gmail_send(to: str, subject: str, body: str, user_email: str = "") -> st
     to = (to or "").strip()
     if not to:
         return "Chưa có người nhận — cần địa chỉ email của người nhận."
+    body = (body or "").strip()
+    if not body:
+        return "Chưa có nội dung email (body) — cần nội dung thư trước khi gửi."
     raw, subj = _build_raw(to, subject, body)
     sent = _gmail(user_email or None).users().messages().send(
         userId="me", body={"raw": raw}).execute()

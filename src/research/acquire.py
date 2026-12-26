@@ -17,10 +17,13 @@ Toàn bộ hàm phân tích ở đây là THUẦN (test không cần mạng); ph
 và nhận `http_get` tiêm vào — cùng quy ước với `actions/places.py` và `web_content.py`.
 """
 
+import inspect
+import json
 import re
 import urllib.parse
 
 from actions.web.web_content import html_to_text
+from utils.config import config
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -28,7 +31,8 @@ logger = get_logger(__name__)
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
-_DDG_HTML = "https://html.duckduckgo.com/html/"
+_DEFAULT_SEARXNG_URL = "http://127.0.0.1:8080"
+_BRAVE_API_URL = "https://api.search.brave.com/res/v1/web/search"
 
 # --- ngưỡng cổng nội dung (bẫy 1) ---
 MIN_BODY_CHARS = 4000      # mức sàn rộng rãi: bài liệt kê thật đều dài hơn nhiều
@@ -68,41 +72,53 @@ _HEADING = re.compile(r"<h[234][^>]*>", re.I)
 
 # ======================== HÀM THUẦN ========================
 
-def decode_ddg_links(html):
-    """Trang kết quả DDG HTML -> danh sách URL đích, theo thứ tự xuất hiện.
-
-    DDG bọc mọi link ngoài trong `/l/?uddg=<url đã encode>`. Quên giải mã thì tưởng
-    trang không có link nào — chính lỗi này làm tôi kết luận nhầm lúc đo lần đầu.
-    """
+def _extract_json_urls(items):
+    """Danh sách mục kết quả JSON -> danh sách URL http(s) hợp lệ, giữ thứ tự, khử trùng."""
     out, seen = [], set()
-    # Lớp ký tự phải loại CẢ khoảng trắng và `<>`: thiếu `\s` thì một match nuốt luôn các
-    # link phía sau thành một chuỗi dài, và kết quả vẫn "bắt đầu bằng https://" nên lọt
-    # qua mọi kiểm tra — hỏng im lặng. Test `..._dedupes_and_ignores_junk` khoá ca này.
-    for raw in re.findall(r"uddg=([^&\"'\s<>]+)", html or ""):
-        url = urllib.parse.unquote(raw)
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
         if url.startswith(("http://", "https://")) and url not in seen:
             seen.add(url)
             out.append(url)
     return out
 
 
-# Bing đặt link đích THẲNG trong href, không bọc redirect như DDG. Phải loại các domain
-# của chính Bing/Microsoft, nếu không thì "kết quả" toàn là link điều hướng nội bộ.
-_BING_SKIP = ("bing.com", "microsoft.com", "msn.com", "microsofttranslator.com",
-              "go.microsoft", "windows.com", "live.com", "office.com")
+def _parse_json_payload(resp):
+    """HTTP response / chuỗi / dict -> object đã giải mã JSON."""
+    if isinstance(resp, dict):
+        return resp
+    json_fn = getattr(resp, "json", None)
+    if callable(json_fn):
+        return json_fn()
+    raw = getattr(resp, "text", resp)
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    return json.loads(raw or "{}")
 
 
-def decode_bing_links(html):
-    """Trang kết quả Bing -> danh sách URL ngoài, theo thứ tự xuất hiện."""
-    out, seen = [], set()
-    for raw in re.findall(r'href="(https?://[^"]+)"', html or ""):
-        url = raw.replace("&amp;", "&")
-        host = urllib.parse.urlparse(url).netloc.lower()
-        if not host or any(skip in host for skip in _BING_SKIP) or url in seen:
-            continue
-        seen.add(url)
-        out.append(url)
-    return out
+def decode_searxng_results(payload):
+    """JSON trả về từ SearXNG (`/search?format=json`) -> danh sách URL đích."""
+    if payload is None or payload == "":
+        return []
+    data = payload if isinstance(payload, dict) else _parse_json_payload(payload)
+    if not isinstance(data, dict):
+        return []
+    return _extract_json_urls(data.get("results"))
+
+
+def decode_brave_results(payload):
+    """JSON trả về từ Brave Search API -> danh sách URL đích."""
+    if payload is None or payload == "":
+        return []
+    data = payload if isinstance(payload, dict) else _parse_json_payload(payload)
+    if not isinstance(data, dict):
+        return []
+    web = data.get("web")
+    if not isinstance(web, dict):
+        return []
+    return _extract_json_urls(web.get("results"))
 
 
 def domain_of(url):
@@ -198,75 +214,144 @@ def page_type_gate(body_html):
 
 # ======================== CHẠM MẠNG ========================
 
-def build_search_url(query, engine="ddg"):
-    """Truy vấn -> URL trang kết quả. Hàm thuần, tách ra để test không cần mạng."""
+def build_search_url(query, engine="searxng", searxng_url=None, limit=8):
+    """Truy vấn -> URL API tìm kiếm. Hàm thuần, tách ra để test không cần mạng."""
     q = urllib.parse.quote((query or "").strip())
     if not q:
         raise ValueError("Cần nội dung để tìm kiếm.")
-    if (engine or "ddg").lower() == "bing":
-        return "https://www.bing.com/search?q=" + q
-    return _DDG_HTML + "?q=" + q
+    eng = (engine or "searxng").strip().lower()
+    if eng == "brave":
+        n = max(1, min(20, int(limit)))
+        return f"{_BRAVE_API_URL}?q={q}&count={n}"
+    if eng == "searxng":
+        raw_base = _DEFAULT_SEARXNG_URL if searxng_url is None else searxng_url
+        base = str(raw_base or "").strip().rstrip("/")
+        if not base:
+            raise ValueError("Chưa cấu hình SEARXNG_URL.")
+        return f"{base}/search?q={q}&format=json"
+    raise ValueError(f"Engine tìm kiếm không hỗ trợ: {engine}")
 
 
-def _default_get(url, timeout=6):
+def _default_get(url, timeout=6, headers=None):
     import requests
-    return requests.get(url, timeout=timeout,
-                        headers={"User-Agent": _UA, "Accept-Language": "vi,en;q=0.8"})
+    merged = {"User-Agent": _UA, "Accept-Language": "vi,en;q=0.8"}
+    if headers:
+        merged.update(headers)
+    return requests.get(url, timeout=timeout, headers=merged)
 
 
-def _discover_one(query, engine, get, exclude, limit):
-    """Một máy tìm kiếm -> (danh sách URL, lý do rỗng|None)."""
+def _call_get(get, url, headers=None, timeout=None):
+    """Gọi `get(url, ...)` tương thích cả mock chỉ nhận 1 tham số lẫn `requests.get`."""
+    kwargs = {}
     try:
-        resp = get(build_search_url(query, engine))
-        html = getattr(resp, "text", resp)
+        params = inspect.signature(get).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if headers and (accepts_var_kw or "headers" in params):
+            kwargs["headers"] = headers
+        if timeout is not None and (accepts_var_kw or "timeout" in params):
+            kwargs["timeout"] = timeout
+    except (TypeError, ValueError):
+        pass
+    return get(url, **kwargs)
+
+
+def _discover_one(query, engine, get, exclude, limit, searxng_url=None, brave_api_key=None):
+    """Một máy tìm kiếm -> (danh sách URL, lý do rỗng|None)."""
+    eng = (engine or "searxng").strip().lower()
+    headers = {"Accept": "application/json"}
+    if eng == "searxng":
+        base = (config.SEARXNG_URL if searxng_url is None else searxng_url) or ""
+        if not str(base).strip():
+            return [], "chưa cấu hình SEARXNG_URL"
+        url = build_search_url(query, "searxng", searxng_url=base, limit=limit)
+    elif eng == "brave":
+        key = (config.BRAVE_API_KEY if brave_api_key is None else brave_api_key) or ""
+        key = str(key).strip()
+        if not key:
+            return [], "chưa cấu hình BRAVE_API_KEY"
+        headers.update({"Accept-Encoding": "gzip", "X-Subscription-Token": key})
+        url = build_search_url(query, "brave", limit=limit)
+    else:
+        return [], f"engine không hỗ trợ: {engine}"
+
+    try:
+        resp = _call_get(get, url, headers=headers, timeout=config.RESEARCH_SEARCH_TIMEOUT)
         status = getattr(resp, "status_code", 200)
     except Exception as e:
         return [], "lỗi mạng: %s" % e
-    # Mã trạng thái nói thẳng là bị chặn — phải phân biệt với "không có kết quả". Lưu ý
-    # 202: máy tìm kiếm trả trang "anomaly" kèm 202 chứ không phải mã lỗi, nên không kiểm
-    # mã ở đây thì nó bị hiểu nhầm thành một trang kết quả rỗng.
-    if status in (202, 403, 429, 503):
+
+    if status in (202, 401, 403, 429, 503):
         return [], "bị chặn (HTTP %s)" % status
-    links = decode_bing_links(html) if engine == "bing" else decode_ddg_links(html)
+    if status >= 400:
+        return [], "lỗi HTTP %s" % status
+
+    try:
+        data = _parse_json_payload(resp)
+    except (ValueError, TypeError) as e:
+        return [], "phản hồi JSON không hợp lệ: %s" % e
+
+    links = decode_brave_results(data) if eng == "brave" else decode_searxng_results(data)
     if not links:
-        # HTTP 200 mà KHÔNG có link nào = bị chặn/giới hạn tần suất, KHÔNG phải "không có
-        # kết quả". Trả [] lặng lẽ ở đây thì tầng trên báo nhầm là tìm không ra.
-        return [], "trả 200 nhưng không có link nào (nhiều khả năng bị chặn)"
+        return [], "trả %s nhưng không có link nào" % status
     return one_per_domain(links, exclude=exclude)[:max(1, int(limit))], None
 
 
-def discover(query, http_get=None, engine="ddg", limit=8, exclude=("facebook.com",),
-             diag=None, browser_search=None):
+def searxng_search_items(query, limit=5, searxng_url=None, http_get=None):
+    """Truy vấn SearXNG (`/search?format=json`) -> (list[{title,url}], lỗi|None)."""
+    base = (config.SEARXNG_URL if searxng_url is None else searxng_url) or ""
+    if not str(base).strip():
+        return [], "chưa cấu hình SEARXNG_URL"
+    get = http_get or _default_get
+    try:
+        url = build_search_url(query, "searxng", searxng_url=base, limit=limit)
+        resp = _call_get(get, url, headers={"Accept": "application/json"},
+                         timeout=config.RESEARCH_SEARCH_TIMEOUT)
+        status = getattr(resp, "status_code", 200)
+        if status >= 400:
+            return [], f"SearXNG lỗi HTTP {status}"
+        data = _parse_json_payload(resp)
+    except Exception as e:
+        return [], f"Không gọi được SearXNG: {e}"
+    items, seen = [], set()
+    for row in (data or {}).get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        u = str(row.get("url") or "").strip()
+        if not u.startswith(("http://", "https://")) or u in seen:
+            continue
+        seen.add(u)
+        title = str(row.get("title") or domain_of(u) or u).strip()
+        items.append({"title": title, "url": u})
+        if len(items) >= max(1, int(limit)):
+            break
+    return items, None
+
+
+def discover(query, http_get=None, engine="searxng", limit=8, exclude=("facebook.com",),
+             diag=None, browser_search=None, searxng_url=None, brave_api_key=None):
     """Truy vấn -> danh sách URL ứng viên (mỗi domain một suất).
 
-    HAI TẦNG, và tầng hai mới là tầng đáng tin:
+    BA TẦNG tìm URL:
 
-      1. HTTP thẳng (DDG, rồi Bing) — nhanh, nhưng **không đáng tin khi dùng lâu dài**.
-      2. `browser_search(query, limit)` — đọc trang kết quả trong TRÌNH DUYỆT THẬT.
-
-    Vì sao cần tầng hai: sau một buổi gọi liên tục từ cùng một IP thì MỌI máy tìm kiếm
-    qua HTTP thẳng đều từ chối (202/403/429, hoặc trả trang render bằng JS). "Discovery
-    qua HTTP thẳng là đủ" chỉ đúng khi IP còn sạch.
-
-    Trình duyệt thật không bị chặn vì nó LÀ trình duyệt thật. Chậm hơn (mở tab, render,
-    đọc DOM) nên chỉ dùng khi tầng một đã hỏng — nhưng nó là thứ giữ cho tính năng còn
-    sống thay vì chết lặng.
-
-    `browser_search` là một callable được TIÊM VÀO; lõi `research/` không biết gì về
-    Chrome hay extension.
+      1. SearXNG local (`/search?format=json`) — chạy cục bộ, nhanh, không tốn hạn mức API.
+      2. Brave Search API — dự phòng khi SearXNG chưa chạy, lỗi hoặc không trả kết quả.
+      3. `browser_search(query, limit)` — dự phòng cuối qua trình duyệt thật (tiêm vào từ
+         tầng tool; lõi `research/` không biết gì về Chrome hay extension).
 
     `diag` (dict) được điền lý do nếu có — tầng trên cần phân biệt "không tìm kiếm được"
     với "tìm được nhưng trang không đọc nổi"; hai câu trả lời cho người dùng khác hẳn nhau.
     """
     get = http_get or _default_get
-    order = [engine] + [e for e in ("ddg", "bing") if e != engine]
+    first = (engine or "searxng").strip().lower()
+    order = [first] + [e for e in ("searxng", "brave") if e != first]
     reasons = {}
     for eng in order:
-        urls, why = _discover_one(query, eng, get, exclude, limit)
+        urls, why = _discover_one(query, eng, get, exclude, limit,
+                                  searxng_url=searxng_url, brave_api_key=brave_api_key)
         if urls:
             if diag is not None:
                 diag["engine"] = eng
-                diag["engine_fallback"] = eng != engine
+                diag["engine_fallback"] = eng != first
             return urls
         reasons[eng] = why
         logger.warning("research: discovery '%s' qua %s: %s", query, eng, why)
@@ -386,8 +471,8 @@ def fetch_images(urls, http_get=None, max_workers=6, wall_seconds=2.5, max_bytes
     return out
 
 
-def acquire(query, http_get=None, limit=8, wall_seconds=6.0, engine="ddg",
-            browser_search=None, extra_queries=()):
+def acquire(query, http_get=None, limit=8, wall_seconds=6.0, engine="searxng",
+            browser_search=None, extra_queries=(), searxng_url=None, brave_api_key=None):
     """TÌM -> TẢI SONG SONG -> HAI CỔNG. Trả (danh sách nguồn qua cổng, chẩn đoán).
 
     Mỗi nguồn: {url, domain, body_html, body_how, ms}. Chẩn đoán ghi rõ trang nào bị
@@ -406,7 +491,8 @@ def acquire(query, http_get=None, limit=8, wall_seconds=6.0, engine="ddg",
     for q in [query] + [x for x in (extra_queries or []) if x and x != query]:
         qdiag = {}
         got = discover(q, http_get=http_get, engine=engine, limit=limit, diag=qdiag,
-                       browser_search=browser_search)
+                       browser_search=browser_search,
+                       searxng_url=searxng_url, brave_api_key=brave_api_key)
         before = len(one_per_domain(pool))
         pool.extend(got)
         after = len(one_per_domain(pool))

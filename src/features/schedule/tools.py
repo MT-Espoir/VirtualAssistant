@@ -5,17 +5,22 @@ Chuyển nguyên khối từ `agent/tools.py` (2026-08-25); thân hàm KHÔNG s�
 dòng nào. `register(reg, ctx)` chỉ là lớp bọc mỏng lấy dependency từ ctx.
 """
 
-from agent.tools import Tool, ToolRegistry
+from agent.results import ActionResult
+from agent.tools import Tool, ToolRegistry, is_current_turn_tainted, make_frozen_intent
 from datetime import datetime, timedelta
 from scheduler.alice_bridge import (
     ScheduleHudController,
+    SchedulerTurnGuard,
     cancel_core_reminder,
+    enrich_smart_schedule_args_from_text,
     format_confirm_phrase,
     list_core_reminders,
+    record_turn_allowed_times,
     run_smart_schedule,
     schedule_core_reminder,
     smart_schedule_needs_confirm,
 )
+from scheduler.conflicts import collect_nearby_events, format_nearby_confirm_warning
 from scheduler.service import SchedulerService
 from utils.text_norm import strip_accents
 import re
@@ -25,12 +30,13 @@ def register(reg, ctx):
     """Đăng ký tool của feature `schedule` theo đúng thứ tự đăng ký."""
     core = ctx.scheduler_core if isinstance(ctx.scheduler_core, SchedulerService) else None
     hud = ctx.schedule_hud if isinstance(ctx.schedule_hud, ScheduleHudController) else None
-    if ctx.scheduler is None and core is None:
+    if core is None:
         return
-    _register_schedule_tools(reg, ctx.scheduler, core=core, hud=hud)
+    reg.set_turn_guard(SchedulerTurnGuard())
+    _register_schedule_tools(reg, core, hud=hud, mcp=ctx.mcp)
 
 
-def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
+def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None, mcp=None):
     def reject_care_policy_collision(command=None, **_):
         value = strip_accents(str(command or "").lower())
         late_terms = ("nhac khuya", "nhat khuya", "thuc khuya", "late night")
@@ -45,58 +51,75 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
         fire = _parse_fire_time(delay_minutes=delay_minutes, at=at)
         if fire is None:
             return "Cần cho biết thời điểm: delay_minutes (số phút nữa) hoặc at (HH:MM)."
-        if core is not None:
-            out = schedule_core_reminder(core, message, fire)
-            if hud is not None:
-                hud.refresh_if_open()
-            return out
-        task = scheduler.add(message, fire)
-        return (f"Đã đặt nhắc lúc {fire.strftime('%H:%M %d/%m')}: "
-                f"\"{message}\" (mã {task['id']}).")
-
-    def list_reminders():
-        if core is not None:
-            out = list_core_reminders(core, legacy_scheduler=scheduler)
-            if hud is not None:
-                hud.open_hud(view="today")
-            return out
-        tasks = scheduler.list()
-        if not tasks:
-            return "Hiện không có lịch nhắc nào."
-        lines = []
-        for t in tasks:
-            when = datetime.fromisoformat(t["fire_at"]).strftime("%H:%M %d/%m")
-            lines.append(f"- [{t['id']}] {when}: {t['message']}")
-        return "Các lịch nhắc:\n" + "\n".join(lines)
-
-    def cancel_reminder(task_id):
-        if core is not None:
-            out = cancel_core_reminder(core, task_id, legacy_scheduler=scheduler)
-            if hud is not None:
-                hud.refresh_if_open()
-            return out
-        return ("Đã hủy lịch nhắc." if scheduler.cancel(task_id)
-                else f"Không tìm thấy lịch nhắc mã '{task_id}'.")
-
-    def schedule_action(command, delay_minutes=None, at=None):
-        if scheduler is None:
-            return "Bộ hẹn lệnh chưa sẵn sàng."
-        fire = _parse_fire_time(delay_minutes=delay_minutes, at=at)
-        if fire is None:
-            return "Cần cho biết thời điểm: delay_minutes (số phút nữa) hoặc at (HH:MM)."
-        scheduler.add(command, fire, kind="do")
+        out = schedule_core_reminder(core, message, fire)
         if hud is not None:
             hud.refresh_if_open()
-        return f"Được, tôi sẽ tự làm giúp bạn lúc {fire.strftime('%H:%M %d/%m')}: {command}."
+        return out
+
+    def list_reminders():
+        out = list_core_reminders(core)
+        record_turn_allowed_times(out)
+        if hud is not None:
+            hud.open_hud(view="today")
+        return out
+
+    def cancel_reminder(task_id):
+        out = cancel_core_reminder(core, task_id)
+        if hud is not None:
+            hud.refresh_if_open()
+        return out
+
+    def _freeze_command(command):
+        from features.fast import match_registered_command
+        hit = match_registered_command(str(command or ""), reg)
+        return make_frozen_intent(hit[0], hit[1]) if hit is not None else None
+
+    def _prepare_action_confirm(command=None, **kwargs):
+        args = dict(kwargs, command=command)
+        frozen = _freeze_command(command)
+        if frozen is not None:
+            args["_frozen_intent"] = frozen
+        return {"arguments": args, "phrase": f"hẹn tự làm: {command}"}
+
+    def schedule_action(command, delay_minutes=None, at=None, delay_seconds=None, _frozen_intent=None):
+        fire = _parse_fire_time(delay_minutes=delay_minutes, at=at,
+                               delay_seconds=delay_seconds)
+        if fire is None:
+            return "Cần cho biết thời điểm: delay_seconds, delay_minutes hoặc at (HH:MM)."
+        frozen = _frozen_intent if _frozen_intent is not None else _freeze_command(command)
+        core.schedule_action(
+            command,
+            fire,
+            tainted_at_schedule=is_current_turn_tainted(),
+            frozen_intent=frozen,
+            actor="llm",
+        )
+        if hud is not None:
+            hud.refresh_if_open()
+        fmt = ("%H:%M:%S %d/%m"
+               if delay_seconds is not None or fire - datetime.now() < timedelta(minutes=2)
+               else "%H:%M %d/%m")
+        return f"Được, tôi sẽ tự làm giúp bạn lúc {fire.strftime(fmt)}: {command}."
 
     def smart_schedule(**kwargs):
-        out = run_smart_schedule(core, kwargs)
+        out = run_smart_schedule(core, kwargs, mcp=mcp)
+        intent_name = (kwargs or {}).get("intent")
         if hud is not None:
-            intent_name = (kwargs or {}).get("intent")
             if intent_name == "list_schedule":
                 hud.open_hud(view="upcoming" if kwargs.get("date") is None else "today")
             else:
                 hud.refresh_if_open()
+        if intent_name in ("query_free_slots", "list_schedule"):
+            nearby, extra_times, has_untrusted = collect_nearby_events(core, kwargs, mcp=mcp, window_min=60)
+            record_turn_allowed_times(out)
+            if extra_times:
+                record_turn_allowed_times(" ".join(extra_times))
+            if nearby:
+                return ActionResult(
+                    out, name="smart_schedule", status="verified", reason="ok", layer="local",
+                    llm_context=({"kind": "nearby_events", "items": nearby},),
+                    has_untrusted_context=has_untrusted,
+                )
         return out
 
     reg.register(Tool(
@@ -116,11 +139,12 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
 
     reg.register(Tool(
         name="schedule_action",
-        description="Hẹn TỰ LÀM một lệnh vào giờ sau. Dùng delay_minutes hoặc at.",
+        description="Hẹn TỰ LÀM một lệnh sau delay_seconds/delay_minutes hoặc lúc at.",
         input_schema={
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Lệnh thực thi, vd 'mở youtube'"},
+                "delay_seconds": {"type": "number", "description": "Số giây nữa"},
                 "delay_minutes": {"type": "number", "description": "Số phút nữa"},
                 "at": {"type": "string", "description": "Giờ HH:MM"},
             },
@@ -132,6 +156,7 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
         # (prompt injection) tồn tại quá lượt hiện tại mà không cần đụng tới trí nhớ.
         destructive=True,
         confirm_message=lambda command=None, **_: f"hẹn tự làm: {command}",
+        prepare_confirmation=_prepare_action_confirm,
         cam=reject_care_policy_collision,
     ))
 
@@ -191,7 +216,14 @@ def _register_schedule_tools(reg: ToolRegistry, scheduler, core=None, hud=None):
         },
         handler=smart_schedule,
         destructive=lambda **kw: smart_schedule_needs_confirm(core, kw),
-        confirm_message=lambda **kw: format_confirm_phrase(core, kw),
+        confirm_message=lambda **kw: (
+            format_confirm_phrase(core, kw) + format_nearby_confirm_warning(core, kw, mcp=mcp)
+        ),
+        normalize_args=lambda a, ut=None: (lambda d: (
+            enrich_smart_schedule_args_from_text(d, ut),
+            record_turn_allowed_times(ut) if isinstance(ut, str) and ut else None,
+            d,
+        )[2])(dict(a or {})),
     ))
 
 
@@ -214,15 +246,26 @@ def _relative_from_text(text, now):
     return now + timedelta(minutes=n)          # mặc định coi là phút
 
 
-def _parse_fire_time(delay_minutes=None, at=None, now=None):
+def _parse_fire_time(delay_minutes=None, at=None, now=None, delay_seconds=None):
     """Tính thời điểm nhắc — CHỊU LỖI với tham số lộn xộn do model sinh ra.
 
-    delay_minutes: số hoặc chuỗi có số ('5', '5 phút'). at: ISO, 'HH:MM', hoặc cả cụm
-    tương đối lọt vào đây ('sau 5 phút', '2 tiếng'). Trả datetime, hoặc None.
+    delay_seconds / delay_minutes: số hoặc chuỗi có số ('5', '5 phút'). at: ISO, 'HH:MM',
+    hoặc cả cụm tương đối lọt vào đây ('sau 5 phút', '2 tiếng'). Trả datetime, hoặc None.
     """
     now = now or datetime.now()
 
+    if delay_seconds is not None:
+        n = _first_number(delay_seconds)
+        if n is not None:
+            return now + timedelta(seconds=n)
+
     if delay_minutes is not None:
+        if isinstance(delay_minutes, str):
+            low = strip_accents(delay_minutes.lower())
+            if "giay" in low or "sec" in low:
+                rel = _relative_from_text(delay_minutes, now)
+                if rel is not None:
+                    return rel
         n = _first_number(delay_minutes)
         if n is not None:
             return now + timedelta(minutes=n)

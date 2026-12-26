@@ -68,6 +68,9 @@ packaging/iot/mosquitto/
 packaging/iot/runtime/
 packaging/iot/python-deps/
 
+# Local SearXNG runtime config & generated secret_key
+packaging/searxng/searxng/
+
 # Personal system controls and locally rendered panel previews
 data/control-settings.json
 data/control-settings.lock

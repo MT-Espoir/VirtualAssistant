@@ -79,9 +79,10 @@ def _read_battery():
 
 class ProactiveMonitor:
     def __init__(self, on_brief, on_battery, brief_time=(7, 0),
-                 battery_threshold=20, poll_interval=60):
+                 battery_threshold=20, poll_interval=60, on_idle_tick=None):
         self.on_brief = on_brief
         self.on_battery = on_battery
+        self.on_idle_tick = on_idle_tick
         self.brief_time = brief_time
         self.battery_threshold = battery_threshold
         self.poll_interval = poll_interval
@@ -107,6 +108,11 @@ class ProactiveMonitor:
                     self.on_battery(pct)
             except Exception as ex:                 # callback lỗi không được làm chết vòng nền
                 logger.error("Lỗi khi chủ động '%s': %s", e, ex)
+        if self.on_idle_tick is not None:
+            try:
+                self.on_idle_tick()
+            except Exception as ex:
+                logger.error("Lỗi khi chạy tác vụ nền opt-in: %s", ex)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -124,3 +130,25 @@ class ProactiveMonitor:
                 self._tick()
             except Exception as e:
                 logger.error("Lỗi vòng chủ động: %s", e)
+
+
+def compose_morning_brief(profile, scheduler_core=None, default_location=None, log=None):
+    """Soạn nội dung bản tin sáng: chào + thời tiết + việc hôm nay. (Không qua agent/LLM.)"""
+    parts = ["Chào buổi sáng!"]
+    try:
+        loc = (profile.get_default_location() if profile else None) or default_location
+        from actions.weather import get_weather
+        parts.append(get_weather(loc))
+    except Exception as exc:
+        if log is not None:
+            log.warning("Bản tin sáng: không lấy được thời tiết: %s", exc)
+    task_titles = (
+        [it.title for it in scheduler_core.list_items(kind="TASK")
+         if it.status in ("UNSCHEDULED", "SCHEDULED")]
+        if scheduler_core is not None and hasattr(scheduler_core, "list_items") else []
+    )
+    if task_titles:
+        parts.append(f"Hôm nay bạn có {len(task_titles)} việc cần làm: " + "; ".join(task_titles) + ".")
+    else:
+        parts.append("Hôm nay bạn chưa có việc nào cần làm.")
+    return " ".join(parts)

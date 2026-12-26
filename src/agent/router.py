@@ -13,9 +13,9 @@ KHÔNG bị "hijack" như fast-path. Không rõ case / lỗi -> dùng full tool 
 gọi được tool nữa, nên GIỮ NGUYÊN lượt LLM phân loại.)
 """
 
-from features.contract import GENERAL_CASE as GENERAL
-from llm import prompts
-from llm.client import Message
+from utils.text_norm import GENERAL_CASE as GENERAL
+import llm.prompts as prompts
+from llm.gateway import Message, call_llm
 from utils.logger import get_logger
 from utils.text_norm import norm
 
@@ -35,7 +35,7 @@ def case_tools_from(report):
 
 
 class Router:
-    def __init__(self, llm, case_tools, data, mcp_prefix=None):
+    def __init__(self, llm, case_tools, data, mcp_prefix=None, companions=None):
         self.llm = llm
         # CẢ HAI đều bắt buộc, và cả hai đều suy ra từ feature đã nạp — dùng
         # `Router.from_report(...)`. Không còn hằng số mặc định nào để rơi về, vì "mặc
@@ -43,6 +43,7 @@ class Router:
         self.case_tools = case_tools
         self.data = data
         self.mcp_prefix = mcp_prefix or ""      # tiền tố tên tool MCP để thu hẹp case 'pim'
+        self.companions = dict(companions or {})
         # Case của lượt gần nhất. Nhật ký kết quả đọc qua `getattr(surface, "last_case")`,
         # nên bề mặt không phân loại (AllTools) đơn giản là không có thuộc tính này —
         # không phải cài đặt nào cũng có case, và hợp đồng bề mặt không đòi.
@@ -51,7 +52,13 @@ class Router:
     @classmethod
     def from_report(cls, llm, report, mcp_prefix=None):
         """Dựng router từ `LoadReport` — đường dùng thật, mọi thứ đến từ feature đã nạp."""
-        return cls(llm, case_tools_from(report), prompts.load(report), mcp_prefix=mcp_prefix)
+        return cls(
+            llm,
+            case_tools_from(report),
+            prompts.load(report),
+            mcp_prefix=mcp_prefix,
+            companions=report.case_companions(),
+        )
 
     def classify(self, text):
         """Một lượt LLM -> tên case. Lỗi/không nhận ra -> 'general'."""
@@ -59,8 +66,10 @@ class Router:
         if not router_prompt:
             return GENERAL
         try:
-            turn = self.llm.generate(system=router_prompt,
-                                     messages=[Message(role="user", text=text)], tools=[])
+            turn = call_llm(
+                self.llm, lane="interactive", system=router_prompt,
+                messages=[Message(role="user", text=text)], tools=[],
+            )
         except Exception as e:
             logger.warning("Router phân loại lỗi: %s — dùng 'general'.", e)
             return GENERAL
@@ -95,13 +104,15 @@ class Router:
 
         specs = registry.specs()
         names = self.case_tools.get(case)
-        if case == "pim":                          # tool MCP (theo tiền tố) + tool danh bạ cục bộ
-            extra = names or []
+        extra_companions = set(self.companions.get(case) or ())
+        if case == "pim":                          # tool MCP (theo tiền tố) + tool danh bạ + lịch nội bộ
+            extra = set(names or ()) | extra_companions
             narrowed = [s for s in specs
                         if (self.mcp_prefix and s["name"].startswith(self.mcp_prefix))
                         or s["name"] in extra]
         elif names:
-            narrowed = [s for s in specs if s["name"] in names]
+            allowed = set(names) | extra_companions
+            narrowed = [s for s in specs if s["name"] in allowed]
         else:
             narrowed = []
         if narrowed:                               # có tool khớp -> thu hẹp; không -> giữ full

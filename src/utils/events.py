@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from utils.debug import safe_debug_value
+from utils.debug import _MAX_TEXT, safe_debug_value
+from utils.reasoning_config import reasoning_config
 
 
 @dataclass
@@ -33,16 +34,18 @@ class AssistantEvent:
     activity: Optional[dict] = None  # aggregate read-only -> Activity Insights panel
     control: Optional[dict] = None   # main HUD system controls, separate from debug
     schedule_hud: Optional[dict] = None  # Lịch trình / Timeline / Tasklist HUD
+    proposal: Optional[dict] = None  # R4 background proposal preview card ({} = đóng)
+    hub: Optional[dict] = None       # Universal Hub full snapshot ({items: []} = đóng)
 
 
 class AssistantBus:
     def __init__(self):
-        self._q = queue.Queue()
+        self._q = queue.Queue(maxsize=512)
         # Tách khỏi queue chức năng: bật debug không được làm đổi thứ tự/số lượng event
         # mà avatar, test hoặc consumer nghiệp vụ vốn đang nhận.
-        self._debug_q = deque()
-        self._debug_lock = threading.Lock()
         self._debug_capacity = 1024
+        self._debug_q = deque(maxlen=self._debug_capacity)
+        self._debug_lock = threading.Lock()
         self._debug_dropped = 0
         self._debug_active = threading.Event()
         self._debug_active.set()
@@ -52,6 +55,19 @@ class AssistantBus:
         # "phóng to nó lên". Không lưu hội thoại ở đây, chỉ lưu đích thao tác gần nhất.
         self._ui_context_lock = threading.Lock()
         self._ui_target = "avatar"
+
+    def _put(self, event):
+        try:
+            self._q.put_nowait(event)
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(event)
+            except queue.Full:
+                pass
 
     def set_ui_target(self, target):
         """Cập nhật bề mặt đang được nói tới; an toàn khi gọi từ worker hoặc Tk thread."""
@@ -65,7 +81,7 @@ class AssistantBus:
             return self._ui_target
 
     def emit(self, state=None, emotion=None, text=None, proactive=False):
-        self._q.put(AssistantEvent(state=state, emotion=emotion, text=text))
+        self._put(AssistantEvent(state=state, emotion=emotion, text=text))
         if state is not None and not proactive:
             with self._listeners_lock:
                 listeners = tuple(self._state_listeners)
@@ -86,33 +102,47 @@ class AssistantBus:
             self._state_listeners.append(callback)
 
     def emit_care(self, action, token):
-        self._q.put(AssistantEvent(care={"action": action, "token": token}))
+        self._put(AssistantEvent(care={"action": action, "token": token}))
 
     def emit_care_style(self, snapshot):
         """Gửi bản sao preference SALM; producer nền không chia sẻ dict với Tk."""
         if snapshot:
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(care_style=dict(snapshot or {})))
+        self._put(AssistantEvent(care_style=dict(snapshot or {})))
 
     def emit_activity(self, snapshot):
         """Gửi aggregate SALM sang UI, không chia sẻ cấu trúc lồng nhau giữa threads."""
         if snapshot:
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(activity=deepcopy(snapshot or {})))
+        self._put(AssistantEvent(activity=deepcopy(snapshot or {})))
 
     def emit_control(self, action):
         if action not in ("show", "hide"):
             raise ValueError("invalid control panel action")
         if action == "show":
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(control={"action": action}))
+        self._put(AssistantEvent(control={"action": action}))
 
     def emit_schedule_hud(self, payload):
         """Gửi snapshot HUD lịch trình/timeline/tasklist sang main thread Tk; {} = ẩn."""
         data = deepcopy(dict(payload)) if payload else {}
         if data and data.get("action") != "hide":
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(schedule_hud=data))
+        self._put(AssistantEvent(schedule_hud=data))
+
+    def emit_proposal(self, payload):
+        """Gửi thẻ xem trước đề xuất nền (gắn proposal_id) sang main thread Tk; {} = đóng."""
+        data = deepcopy(dict(payload)) if payload else {}
+        if data:
+            self.set_ui_target("hud")
+        self._put(AssistantEvent(proposal=data))
+
+    def emit_hub(self, snapshot):
+        """Gửi full snapshot Universal Hub sang main thread Tk; items rỗng = đóng."""
+        data = deepcopy(dict(snapshot)) if snapshot else {"items": []}
+        if data.get("items"):
+            self.set_ui_target("hud")
+        self._put(AssistantEvent(hub=data))
 
     def set_debug_enabled(self, enabled):
         """Stop formatting and retaining diagnostics outside a debug session."""
@@ -136,12 +166,14 @@ class AssistantBus:
         # tool, đối số, kết quả, lời model/Alice). Chỉ che khóa secret và đặt trần độ
         # dài. Dữ liệu ở đây chỉ chảy MỘT CHIỀU tới panel: không code, AI hay database
         # nào được đọc lại `_debug_q` (khóa bằng test). Log file vẫn chỉ ghi metadata.
+        is_reasoning = isinstance(data, dict) and data.get("event_code") == "reasoning"
+        text_limit = reasoning_config.debug_reasoning_max_text if is_reasoning else _MAX_TEXT
         event = {
             "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "category": str(category or "system").strip().lower(),
             "level": str(level or "INFO").strip().upper(),
-            "message": safe_debug_value(str(message or "")),
-            "data": safe_debug_value(data or {}),
+            "message": safe_debug_value(str(message or ""), max_text=text_limit),
+            "data": safe_debug_value(data or {}, max_text=text_limit),
             "thread": "worker" if threading.current_thread() is not threading.main_thread() else "main",
         }
         with self._debug_lock:
@@ -172,7 +204,7 @@ class AssistantBus:
     def emit_ui(self, **ui):
         """Gửi lệnh UI tới main thread; thiếu ``target`` giữ tương thích với avatar."""
         self.set_ui_target(ui.get("target") or "avatar")
-        self._q.put(AssistantEvent(ui=ui))
+        self._put(AssistantEvent(ui=ui))
 
     def emit_hud_scale(self, scale=None, scale_delta=None, source=None):
         """API nguồn-độc-lập cho zoom HUD liên tục.
@@ -189,7 +221,7 @@ class AssistantBus:
             payload["source"] = str(source)
         if len(payload) > 1:
             self.set_ui_target("hud")
-            self._q.put(AssistantEvent(ui=payload))
+            self._put(AssistantEvent(ui=payload))
 
     def emit_places(self, rows, need=None):
         """Gửi danh sách địa điểm cho panel kết quả.
@@ -200,7 +232,7 @@ class AssistantBus:
         rows = list(rows or [])
         if rows:
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(places={"rows": rows, "need": need}))
+        self._put(AssistantEvent(places={"rows": rows, "need": need}))
 
     def emit_draft(self, draft):
         """Gửi bản nháp email cho panel xem-trước. `None`/rỗng = ĐÓNG panel.
@@ -211,7 +243,7 @@ class AssistantBus:
         """
         if draft:
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(draft=dict(draft) if draft else {}))
+        self._put(AssistantEvent(draft=dict(draft) if draft else {}))
 
     def emit_mail(self, mail):
         """Gửi một lá thư ĐẾN cho panel xem. `None`/rỗng = ĐÓNG panel.
@@ -222,7 +254,7 @@ class AssistantBus:
         """
         if mail:
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(mail=dict(mail) if mail else {}))
+        self._put(AssistantEvent(mail=dict(mail) if mail else {}))
 
     def emit_mail_list(self, rows, q=None):
         """Gửi DANH SÁCH thư tìm được cho panel. Danh sách rỗng = ẩn panel.
@@ -233,7 +265,7 @@ class AssistantBus:
         rows = list(rows or [])
         if rows:
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(mails={"rows": rows, "q": q}))
+        self._put(AssistantEvent(mails={"rows": rows, "q": q}))
 
     def emit_system(self, kind, rows, **context):
         """Gửi snapshot quản trị máy cho HUD; danh sách rỗng = ẩn panel.
@@ -245,7 +277,7 @@ class AssistantBus:
                        rows=[dict(row) for row in (rows or [])])
         if payload["rows"]:
             self.set_ui_target("hud")
-        self._q.put(AssistantEvent(system=payload))
+        self._put(AssistantEvent(system=payload))
 
     def drain(self):
         """Lấy hết event đang chờ (không chặn)."""

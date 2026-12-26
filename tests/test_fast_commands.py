@@ -346,3 +346,122 @@ def test_am_luong_may_va_am_luong_trinh_phat_tach_dung_feature():
     assert match_fast_command("âm lượng 50") == ("set_volume", {"level": 50})
     assert match_fast_command("âm lượng video 50") == (
         "browser_media_control", {"action": "set_volume", "value": 50})
+
+
+# --------------------------- chống cướp câu ghép / câu hỏi --------------------------- #
+
+def test_compound_or_descriptive_sentences_not_hijacked_by_matchers():
+    for text in (
+        "Tìm quán cà phê Phong Cách Vintage nhiều cây và phóng to bản thông tin",
+        "Tìm quán cà phê có không gian to hơn quán cũ",
+        "Giải thích nút phóng to bảng thông tin dùng để làm gì?",
+        "Đừng phóng to bảng thông tin",
+        "Làm sao để chụp màn hình trên Windows?",
+        "Tìm quán cà phê ngồi thoải mái hơn",
+    ):
+        assert match_hud_command(text, contextual_target=True) is None, text
+        assert match_avatar_command(text) is None, text
+        assert match_fast_command(text) is None, text
+        assert match_persona_command(text) is None, text
+
+
+def test_dispatch_runs_both_ui_fast_path_and_llm_on_compound_request():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import app
+    from utils.events import AssistantBus
+
+    agent = MagicMock()
+    agent.registry.has.return_value = False
+    agent.run.return_value = SimpleNamespace(
+        text="Đã tìm thấy 3 quán cà phê vintage.", emotion="neutral", task=None
+    )
+    bus = AssistantBus()
+
+    text, emo, _ = app._dispatch(
+        agent,
+        "Tìm quán cà phê Phong Cách Vintage nhiều cây và phóng to bản thông tin",
+        bus,
+        fast_match=match_fast_command,
+    )
+    events = bus.drain()
+    assert any(e.ui == {"target": "hud", "scale_delta": 0.10} for e in events)
+    agent.run.assert_called_once_with(
+        "Tìm quán cà phê Phong Cách Vintage nhiều cây", parent_task_id=None
+    )
+    assert "Đã phóng to bảng thông tin." in text
+    assert "Đã tìm thấy 3 quán cà phê vintage." in text
+    assert emo == "neutral"
+
+
+def test_dispatch_runs_both_tool_fast_path_and_llm_on_compound_request():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import app
+    from agent.results import ActionResult
+    from utils.events import AssistantBus
+
+    agent = MagicMock()
+    agent.registry.has.side_effect = lambda name: name == "take_screenshot"
+    agent.registry.run_result.return_value = ActionResult(
+        "Đã chụp màn hình.", name="take_screenshot", status="verified", reason="ok", layer="local"
+    )
+    agent.run.return_value = SimpleNamespace(
+        text="Thời tiết hôm nay nắng.", emotion="neutral", task=None
+    )
+    bus = AssistantBus()
+
+    text, _, _ = app._dispatch(
+        agent,
+        "Kiểm tra thời tiết hôm nay rồi chụp màn hình",
+        bus,
+        fast_match=match_fast_command,
+    )
+    agent.registry.run_result.assert_called_once_with("take_screenshot", {})
+    agent.run.assert_called_once_with("Kiểm tra thời tiết hôm nay", parent_task_id=None)
+    assert "Đã chụp màn hình." in text
+    assert "Thời tiết hôm nay nắng." in text
+
+
+def test_dispatch_keeps_non_command_conjunction_intact_for_llm():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import app
+    from utils.events import AssistantBus
+
+    for phrase in (
+        "Tìm quán cà phê Sách Và Cây",
+        "Tìm quán cà phê rộng và to hơn",
+    ):
+        agent = MagicMock()
+        agent.registry.has.return_value = False
+        agent.run.return_value = SimpleNamespace(text="OK", emotion="neutral", task=None)
+        bus = AssistantBus()
+
+        app._dispatch(agent, phrase, bus, fast_match=match_fast_command)
+        agent.run.assert_called_once_with(phrase, parent_task_id=None)
+        assert all(e.ui is None for e in bus.drain())
+
+
+def test_dispatch_runs_multiple_fast_commands_without_llm():
+    from unittest.mock import MagicMock
+    import app
+    from agent.results import ActionResult
+    from utils.events import AssistantBus
+
+    agent = MagicMock()
+    agent.registry.has.side_effect = lambda name: name == "set_volume"
+    agent.registry.run_result.return_value = ActionResult(
+        "Đã tăng âm lượng.", name="set_volume", status="verified", reason="ok", layer="local"
+    )
+    bus = AssistantBus()
+
+    text, _, _ = app._dispatch(
+        agent,
+        "Tăng âm lượng và phóng to bảng thông tin",
+        bus,
+        fast_match=match_fast_command,
+    )
+    agent.run.assert_not_called()
+    assert "Đã tăng âm lượng." in text
+    assert "Đã phóng to bảng thông tin." in text

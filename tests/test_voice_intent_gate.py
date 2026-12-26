@@ -93,6 +93,36 @@ def test_late_model_result_for_risky_voice_command_is_asked_again(monkeypatch):
     assert calls == [1]
 
 
+def test_late_model_does_not_gate_clean_exfil_search_tool(monkeypatch):
+    import agent.agent as agent_module
+    monkeypatch.setattr(agent_module.config, "VOICE_DEADLINE_SECONDS", 0.05)
+    calls = []
+    reg = ToolRegistry()
+    reg.register(Tool("research_places", "tìm địa điểm",
+                      {"type": "object", "properties": {"need": {"type": "string"}}},
+                      lambda need=None: calls.append(need) or "Đã tìm thấy.",
+                      exfil=True, speakable=True,
+                      confirm_message=lambda need=None, **_: f"tìm trên mạng về '{need}'"))
+    turns = [AssistantTurn(tool_calls=[ToolCall("c", "research_places", {"need": "cà phê"})]),
+             AssistantTurn(text="Xong.")]
+    slow = SimpleNamespace(generate=lambda **_: (time.sleep(0.1), turns.pop(0))[1])
+    reply = Agent(slow, reg).run(_voice("tìm quán cà phê nhiều cây", 0.95))
+    assert calls == ["cà phê"]
+    assert "xử lý hơi lâu" not in reply.text
+
+
+def test_unsure_voice_still_gates_exfil_with_natural_phrase():
+    reg = ToolRegistry()
+    reg.register(Tool("research_places", "tìm địa điểm",
+                      {"type": "object", "properties": {"need": {"type": "string"}}},
+                      lambda need=None: "ok", exfil=True,
+                      confirm_message=lambda need=None, **_: f"tìm trên mạng về '{need}'"))
+    gate = reg.gate("research_places", {"need": "cà phê nhiều cây"},
+                    user_text=_voice("tìm cà phê nhiều cây", 0.5), voice_late=True)
+    assert gate["voice"] == "unsure"
+    assert gate["phrase"] == "tìm trên mạng về 'cà phê nhiều cây'"
+
+
 def test_model_over_turn_cap_is_abandoned_and_capped(monkeypatch):
     import agent.agent as agent_module
     monkeypatch.setattr(agent_module.config, "LLM_TURN_CAP_SECONDS", 0.05)
@@ -106,6 +136,107 @@ def test_model_over_turn_cap_is_abandoned_and_capped(monkeypatch):
     assert third.text == agent_module._SLOW_TEXT and time.monotonic() - started < 0.04
     time.sleep(0.5)
     assert calls == []                                # kết quả muộn không bao giờ chạy tool
+
+
+def test_post_tool_timeout_returns_clean_speakable_output(monkeypatch):
+    """Tool speakable + untrusted đã xong nhưng LLM vòng 2 quá trần -> đọc thẳng render sạch."""
+    import agent.agent as agent_module
+    monkeypatch.setattr(agent_module.config, "LLM_TURN_CAP_SECONDS", 0.05)
+
+    class _SlowOnSynthesisLLM:
+        def __init__(self):
+            self.n = 0
+
+        def generate(self, **kw):
+            self.n += 1
+            if self.n == 1:
+                return AssistantTurn(
+                    text="",
+                    tool_calls=[ToolCall("c1", "research_places", {"need": "quán cà phê nhiều cây xanh"})],
+                )
+            time.sleep(0.3)
+            return AssistantTurn(text="Trả lời muộn", tool_calls=[])
+
+    expected = "Tôi đọc 7 nguồn và có 1 chỗ: 1. Tiệm Cà Phê LÁ."
+    reg = ToolRegistry()
+    reg.register(Tool(
+        "research_places", "tìm địa điểm",
+        {"type": "object", "properties": {"need": {"type": "string"}}},
+        lambda need=None: expected,
+        speakable=True,
+        untrusted_output=True,
+        evidence_policy="read",
+    ))
+
+    reply = Agent(_SlowOnSynthesisLLM(), reg).run("tìm quán cà phê nhiều cây xanh")
+    assert reply.text == expected
+    assert "DỮ LIỆU NGOÀI" not in reply.text
+    assert "[kết quả:" not in reply.text
+    time.sleep(0.35)
+
+
+def test_post_tool_timeout_after_non_speakable_action_does_not_claim_unexecuted(monkeypatch):
+    """Tool không speakable đã chạy thành công rồi LLM vòng 2 timeout -> không nói 'chưa thực hiện'."""
+    import agent.agent as agent_module
+    monkeypatch.setattr(agent_module.config, "LLM_TURN_CAP_SECONDS", 0.05)
+
+    class _SlowOnSecondTurn:
+        def __init__(self):
+            self.n = 0
+
+        def generate(self, **kw):
+            self.n += 1
+            if self.n == 1:
+                return AssistantTurn(text="", tool_calls=[ToolCall("c1", "control_ac", {})])
+            time.sleep(0.3)
+            return AssistantTurn(text="Trả lời muộn", tool_calls=[])
+
+    reg = ToolRegistry()
+    reg.register(Tool(
+        "control_ac", "điều khiển máy lạnh",
+        {"type": "object", "properties": {}},
+        lambda: '{"status": "ir_sent", "temp": 25}',
+        speakable=False,
+        evidence_policy="dispatch_only",
+    ))
+
+    reply = Agent(_SlowOnSecondTurn(), reg).run("bật máy lạnh 25 độ")
+    assert reply.text == agent_module._SLOW_AFTER_ACTION_TEXT
+    assert "chưa thực hiện" not in reply.text
+    assert '"status"' not in reply.text
+    time.sleep(0.35)
+
+
+def test_post_tool_timeout_after_failed_tool_reports_error_fallback(monkeypatch):
+    """Tool lỗi rồi LLM vòng 2 timeout -> báo fallback lỗi thay vì 'chưa thực hiện thao tác nào'."""
+    import agent.agent as agent_module
+    from agent.results import ActionResult
+    monkeypatch.setattr(agent_module.config, "LLM_TURN_CAP_SECONDS", 0.05)
+
+    class _SlowOnSecondTurn:
+        def __init__(self):
+            self.n = 0
+
+        def generate(self, **kw):
+            self.n += 1
+            if self.n == 1:
+                return AssistantTurn(text="", tool_calls=[ToolCall("c1", "research_places", {})])
+            time.sleep(0.3)
+            return AssistantTurn(text="Trả lời muộn", tool_calls=[])
+
+    reg = ToolRegistry()
+    reg.register(Tool(
+        "research_places", "tìm địa điểm",
+        {"type": "object", "properties": {}},
+        lambda: ActionResult("Không tìm thấy nguồn nào.", name="research_places",
+                             status="failed", reason="remote_error", layer="provider"),
+        speakable=True,
+        evidence_policy="read",
+    ))
+
+    reply = Agent(_SlowOnSecondTurn(), reg).run("tìm quán cà phê")
+    assert reply.text == agent_module._SLOW_AFTER_ERROR_TEXT
+    time.sleep(0.35)
 
 
 # --------------------------- hạn lời hỏi xác nhận --------------------------- #

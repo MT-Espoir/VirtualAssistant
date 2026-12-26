@@ -15,6 +15,14 @@ class FramePacket:
     pixels: object
 
 
+@dataclass(frozen=True)
+class DetectionPacket:
+    packet: FramePacket
+    rows: object
+    provider: str
+    inferred_monotonic: float
+
+
 class LatestFrame:
     """One slot; a slow consumer skips old frames instead of growing a queue."""
 
@@ -38,6 +46,33 @@ class LatestFrame:
                 lambda: self._packet is not None and self._packet.sequence != sequence,
                 timeout=timeout)
             return self._packet if self._packet and self._packet.sequence != sequence else None
+
+
+class LatestDetection:
+    """One slot sharing the latest presence YuNet rows with face/emotion consumers."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._detection = None
+
+    def publish(self, detection):
+        with self._condition:
+            self._detection = detection
+            self._condition.notify_all()
+
+    def clear(self):
+        with self._condition:
+            self._detection = None
+            self._condition.notify_all()
+
+    def wait_next(self, sequence, timeout=0.5):
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._detection is not None and self._detection.packet.sequence != sequence,
+                timeout=timeout)
+            return (self._detection
+                    if self._detection and self._detection.packet.sequence != sequence
+                    else None)
 
 
 def utc_now():

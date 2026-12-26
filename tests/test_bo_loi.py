@@ -84,7 +84,7 @@ def test_bo_loi_phu_moi_nhom_hay_dung():
     # "tìm số", "xem thống kê 7 ngày"), tức câu dài và rõ nhóm. Activity Insights còn
     # là panel truy vấn không thường xuyên; mở nhóm thêm một vòng rẻ hơn cõng spec mỗi lượt.
     # IoT and camera controls have direct voice paths; their specs need not grow CORE.
-    assert vang == {"profile", "pim", "activity", "iot", "camera"}, \
+    assert vang == {"profile", "pim", "activity", "iot", "camera", "files", "watch"}, \
         f"nhóm vắng mặt trong lõi: {sorted(vang)}"
 
 

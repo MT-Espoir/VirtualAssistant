@@ -10,10 +10,12 @@ Phần LOGIC bridge (đăng ký MCP tool vào registry, heuristic destructive) t
 """
 
 import asyncio
+import re
 import threading
 
 from agent.results import RemoteError
 from utils.logger import get_logger
+from utils.reasoning_config import effective_tool_timeout
 
 logger = get_logger(__name__)
 
@@ -48,6 +50,23 @@ def is_destructive_tool(name, keywords=DEFAULT_DESTRUCTIVE_KEYWORDS):
     return any(k in low for k in keywords)
 
 
+_PYDANTIC_FIELD_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\n|\r\n)"
+    r"\s*(?:Missing required argument|Field required|Input should be\b)",
+    re.M,
+)
+
+
+def _clean_mcp_error_text(text):
+    """Rút gọn lỗi Pydantic/FastMCP thô (chứa input_value/URL) cho Agent và TTS."""
+    if not text or "validation error for call[" not in text:
+        return text
+    fields = list(dict.fromkeys(_PYDANTIC_FIELD_RE.findall(text)))
+    if fields:
+        return f"Thiếu hoặc sai tham số bắt buộc: {', '.join(fields)}."
+    return "Tham số gọi công cụ chưa hợp lệ."
+
+
 def _extract_text(result):
     """Gộp phần text trong kết quả call_tool của MCP thành một chuỗi cho agent đọc lại."""
     parts = []
@@ -57,7 +76,8 @@ def _extract_text(result):
             parts.append(text)
     joined = "\n".join(parts).strip()
     if getattr(result, "isError", False):
-        return f"(MCP báo lỗi) {joined}" if joined else "(MCP báo lỗi)"
+        cleaned = _clean_mcp_error_text(joined)
+        return f"(MCP báo lỗi) {cleaned}" if cleaned else "(MCP báo lỗi)"
     return joined or "(không có nội dung trả về)"
 
 
@@ -143,7 +163,7 @@ class MCPClient:
         try:
             fut = asyncio.run_coroutine_threadsafe(
                 self._call(name, arguments or {}), self.loop)
-            return fut.result(self.timeout)
+            return fut.result(effective_tool_timeout(self.timeout))
         except MCPError:
             raise                       # đã có nghĩa rồi, đừng bọc thêm một lớp nữa
         except Exception as e:

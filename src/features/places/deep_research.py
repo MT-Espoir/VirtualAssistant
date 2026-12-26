@@ -223,7 +223,8 @@ def research(need, area=None, places=None, origin=None, http_get=None,
              min_sources=MIN_SOURCES, resolve_limit=DEFAULT_RESOLVE_LIMIT,
              fetch_limit=DEFAULT_FETCH_LIMIT, wall_seconds=DEFAULT_FETCH_WALL_S,
              fetch_photos=True, browser_search=None,
-             display_limit=DEFAULT_DISPLAY_LIMIT, cache=None):
+             display_limit=DEFAULT_DISPLAY_LIMIT, cache=None,
+             searxng_url=None, brave_api_key=None):
     """Nhu cầu -> {outcome, results, diagnostics}.
 
     Cùng hình dạng trả về với `PlacesService.find_nearby/find_place` để tầng tool và tầng
@@ -256,7 +257,8 @@ def research(need, area=None, places=None, origin=None, http_get=None,
     else:
         sources, adiag = acquire(queries[0], http_get=http_get, limit=fetch_limit,
                                  wall_seconds=wall_seconds, browser_search=browser_search,
-                                 extra_queries=queries[1:])
+                                 extra_queries=queries[1:],
+                                 searxng_url=searxng_url, brave_api_key=brave_api_key)
         diag["acquire"] = adiag
         diag["timing_ms"]["acquire"] = int((time.time() - t0) * 1000)
         by_domain = _harvest_all(sources, terms) if sources else {}

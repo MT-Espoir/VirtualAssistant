@@ -3,6 +3,7 @@
 import re
 
 from utils.text_norm import norm
+from voice.fast_commands import is_simple_fast_clause
 
 VOL_UP = ("tang", "len", "to hon", "cao hon", "to len", "to ra", "lon hon")
 VOL_DOWN = ("giam", "xuong", "nho hon", "nho di", "bot", "thap hon", "nho lai")
@@ -25,11 +26,15 @@ def match_volume(text):
         return None                     # âm lượng trình phát -> features/browser/fast.py
     num = re.search(r"\d+", t)
     if num:
-        return "set_volume", {"level": int(num.group())}
-    if any(w in t for w in VOL_UP):
-        return "set_volume", {"change": 10}
-    if any(w in t for w in VOL_DOWN):
-        return "set_volume", {"change": -10}
+        if is_simple_fast_clause(text, ("am luong", "volume")):
+            return "set_volume", {"level": int(num.group())}
+        return None
+    for words, change in ((VOL_UP, 10), (VOL_DOWN, -10)):
+        hit = [w for w in words if w in t]
+        if hit:
+            if is_simple_fast_clause(text, ("am luong", "volume", *hit)):
+                return "set_volume", {"change": change}
+            return None
     return None
 
 

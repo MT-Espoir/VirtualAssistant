@@ -309,7 +309,8 @@ class DebugPanel:
             emotion = getter() if getter is not None else {
                 "state": "disabled", "enabled": False, "error": None}
             emotion_state = {
-                "disabled": "TẮT", "loading": "ĐANG NẠP MODEL",
+                "disabled": "TẮT", "standby": "CHỜ MỞ PANEL",
+                "loading": "ĐANG NẠP MODEL",
                 "waiting_camera": "CHỜ CAMERA", "ready": "ĐANG CHẠY",
                 "paused": "CAMERA TẠM DỪNG", "unavailable": "LỖI",
                 "stale": "TRỄ MẪU",
@@ -420,7 +421,7 @@ class DebugPanel:
                 self._camera_preview.configure(image="", text="Chưa có hình webcam.")
                 self._camera_photo = None
                 self._last_preview_at = None
-            self._camera_poll_id = self.win.after(50, self._refresh_camera)
+            self._camera_poll_id = self.win.after(100, self._refresh_camera)
         except (tk.TclError, OSError, ValueError) as exc:
             if self._camera_status is not None:
                 self._camera_status.set(f"Không thể cập nhật preview: {exc}")

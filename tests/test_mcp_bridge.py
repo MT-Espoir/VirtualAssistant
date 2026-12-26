@@ -211,3 +211,30 @@ def test_extract_text_van_giu_nguyen_cach_dien_dat_loi():
     """`_extract_text` vẫn chỉ ĐỊNH DẠNG; việc quyết 'đây là lỗi' nằm ở `_call`."""
     r = SimpleNamespace(content=[SimpleNamespace(text="hết quyền")], isError=True)
     assert "(MCP báo lỗi)" in _extract_text(r)
+
+
+def test_calendar_read_tool_error_includes_fallback_hint_and_destructive_does_not():
+    from services.mcp_bridge import MCPError
+
+    class FailingMCP(FakeMCP):
+        def call_tool(self, name, arguments):
+            raise MCPError("OAuth hết hạn")
+
+    reg = registry_with(mcp=FailingMCP([_tool("gws_calendar_today"), _tool("gws_gmail_send")]))
+
+    cal_res = reg.run_result("gws_calendar_today", {})
+    assert cal_res.is_error is True
+    assert cal_res.status == "failed"
+    assert cal_res.reason == "remote_error"
+    llm_text = cal_res.for_llm()
+    assert "[Gợi ý dự phòng:" in llm_text
+    assert "smart_schedule" in llm_text
+
+    mail_res = reg.run_result("gws_gmail_send", {"to": "user-contact", "subject": "Hi", "body": "Test"}, confirmed=True)
+    assert mail_res.is_error is True
+    assert "[Gợi ý dự phòng:" not in mail_res.for_llm()
+
+    # Guard in code: even if fallback_hint is manually set on a destructive tool, never emit it
+    reg.get("gws_gmail_send").fallback_hint = "should_never_appear"
+    mail_res2 = reg.run_result("gws_gmail_send", {"to": "user-contact", "subject": "Hi", "body": "Test"}, confirmed=True)
+    assert "[Gợi ý dự phòng:" not in mail_res2.for_llm()

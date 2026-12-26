@@ -10,6 +10,8 @@ except ImportError:
     pytest = None
 
 from actions.web.web_content import html_to_text, fetch_url_text, wikipedia_summary
+from agent.results import ActionResult
+from agent.tools import Tool, ToolRegistry
 
 
 class FakeResp:
@@ -54,6 +56,19 @@ def test_fetch_handles_error():
         raise RuntimeError("timeout")
     out = fetch_url_text("https://vd.com", http_get=boom)
     assert "Không tải được" in out and "timeout" in out
+    assert isinstance(out, ActionResult)
+    assert out.is_error is True and out.status == "failed" and out.reason == "transport_error"
+
+    http_err = FakeResp(text="error")
+    http_err.status_code = 502
+    out_http = fetch_url_text("https://vd.com", http_get=lambda u: http_err)
+    assert isinstance(out_http, ActionResult)
+    assert out_http.is_error is True and out_http.reason == "remote_error"
+
+    reg = ToolRegistry()
+    reg.register(Tool("web_fetch", "", {}, lambda url: fetch_url_text(url, http_get=boom)))
+    res = reg.run_result("web_fetch", {"url": "https://vd.com"})
+    assert res.is_error is True and res.status == "failed" and res.reason == "transport_error"
 
 
 # --------------------------- wikipedia_summary --------------------------- #
@@ -68,10 +83,15 @@ def test_wikipedia_not_found():
     resp = FakeResp(data={"type": "https://mediawiki.org/wiki/HyperSwitch/errors/not_found"})
     out = wikipedia_summary("khong_ton_tai_xyz", http_get=lambda u: resp)
     assert "Không tìm thấy" in out
+    assert isinstance(out, ActionResult)
+    assert out.is_error is True and out.status == "failed" and out.reason == "target_not_found"
 
 
 def test_wikipedia_empty_topic():
-    assert "Cần cho biết" in wikipedia_summary("")
+    out = wikipedia_summary("")
+    assert "Cần cho biết" in out
+    assert isinstance(out, ActionResult)
+    assert out.is_error is True and out.reason == "invalid_arguments"
 
 
 def test_wikipedia_error():
@@ -79,6 +99,13 @@ def test_wikipedia_error():
         raise RuntimeError("mạng lỗi")
     out = wikipedia_summary("Python", http_get=boom)
     assert "Không tra cứu được" in out
+    assert isinstance(out, ActionResult)
+    assert out.is_error is True and out.status == "failed" and out.reason == "transport_error"
+
+    reg = ToolRegistry()
+    reg.register(Tool("wikipedia_lookup", "", {}, lambda topic: wikipedia_summary(topic, http_get=boom)))
+    res = reg.run_result("wikipedia_lookup", {"topic": "Python"})
+    assert res.is_error is True and res.status == "failed" and res.reason == "transport_error"
 
 
 if __name__ == "__main__":

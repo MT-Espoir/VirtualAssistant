@@ -323,3 +323,16 @@ def test_failed_custom_voice_skips_greeting_but_releases_input():
     assert synth.spoken == []
     assert completed == [True]
     assert bus.drain() == []
+
+
+def test_welcome_accepts_formal_butler_pronoun_toi():
+    assert clean_welcome_text(
+        "Kính chào cậu chủ, tôi đã hoàn tất khâu chuẩn bị và sẵn sàng phục vụ ạ.",
+        kind="startup",
+        address_form="cậu chủ",
+    )
+    assert clean_welcome_text(
+        "Mừng cậu chủ đã quay trở lại. Tôi vẫn túc trực tại đây và sẵn sàng khi cậu chủ cần ạ.",
+        kind="return",
+        address_form="cậu chủ",
+    )
