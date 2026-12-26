@@ -25,7 +25,7 @@ class NgheConfig:
     timeout_s: int = 10                # chống treo khi mạng lag
     whisper_model: str = "base"        # chỉ dùng khi engine=whisper
 
-    # Tham số thu âm (VAD dựa trên RMS, không dùng thư viện VAD ngoài)
+    # Tham số thu âm (VAD mặc định Silero ONNX; lùi về RMS nếu thiếu model)
     sample_rate: int = 16000
     channels: int = 1
     chunk_size: int = 1024
@@ -34,6 +34,26 @@ class NgheConfig:
     max_utterance_s: float = 15.0
     speech_start_timeout_s: float = 15.0
     pre_roll_s: float = 0.35
+    vad_engine: str = "silero"         # silero | rms
+    vad_threshold: float = 0.5
+    vad_model_path: str = ""
+    audio_input_source: str = "mic"    # mic | websocket
+    ws_audio_host: str = "0.0.0.0"
+    ws_audio_port: int = 8766
+    ws_audio_path: str = "/ws/audio"
+    ws_audio_token: str = ""
+    ws_audio_e2ee_key: str = ""
+    ws_audio_e2ee_version: int = 1
+    hpf_enabled: bool = True
+    hpf_cutoff_hz: float = 90.0
+    denoise_engine: str = "gtcrn"      # gtcrn | none
+    denoise_model_path: str = ""
+    denoise_for_stt: bool = True
+    speaker_verify_enabled: bool = False
+    speaker_verify_model_path: str = ""
+    speaker_voiceprint_path: str = "data/voiceprints/owner.json"
+    speaker_verify_threshold: float = 0.55
+    speaker_verify_min_speech_s: float = 0.8
 
 
 @dataclass(frozen=True)
@@ -108,6 +128,26 @@ def from_config(config) -> VoiceConfig:
             max_utterance_s=g("MAX_UTTERANCE_SECONDS", 15.0),
             speech_start_timeout_s=g("SPEECH_START_TIMEOUT_SECONDS", 15.0),
             pre_roll_s=g("SPEECH_PRE_ROLL_SECONDS", 0.35),
+            vad_engine=g("VAD_ENGINE", "silero"),
+            vad_threshold=g("VAD_THRESHOLD", 0.5),
+            vad_model_path=g("VAD_MODEL_PATH", ""),
+            audio_input_source=g("AUDIO_INPUT_SOURCE", "mic"),
+            ws_audio_host=g("WS_AUDIO_HOST", "0.0.0.0"),
+            ws_audio_port=g("WS_AUDIO_PORT", 8766),
+            ws_audio_path=g("WS_AUDIO_PATH", "/ws/audio"),
+            ws_audio_token=g("WS_AUDIO_TOKEN", ""),
+            ws_audio_e2ee_key=g("WS_AUDIO_E2EE_KEY", ""),
+            ws_audio_e2ee_version=g("WS_AUDIO_E2EE_VERSION", 1),
+            hpf_enabled=g("AUDIO_HPF_ENABLED", True),
+            hpf_cutoff_hz=g("AUDIO_HPF_CUTOFF_HZ", 90.0),
+            denoise_engine=g("DENOISE_ENGINE", "gtcrn"),
+            denoise_model_path=g("DENOISE_MODEL_PATH", ""),
+            denoise_for_stt=g("DENOISE_FOR_STT", True),
+            speaker_verify_enabled=g("SPEAKER_VERIFY_ENABLED", False),
+            speaker_verify_model_path=g("SPEAKER_VERIFY_MODEL_PATH", ""),
+            speaker_voiceprint_path=g("SPEAKER_VOICEPRINT_PATH", "data/voiceprints/owner.json"),
+            speaker_verify_threshold=g("SPEAKER_VERIFY_THRESHOLD", 0.55),
+            speaker_verify_min_speech_s=g("SPEAKER_VERIFY_MIN_SPEECH_S", 0.8),
         ),
         noi=NoiConfig(
             engine=g("TTS_ENGINE", "gtts"),
@@ -127,3 +167,31 @@ def from_config(config) -> VoiceConfig:
         wake_words=wake,
         require_wake_word=g("REQUIRE_WAKE_WORD", True),
     )
+
+
+def bind_voice_env_attrs(cfg_cls, get_str, get_int, get_float, get_bool):
+    """Gắn các biến môi trường pipeline giọng nói (VAD/WS/E2EE/HPF/GTCRN/SV) lên `Config`."""
+    specs = (
+        ("VAD_ENGINE", get_str, "silero"),
+        ("VAD_THRESHOLD", get_float, 0.5),
+        ("VAD_MODEL_PATH", get_str, ""),
+        ("AUDIO_INPUT_SOURCE", get_str, "mic"),
+        ("WS_AUDIO_HOST", get_str, "0.0.0.0"),
+        ("WS_AUDIO_PORT", get_int, 8766),
+        ("WS_AUDIO_PATH", get_str, "/ws/audio"),
+        ("WS_AUDIO_TOKEN", get_str, ""),
+        ("WS_AUDIO_E2EE_KEY", get_str, ""),
+        ("WS_AUDIO_E2EE_VERSION", get_int, 1),
+        ("AUDIO_HPF_ENABLED", get_bool, True),
+        ("AUDIO_HPF_CUTOFF_HZ", get_float, 90.0),
+        ("DENOISE_ENGINE", get_str, "gtcrn"),
+        ("DENOISE_MODEL_PATH", get_str, ""),
+        ("DENOISE_FOR_STT", get_bool, True),
+        ("SPEAKER_VERIFY_ENABLED", get_bool, False),
+        ("SPEAKER_VERIFY_MODEL_PATH", get_str, ""),
+        ("SPEAKER_VOICEPRINT_PATH", get_str, "data/voiceprints/owner.json"),
+        ("SPEAKER_VERIFY_THRESHOLD", get_float, 0.55),
+        ("SPEAKER_VERIFY_MIN_SPEECH_S", get_float, 0.8),
+    )
+    for name, reader, default in specs:
+        setattr(cfg_cls, name, reader(name, default))

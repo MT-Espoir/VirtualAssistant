@@ -7,6 +7,11 @@ from dataclasses import asdict, dataclass
 
 from utils.logger import get_logger
 from utils.telemetry import measured
+from voice.audio_filters import (
+    init_recorder_pipeline,
+    process_recorder_chunk,
+    reset_recorder_pipeline,
+)
 
 logger = get_logger(__name__)
 
@@ -46,6 +51,9 @@ class CaptureInfo:
     tail_quiet_fraction: float = 0.0
     tail_rms_p20: int = 0
     tail_rms_p80: int = 0
+    vad_engine: str = "rms"
+    denoise_engine: str = "none"
+    hpf_enabled: bool = False
 
     def to_dict(self):
         return asdict(self)
@@ -56,23 +64,12 @@ class Recorder:
                  speech_threshold_ratio=1.2, calibration_duration=1.0,
                  recalibration_interval=60,  # Thêm tham số recalibration_interval - giây
                  silence_duration=1.5, max_utterance_s=15.0,
-                 speech_start_timeout_s=15.0, pre_roll_s=0.35, audio_source=None):
-        """
-        Initialize recorder with audio settings
-        
-        Args:
-            channels: Number of audio channels (1 for mono, 2 for stereo)
-            rate: Sampling rate in Hz
-            chunk: Size of audio chunks to read
-            format: Audio format (from pyaudio)
-            speech_threshold_ratio: Multiplier for noise level to determine speech
-            calibration_duration: Duration in seconds to calibrate noise levels
-            recalibration_interval: How often to recalibrate noise (in seconds)
-            silence_duration: Im lặng bao nhiêu GIÂY thì coi là người dùng đã nói xong.
-                Quá ngắn -> cắt ngang lúc người ta ngắt hơi/nghĩ giữa câu; quá dài ->
-                trợ lý đáp chậm. 1.5s đủ cho khoảng ngắt tự nhiên trong tiếng Việt.
-            max_utterance_s: Độ dài TỐI ĐA một lượt nói (giây) — chặn treo nếu VAD kẹt.
-        """
+                 speech_start_timeout_s=15.0, pre_roll_s=0.35, audio_source=None,
+                 vad_engine="rms", vad_threshold=0.5, vad_model_path="",
+                 hpf_enabled=False, hpf_cutoff_hz=90.0,
+                 denoise_engine="none", denoise_model_path="",
+                 denoise_for_stt=True):
+        """Khởi tạo bộ thu âm kèm cấu hình VAD/tiền xử lý và hiệu chỉnh nhiễu nền."""
         self.channels = channels
         self.rate = rate
         self.chunk = chunk
@@ -80,93 +77,58 @@ class Recorder:
         self.frames = []
         self.stream = None
         self.is_recording = False
-        # Mốc (monotonic) lúc BẮT ĐẦU nghe thấy tiếng của lượt gần nhất; None = lượt đó
-        # không có tiếng nào. Dùng monotonic chứ không phải time.time() vì đây là để đo
-        # KHOẢNG CÁCH giữa hai sự kiện, mà đồng hồ hệ thống có thể bị chỉnh giữa chừng.
-        self.speech_started_at = None
-        # A paced PCM source can exercise the real VAD in a controlled baseline.
-        # Production continues to use the physical microphone by default.
+        self.speech_started_at = None      # monotonic lúc bắt đầu lượt nói gần nhất
         self.audio = audio_source if audio_source is not None else pyaudio.PyAudio()
-        
-        # Silence detection parameters
-        self.speech_threshold_ratio = speech_threshold_ratio  # Multiplier for noise threshold
-        self.calibration_duration = calibration_duration  # Time to calibrate in seconds
-        self.noise_level = 200  # Default noise level if calibration fails
-        self.silence_threshold = 1000  # Default threshold
+        self.speech_threshold_ratio = speech_threshold_ratio
+        self.calibration_duration = calibration_duration
+        self.noise_level = 200
+        self.silence_threshold = 1000
         self.silence_duration = silence_duration      # giây im lặng = hết câu
         self.max_utterance_s = max_utterance_s        # giây tối đa một lượt nói
-        # Chờ người dùng bắt đầu và giới hạn ĐỘ DÀI câu là hai đồng hồ độc lập. Trước
-        # đây cùng dùng max_utterance_s nên chờ 14s chỉ còn 1s để nói.
         self.speech_start_timeout_s = max(0.1, float(speech_start_timeout_s))
-        # Giữ một đoạn ngắn ngay trước chunk vượt ngưỡng để không mất phụ âm đầu nhẹ.
         self.pre_roll_s = max(0.0, float(pre_roll_s))
         self.last_capture = CaptureInfo(threshold=self.silence_threshold)
-        
-        # Recalibration tracking
+        init_recorder_pipeline(
+            self, rate=rate, vad_engine=vad_engine, vad_threshold=vad_threshold,
+            vad_model_path=vad_model_path, hpf_enabled=hpf_enabled, hpf_cutoff_hz=hpf_cutoff_hz,
+            denoise_engine=denoise_engine, denoise_model_path=denoise_model_path,
+            denoise_for_stt=denoise_for_stt, logger=logger,
+        )
         self.last_calibration_time = 0
-        self.recalibration_interval = recalibration_interval  # seconds
-        
-        # Initial calibration
+        self.recalibration_interval = recalibration_interval
         self.calibrate_noise()
 
     def calibrate_noise(self, force=False):
-        """
-        Measure ambient noise levels to set silence threshold
-        
-        Args:
-            force: If True, calibrate regardless of time since last calibration
-        """
+        """Đo mức nhiễu nền để tính ngưỡng im lặng cho RMS VAD."""
         current_time = time.time()
-        
-        # Kiểm tra xem đã đến thời điểm cần hiệu chỉnh lại chưa
         if not force and (current_time - self.last_calibration_time < self.recalibration_interval):
-            # Chưa đến lúc hiệu chỉnh, sử dụng giá trị cũ
             return
-            
         try:
             logger.info("Calibrating noise levels... (please be silent)")
-
-            # Start a stream temporarily to measure noise
             temp_stream = self.audio.open(
-                format=self.format,
-                channels=self.channels,
-                rate=self.rate,
-                input=True,
-                frames_per_buffer=self.chunk
+                format=self.format, channels=self.channels, rate=self.rate,
+                input=True, frames_per_buffer=self.chunk,
             )
-            
-            # Collect audio data for calibration duration
-            noise_frames = []
-            for _ in range(0, int(self.rate / self.chunk * self.calibration_duration)):
-                data = temp_stream.read(self.chunk)
-                noise_frames.append(data)
-            
-            # Close temporary stream
+            noise_frames = [
+                temp_stream.read(self.chunk)
+                for _ in range(0, int(self.rate / self.chunk * self.calibration_duration))
+            ]
             temp_stream.stop_stream()
             temp_stream.close()
-            
-            # Calculate average noise level
+            levels = []
             if noise_frames:
-                levels = []
+                if self.hpf:
+                    self.hpf.reset()
                 for frame in noise_frames:
                     try:
-                        level = pcm_rms(frame)
-                        levels.append(level)
+                        levels.append(pcm_rms(self.hpf.process(frame) if self.hpf else frame))
                     except (ValueError, TypeError):
                         pass
-                
-                if levels:
-                    self.noise_level = sum(levels) / len(levels)
-                else:
-                    self.noise_level = 500  # Default if processing failed
-            else:
-                self.noise_level = 500  # Default if no frames recorded
-            
-            # Ensure noise level is not zero to prevent calculation issues
+                if self.hpf:
+                    self.hpf.reset()
+            self.noise_level = (sum(levels) / len(levels)) if levels else 500
             if self.noise_level < 30:
                 self.noise_level = 500
-                
-            # Set silence threshold based on noise level
             self.silence_threshold = max(500, int(self.noise_level * self.speech_threshold_ratio))
             
             # Cập nhật thời gian hiệu chỉnh cuối cùng
@@ -239,6 +201,7 @@ class Recorder:
                           if self.pre_roll_s > 0 else 0)
 
         self.speech_started_at = None      # mốc của lượt TRƯỚC không được sống sót
+        reset_recorder_pipeline(self)
         self.start_recording()
         if not self.stream:
             self.last_capture = CaptureInfo(threshold=self.silence_threshold)
@@ -278,16 +241,12 @@ class Recorder:
                 stream_failed = True
                 break
 
-            try:
-                rms = pcm_rms(data)
-            except (ValueError, TypeError):
-                rms = 0.0
-            silent = self.is_silent(data, rms=rms)
+            frame_data, rms, silent = process_recorder_chunk(self, data, pcm_rms, logger)
             if not speech_detected:
                 wait_chunks += 1
-                pre_roll.append(data)
+                pre_roll.append(frame_data)
             else:
-                self.frames.append(data)
+                self.frames.append(frame_data)
                 speech_chunks += 1
 
             if not speech_detected:
@@ -300,16 +259,18 @@ class Recorder:
                     peak_rms = rms
             else:
                 peak_rms = max(peak_rms, rms)
-                # Speech and the quieter fan/room sound often both exceed the
-                # onset threshold. Use bounded end-of-speech hysteresis only
-                # after a clearly louder voice has been heard; never lower the
-                # onset threshold or infer words from a cut transcript.
-                end_threshold = float(self.silence_threshold)
-                if peak_rms >= max(1000, 2 * self.silence_threshold):
-                    end_threshold = max(end_threshold, min(
-                        1.8 * self.silence_threshold, 0.45 * peak_rms))
-                tail_rms.append(rms)
-                if len(tail_rms) == silence_limit:
+                if self.vad:
+                    # Silero: mỗi chunk là có/không tiếng người -> "mức" 0/1 với ngưỡng 0.5.
+                    # Không cần hysteresis theo RMS (chỉ dành cho nhiễu năng lượng).
+                    end_threshold = 0.5
+                    tail_rms.append(0.0 if silent else 1.0)
+                else:
+                    end_threshold = float(self.silence_threshold)
+                    if peak_rms >= max(1000, 2 * self.silence_threshold):
+                        end_threshold = max(end_threshold, min(
+                            1.8 * self.silence_threshold, 0.45 * peak_rms))
+                    tail_rms.append(rms)
+                if len(tail_rms) == silence_limit and not self.vad:
                     ordered = sorted(tail_rms)
                     tail_p20 = ordered[int(0.2 * (silence_limit - 1))]
                     tail_p80 = ordered[int(0.8 * (silence_limit - 1))]
@@ -355,6 +316,9 @@ class Recorder:
                                  if tail_rms else 0.0),
             tail_rms_p20=round(tail_p20),
             tail_rms_p80=round(tail_p80),
+            vad_engine=self.vad_engine,
+            denoise_engine=self.denoise_engine,
+            hpf_enabled=self.hpf_enabled,
         )
         return self.get_audio_data() if speech_detected else None
 

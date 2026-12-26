@@ -9,6 +9,9 @@
 # --- Audio: recording & speech synthesis ---
 PyAudio>=0.2.11
 numpy>=1.24.0
+onnxruntime>=1.16.0       # chạy Silero VAD (mặc định) và GTCRN denoiser
+silero-vad>=5.1            # chứa file model silero_vad.onnx (VAD_ENGINE=silero)
+sherpa-onnx>=1.10.0        # xác thực người nói (SPEAKER_VERIFY_ENABLED=true)
 gTTS>=2.3.0
 pyttsx3>=2.90
 pygame>=2.5.0
@@ -28,7 +31,8 @@ anthropic>=0.40.0        # optional - only when using Claude API
 requests>=2.31.0         # call Ollama + fetch page (web_fetch) + videoId YouTube + thời tiết Open-Meteo
 
 # --- Điều khiển Chrome (tùy chọn: BROWSER_BRIDGE_ENABLED=true) ---
-websockets>=13.0         # cầu nối WebSocket tới Chrome extension (API asyncio mới)
+websockets>=13.0         # cầu nối WebSocket tới Chrome extension & nhận audio từ ESP32
+cryptography>=42.0.0     # giải mã AES-256-GCM cho audio E2EE từ ESP32 (WS_AUDIO_E2EE_KEY)
 
 # --- Giao diện ---
 # Bắt buộc: avatar hiện nhân vật bằng ảnh PNG và phải thu ảnh theo kích thước cửa sổ

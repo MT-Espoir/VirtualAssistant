@@ -516,6 +516,6 @@ class Config:
             return "router"
         return "all"
 
-
-# Instance dùng chung toàn dự án
+from voice.config import bind_voice_env_attrs as _bind_voice_env
+_bind_voice_env(Config, _get, _get_int, _get_float, _get_bool)
 config = Config()
