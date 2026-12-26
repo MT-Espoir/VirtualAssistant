@@ -1,6 +1,10 @@
 # Trợ lý ảo tiếng Việt cho Windows
 
 [![tests](https://github.com/MT-Espoir/VirtualAssistant/actions/workflows/tests.yml/badge.svg)](https://github.com/MT-Espoir/VirtualAssistant/actions/workflows/tests.yml)
+[![version](https://img.shields.io/badge/version-v1.0.0-blue)](CHANGELOG.md)
+[![changelog](https://img.shields.io/badge/changelog-Beta%20%E2%86%92%20v1.0.0-brightgreen)](CHANGELOG.md)
+
+> 📋 **Nhật ký phát hành (`Beta` → `v1.0.0`):** Xem [CHANGELOG.md](CHANGELOG.md) để theo dõi chi tiết các thay đổi giữa bản `Beta` và bản chính thức `v1.0.0` (theo chuẩn *Keep a Changelog* & *SemVer*).
 
 **In English:** a Vietnamese voice assistant for Windows. You say one sentence; an LLM picks and
 calls the right tools (apps, volume, Chrome, Gmail/Calendar, reminders, multi-source web
@@ -14,7 +18,7 @@ research) and answers by voice, with an avatar whose expression follows its mood
 - **Two-tier, time-aware memory.** Separates lasting facts (name, preferences) from dated events,
   so a finished appointment is not reminded again; habits are learned from repeated behavior.
 - **Swappable backends.** Gemini, Claude, or fully local via Ollama.
-- **1,900+ tests** that need no microphone, API key or real apps, run on every push (Windows CI).
+- **2,360 tests** that need no microphone, API key or real apps, run on every push (Windows CI).
 
 ---
 
@@ -170,7 +174,7 @@ src/
 mcp_servers/          Máy chủ Gmail + Lịch Google (chạy local)
 packaging/            Launcher 1-icon + script cắt ảnh avatar và icon
 chrome_extension/     Tiện ích Chrome (nằm ngoài repo)
-tests/                Hơn 1.900 test, không cần micro hay API key
+tests/                2.360 test, không cần micro hay API key
 ```
 
 `features/` khai báo *model được thấy công cụ nào*, `actions/` là phần thật sự chạm vào máy —
@@ -337,7 +341,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-Hơn 1.900 test — **không** mở ứng dụng thật, không cần micro hay API key (LLM và các hành động đều
+2.360 test — **không** mở ứng dụng thật, không cần micro hay API key (LLM và các hành động đều
 được thay bằng bản giả). GitHub Actions chạy lại toàn bộ trên Windows mỗi lần push; các test
 cần tiện ích Chrome tự bỏ qua khi bản clone không có thư mục `chrome_extension/`. Trong đó có một bộ **mô phỏng tấn công** chạy như test hồi
 quy: nó *giả định model đã bị lừa*, rồi kiểm xem code còn chặn được tới đâu — vì câu hỏi đáng
