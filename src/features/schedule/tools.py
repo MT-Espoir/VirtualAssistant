@@ -5,6 +5,7 @@ Chuyển nguyên khối từ `agent/tools.py` (2026-08-25); thân hàm KHÔNG s�
 dòng nào. `register(reg, ctx)` chỉ là lớp bọc mỏng lấy dependency từ ctx.
 """
 
+from agent.results import ActionResult
 from agent.tools import Tool, ToolRegistry, is_current_turn_tainted, make_frozen_intent
 from datetime import datetime, timedelta
 from scheduler.alice_bridge import (
@@ -19,6 +20,7 @@ from scheduler.alice_bridge import (
     schedule_core_reminder,
     smart_schedule_needs_confirm,
 )
+from scheduler.conflicts import collect_nearby_events, format_nearby_confirm_warning
 from scheduler.service import SchedulerService
 from utils.text_norm import strip_accents
 import re
@@ -101,12 +103,23 @@ def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None
 
     def smart_schedule(**kwargs):
         out = run_smart_schedule(core, kwargs, mcp=mcp)
+        intent_name = (kwargs or {}).get("intent")
         if hud is not None:
-            intent_name = (kwargs or {}).get("intent")
             if intent_name == "list_schedule":
                 hud.open_hud(view="upcoming" if kwargs.get("date") is None else "today")
             else:
                 hud.refresh_if_open()
+        if intent_name in ("query_free_slots", "list_schedule"):
+            nearby, extra_times, has_untrusted = collect_nearby_events(core, kwargs, mcp=mcp, window_min=60)
+            record_turn_allowed_times(out)
+            if extra_times:
+                record_turn_allowed_times(" ".join(extra_times))
+            if nearby:
+                return ActionResult(
+                    out, name="smart_schedule", status="verified", reason="ok", layer="local",
+                    llm_context=({"kind": "nearby_events", "items": nearby},),
+                    has_untrusted_context=has_untrusted,
+                )
         return out
 
     reg.register(Tool(
@@ -203,8 +216,14 @@ def _register_schedule_tools(reg: ToolRegistry, core: SchedulerService, hud=None
         },
         handler=smart_schedule,
         destructive=lambda **kw: smart_schedule_needs_confirm(core, kw),
-        confirm_message=lambda **kw: format_confirm_phrase(core, kw),
-        normalize_args=lambda a, ut=None: (lambda d: (enrich_smart_schedule_args_from_text(d, ut), d)[1])(dict(a or {})),
+        confirm_message=lambda **kw: (
+            format_confirm_phrase(core, kw) + format_nearby_confirm_warning(core, kw, mcp=mcp)
+        ),
+        normalize_args=lambda a, ut=None: (lambda d: (
+            enrich_smart_schedule_args_from_text(d, ut),
+            record_turn_allowed_times(ut) if isinstance(ut, str) and ut else None,
+            d,
+        )[2])(dict(a or {})),
     ))
 
 

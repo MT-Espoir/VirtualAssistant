@@ -107,7 +107,7 @@ def record_turn_allowed_times(text: str) -> None:
 
 def current_turn_decisions() -> List[Decision]:
     bucket = _TURN_DECISIONS.get()
-    return list(bucket) if bucket else []
+    return bucket if bucket is not None else []
 
 
 def verify_turn_response_times(
