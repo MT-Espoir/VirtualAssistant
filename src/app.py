@@ -72,6 +72,7 @@ from app_proactive import (
 )
 from app_wiring import (
     build_agent_surface,
+    build_avatar_window,
     build_feature_subsystem,
     build_lifecycle_supervisor,
     build_panel_ui_commands,
@@ -79,6 +80,7 @@ from app_wiring import (
     build_scheduler_core,
     make_apply_control,
     register_and_gate_tools,
+    start_camera_and_controls,
 )
 
 logger = get_logger(__name__)
@@ -463,6 +465,7 @@ def main():
         skip_respond_for_speakable=config.SKIP_RESPOND_FOR_SPEAKABLE,
         on_pending=bus.emit_draft, task_sink=_make_task_sink(database),
         pending_turn_sink=(database.enqueue_pending_memory_turns if database is not None else None),
+        ambient_context_provider=situation.ambient_dict,
     )
 
     _set_correction_sink(lambda text: _submit_proactive_speech(
@@ -527,7 +530,7 @@ def main():
     ui_commands = build_panel_ui_commands(
         agent=agent, agent_lock=_AGENT_LOCK, bus=bus, synth=synth, say_fn=_say,
         run_from_panel_fn=_run_from_panel, salm=salm, activity_insights=activity_insights,
-        schedule_hud=schedule_hud, logger=logger,
+        schedule_hud=schedule_hud, logger=logger, watch_service=sub.watch_service,
     )
     monitor = build_proactive_monitor(
         config, agent=agent, profile=profile, scheduler_service=scheduler_service,
@@ -536,32 +539,15 @@ def main():
         record_task_fn=_record_task, logger=logger, database=database, llm=llm,
         persona=persona, mood=mood, situation=situation,
         proposal_box=ui_commands.proposal_box, schedule_hud=schedule_hud,
+        watch_service=sub.watch_service,
     )
-    win = AvatarWindow(
-        bus=bus, title="Trợ lý AI", emotion_hold_ms=0 if config.PERSONA_ENABLED else None,
-        on_open_place=lambda idx: ui_commands.submit(UiCommand("open_place", idx, "places")),
-        on_draft_decision=lambda dec: ui_commands.submit(UiCommand("decide_draft", dec, "draft")),
-        on_open_mail=lambda idx: ui_commands.submit(UiCommand("open_mail", idx, "mail")),
-        on_care_style_action=lambda act: ui_commands.submit(UiCommand("care_style", act, "care_style")),
-        on_activity_action=lambda req: ui_commands.submit(UiCommand("activity", req, "activity")),
-        on_schedule_action=lambda req, dialog_callbacks=None: ui_commands.submit(
-            UiCommand("schedule", (req, dialog_callbacks), "schedule")),
-        on_schedule_visibility=schedule_hud.set_visible,
-        on_proposal_decision=lambda dec: ui_commands.submit(UiCommand("decide_proposal", dec, "proposal")),
-        debug_panel=debug_enabled, camera_service=camera,
+    win = build_avatar_window(
+        avatar_cls=AvatarWindow, bus=bus, cfg=config, ui_commands=ui_commands,
+        schedule_hud=schedule_hud, debug_enabled=debug_enabled, camera=camera,
         system_controls=system_controls, on_restart=_restart_from_control,
     )
     win_box[0] = win
-    camera.set_face_enabled(config.CAMERA_FACE_ENABLED)
-    camera.set_gesture_enabled(config.CAMERA_GESTURE_ENABLED)
-    if config.CAMERA_EMOTION_ENABLED:
-        camera.set_emotion_control_visible(True)
-        camera.set_emotion_enabled(True)
-    if config.CAMERA_ENABLED:
-        camera.start()
-    else:
-        camera.pause()
-    system_controls.start()
+    start_camera_and_controls(config, camera, system_controls)
 
     supervisor = build_lifecycle_supervisor(
         app_closing=app_closing, reminder_engine=reminder_engine, system_controls=system_controls,

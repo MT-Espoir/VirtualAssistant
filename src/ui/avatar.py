@@ -83,7 +83,7 @@ class AvatarWindow(ControlPanelHost):
                  on_open_mail=None, on_care_style_action=None,
                  on_activity_action=None, on_schedule_action=None,
                  on_schedule_visibility=None, on_proposal_decision=None,
-                 debug_panel=False, camera_service=None,
+                 on_hub_action=None, debug_panel=False, camera_service=None,
                  system_controls=None, on_restart=None):
         self.bus = bus
         # Panel dùng chung khung HUD (`ui/hud.py`), tạo LƯỜI ở lần dùng đầu: phiên nào
@@ -105,6 +105,7 @@ class AvatarWindow(ControlPanelHost):
         self.on_open_place = on_open_place
         self.on_draft_decision = on_draft_decision
         self.on_proposal_decision = on_proposal_decision
+        self.on_hub_action = on_hub_action
         self.on_open_mail = on_open_mail
         self.on_care_style_action = on_care_style_action
         self.on_activity_action = on_activity_action
@@ -368,6 +369,17 @@ class AvatarWindow(ControlPanelHost):
             import logging
             logging.getLogger(__name__).warning("Không mở được panel đề xuất nền", exc_info=True)
 
+    def _show_hub(self, snapshot):
+        """Mở/cập nhật Universal Hub Panel (full snapshot, close_value=None)."""
+        try:
+            from ui.hub import HUB_TITLE, hub_blocks
+            panel = self._panel("hub", HUB_TITLE, self.on_hub_action, close_value=None)
+            panel.title = HUB_TITLE
+            panel.show(hub_blocks(snapshot))
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("Không mở được Universal Hub", exc_info=True)
+
     def _show_mail(self, mail):
         """Mở/cập nhật panel THƯ ĐẾN; dict rỗng = đóng.
 
@@ -518,63 +530,8 @@ class AvatarWindow(ControlPanelHost):
             logging.getLogger(__name__).warning("Không mở được HUD Lịch", exc_info=True)
 
     def _schedule_dialog_callbacks(self):
-        from tkinter import simpledialog
-
-        def _confirm_cancel(title):
-            return messagebox.askyesno("Huỷ lịch", f"Huỷ mục '{title}'?", parent=self.root)
-
-        def _prompt_edit_time(item_dict):
-            default_start = (item_dict or {}).get("start_local_iso") or ""
-            start_str = simpledialog.askstring(
-                "Sửa giờ", "Thời gian bắt đầu (YYYY-MM-DD HH:MM):",
-                initialvalue=default_start, parent=self.root,
-            )
-            if not start_str:
-                return None
-            dur = simpledialog.askinteger(
-                "Thời lượng", "Thời lượng (phút):",
-                initialvalue=int((item_dict or {}).get("duration_min") or 30),
-                minvalue=1, maxvalue=1440, parent=self.root,
-            )
-            if dur is None:
-                return None
-            return {"start_local": start_str.strip(), "duration_min": dur}
-
-        def _prompt_create(default_date):
-            title = simpledialog.askstring("Thêm lịch / việc mới", "Tiêu đề:", parent=self.root)
-            if not title or not title.strip():
-                return None
-            default_dt = f"{default_date.isoformat()} 09:00" if default_date else ""
-            start_str = simpledialog.askstring(
-                "Thời gian", "Thời gian (YYYY-MM-DD HH:MM, bỏ trống = Tasklist chưa xếp giờ):",
-                initialvalue=default_dt, parent=self.root,
-            )
-            if start_str is None:
-                return None
-            dur = simpledialog.askinteger(
-                "Thời lượng", "Thời lượng (phút):",
-                initialvalue=30, minvalue=1, maxvalue=1440, parent=self.root,
-            )
-            if dur is None:
-                return None
-            ctx_tag = simpledialog.askstring(
-                "Ngữ cảnh", "Ngữ cảnh (work / personal / leisure):",
-                initialvalue="personal", parent=self.root,
-            ) or "personal"
-            return {
-                "title": title.strip(),
-                "kind": "TASK",
-                "start_local": start_str.strip(),
-                "duration_min": dur,
-                "context_tag": ctx_tag.strip() or "personal",
-                "flexibility": "MOVABLE",
-            }
-
-        return {
-            "confirm_cancel": _confirm_cancel,
-            "prompt_edit_time": _prompt_edit_time,
-            "prompt_create": _prompt_create,
-        }
+        from ui.schedule_dialogs import build_schedule_dialog_callbacks
+        return build_schedule_dialog_callbacks(self.root)
 
     def _schedule_panel_pick(self, action):
         if not isinstance(action, dict) or self.on_schedule_action is None:
@@ -661,6 +618,9 @@ class AvatarWindow(ControlPanelHost):
                 continue
             if getattr(ev, "proposal", None) is not None:
                 self._show_proposal(ev.proposal)
+                continue
+            if getattr(ev, "hub", None) is not None:
+                self._show_hub(ev.hub)
                 continue
             if getattr(ev, "mail", None) is not None:
                 self._show_mail(ev.mail)

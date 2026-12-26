@@ -41,14 +41,14 @@ LOC_LIMITS = {
     "src/scheduler/hud_controller.py": 716,
     "src/ui/hud.py": 742,
     "src/features/salm/runtime.py": 746,
-    "src/ui/avatar.py": 824,               # ADR-19: UI-only proposal preview handler
+    "src/ui/avatar.py": 784,               # ADR-21/27: Phase 3 _show_hub wired (baseline 824)
     "src/voice/speech_synthesizer.py": 808,
     "src/scheduler/llm_adapter.py": 962,   # ADR-17: 3-method SchedulerTurnGuard
     "src/persistence/database.py": 1297,   # GĐ3A: schema v6 + CAS + pending_memory_turns
-    "src/agent/agent.py": 693,             # GĐ3A: pending_turn_sink wiring
+    "src/agent/agent.py": 681,             # ADR-21/23: Phase 1+audit reasoning/voice cap (baseline 693)
     "src/features/camera/service.py": 1354,  # PR-0.7: shared stop(2.0s) deadline
     "src/scheduler/service.py": 2002,      # ADR-17: frozen_intent param on ACTION items
-    "src/app.py": 598,                     # ADR-20: Phase 4 opt-in background jobs wiring
+    "src/app.py": 584,                     # ADR-21/25/27: Phase 3 watch_service wiring (baseline 598)
 }
 
 # Legacy cross-layer imports cleared at GĐ 2 exit.
@@ -114,6 +114,7 @@ _ALLOWED_ATTENTION_KINDS = {
     "salm_late_night",
     "salm_break_care",
     "salm_gentle_checkin",
+    "watch_finding",
 }
 
 _ADR_RE = re.compile(r"\bADR-\d+\b")

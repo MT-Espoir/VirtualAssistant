@@ -30,6 +30,8 @@ from features.weather.feature import FEATURE as WEATHER
 from features.web.feature import FEATURE as WEB
 from features.iot.feature import FEATURE as IOT
 from features.camera.feature import FEATURE as CAMERA
+from features.files.feature import FEATURE as FILES
+from features.watch.feature import FEATURE as WATCH
 
 # THỨ TỰ CÓ Ý NGHĨA — xem lý do 1 ở trên. Đây giờ là NGUỒN DUY NHẤT quyết định thứ tự
 # tool trong prompt; đổi thứ tự các dòng dưới đây là làm nguội KV cache của mọi người dùng.
@@ -55,4 +57,6 @@ FEATURES = [
     ACTIVITY,
     IOT,
     CAMERA,
+    FILES,
+    WATCH,
 ]

@@ -337,12 +337,16 @@ def load_scale_200_catalog() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]
     tools = list(real_tools)
 
     for dom in _FUTURE_DOMAINS:
+        if len(tools) >= 200:
+            break
         gname = dom["group"]
         ghint = dom["router_hint"]
         norm_hint = _normalize_group_router_hint(gname, ghint)
         tool_briefs: List[str] = []
         t_names: List[str] = []
         for tname, tdesc in dom["tools"]:
+            if len(tools) >= 200:
+                break
             rich_desc = _expand_future_tool_desc(tdesc, ghint)
             t_names.append(tname)
             tool_briefs.append(f"{tname}: {rich_desc}")
@@ -353,13 +357,14 @@ def load_scale_200_catalog() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]
                 "passage": format_tool_passage(tname, gname, rich_desc, norm_hint),
                 "is_real": False,
             })
-        groups.append({
-            "name": gname,
-            "router_hint": norm_hint,
-            "tools": t_names,
-            "passage": format_group_passage(gname, norm_hint, tool_briefs),
-            "is_real": False,
-        })
+        if t_names:
+            groups.append({
+                "name": gname,
+                "router_hint": norm_hint,
+                "tools": t_names,
+                "passage": format_group_passage(gname, norm_hint, tool_briefs),
+                "is_real": False,
+            })
 
     assert len(tools) == 200, f"Expected exactly 200 tools, got {len(tools)}"
     return groups, tools

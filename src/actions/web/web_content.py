@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from agent.results import ActionResult
 from utils.logger import get_logger
+from utils.reasoning_config import effective_tool_timeout
 
 logger = get_logger(__name__)
 
@@ -60,7 +61,7 @@ def _get(url, http_get=None, timeout=15):
     if http_get is not None:
         return http_get(url)
     import requests
-    return requests.get(url, timeout=timeout, headers={"User-Agent": _UA})
+    return requests.get(url, timeout=effective_tool_timeout(timeout), headers={"User-Agent": _UA})
 
 
 def fetch_url_text(url: str, max_chars: int = 3000, http_get=None) -> str:

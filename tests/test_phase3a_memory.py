@@ -57,7 +57,7 @@ def test_v5_to_v6_migration_creates_backup_and_marks_legacy_unknown(tmp_path: Pa
     _v5_db_with_legacy_fact(db_path)
 
     db = LocalDatabase(db_path)
-    assert db.schema_version() == 6
+    assert db.schema_version() == 7
     assert (tmp_path / "alice_v5.db.pre-v6.bak").is_file()
     old_fact = db.get_memory_fact("f-old")
     assert old_fact["source_trust"] == "legacy_unknown"

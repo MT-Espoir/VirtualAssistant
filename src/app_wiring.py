@@ -6,8 +6,6 @@ from types import SimpleNamespace
 from actions.system.system_control import read_brightness
 from agent.actions_facade import AssistantActions
 from agent.results import Task
-from agent.surface import IndexedTools
-from agent.router import Router
 from features.activity_insights import ActivityInsightsService
 from features.activity_insights.service import handle_activity_panel
 from features.contract import FeatureContext
@@ -15,8 +13,9 @@ from features.iot.alerts import VoiceAlertPoller
 from features.places.service import PlacesService
 from features.registry import build_registry
 import llm.prompts as prompts
+from persistence.watch_store import bind_watch_store
 from runtime.lifecycle import LifecycleDeps, LifecycleSupervisor, ShutdownTarget
-from runtime.ui_commands import UiCommandQueue
+from runtime.ui_commands import UiCommand, UiCommandQueue
 from scheduler.alice_bridge import ScheduleHudController
 from scheduler.reminders import ReminderEngine
 from scheduler.service import SchedulerService
@@ -28,6 +27,7 @@ from services.proactive import ProactiveMonitor, muc_sang_khi_pin_yeu
 from services.background_jobs import BackgroundJobDeps, BackgroundJobState, run_opt_in_background_tick
 from services.proposals import ProposalBox
 from services.routines import RoutineStore
+from services.watch_service import WatchServiceDeps, handle_hub_action, run_watch_tick_once
 from utils.attention import Intervention
 from utils.control_settings import controls
 
@@ -82,22 +82,27 @@ def build_feature_subsystem(
                          if cfg.IOT_ENABLED and cfg.IOT_VOICE_ALERTS_ENABLED else None),
     )
     schedule_hud = ScheduleHudController(scheduler_service, mcp=mcp, bus=bus)
+    watch_service = (WatchServiceDeps(
+        store=bind_watch_store(database), bus=bus, dispatcher=proactive_dispatcher, synth=synth,
+    ) if database is not None else None)
     feature_ctx = FeatureContext(
         actions=AssistantActions(), activity_insights=activity_insights, bus=bus, browser=browser,
         camera=camera, iot=iot_client, contacts=contacts, habits=None, location=location, mcp=mcp,
         places=places, profile=profile, routines=routines, scheduler_core=scheduler_service,
-        schedule_hud=schedule_hud, screen=None,
+        schedule_hud=schedule_hud, screen=None, watch_service=watch_service,
     )
     return SimpleNamespace(
         mcp=mcp, routines=routines, activity_insights=activity_insights,
         iot_voice_alerts=iot_voice_alerts, schedule_hud=schedule_hud,
-        feature_ctx=feature_ctx,
+        watch_service=watch_service, feature_ctx=feature_ctx,
     )
 
 
 def register_and_gate_tools(feature_ctx, *, cfg, bus, debug_state, emit_debug):
     """Build ToolRegistry from feature_ctx and attach runtime control/debug gates."""
     registry, report = build_registry(feature_ctx)
+    if getattr(feature_ctx, "watch_service", None) is not None:
+        feature_ctx.watch_service.registry = registry
     registry.set_feature_gate(lambda group: (
         controls.get("feature." + group, True)
         and (group != "iot" or cfg.IOT_ENABLED)
@@ -125,7 +130,7 @@ def build_proactive_monitor(
     cfg, *, agent, profile, scheduler_service, proactive_dispatcher,
     synth, bus, say_fn, submit_speech_fn, compose_brief_fn, record_task_fn, logger,
     database=None, llm=None, persona=None, mood=None, situation=None,
-    proposal_box=None, schedule_hud=None,
+    proposal_box=None, schedule_hud=None, watch_service=None,
 ):
     """Build ProactiveMonitor for morning brief and low-battery alerts."""
     if not cfg.PROACTIVE_ENABLED:
@@ -165,21 +170,27 @@ def build_proactive_monitor(
         database=database, llm=llm, provider=getattr(cfg, "LLM_PROVIDER", "ollama"),
         persona=persona, mood=mood, scheduler_service=scheduler_service,
         proposal_box=proposal_box, bus=bus, situation=situation, schedule_hud=schedule_hud,
+        watch_service=watch_service,
     )
     bg_state = BackgroundJobState()
+    if watch_service is not None:
+        watch_service.llm, watch_service.say_fn = llm, say_fn
     return ProactiveMonitor(
         on_brief=_on_brief, on_battery=_on_battery,
         brief_time=(bh, bm), battery_threshold=cfg.BATTERY_ALERT_THRESHOLD,
-        on_idle_tick=lambda: run_opt_in_background_tick(bg_deps, bg_state),
+        on_idle_tick=lambda: (run_opt_in_background_tick(bg_deps, bg_state),
+                              run_watch_tick_once(watch_service) if watch_service else None),
     )
 
 
 def build_panel_ui_commands(
     *, agent, agent_lock, bus, synth, say_fn, run_from_panel_fn,
-    salm, activity_insights, schedule_hud, logger, proposal_box=None,
+    salm, activity_insights, schedule_hud, logger, proposal_box=None, watch_service=None,
 ):
     """Build and start the bounded UiCommandQueue handling Tkinter panel commands."""
     box = proposal_box if proposal_box is not None else ProposalBox()
+    if watch_service is not None:
+        watch_service.proposal_box = box
     def _open_place_from_panel(index):
         with agent_lock:
             run_from_panel_fn(agent, "open_place_result", {"index": index})
@@ -229,6 +240,7 @@ def build_panel_ui_commands(
         "open_mail": _open_mail_from_panel,
         "decide_draft": _decide_draft,
         "decide_proposal": _decide_proposal,
+        "hub_action": lambda p: handle_hub_action(watch_service, p) if watch_service is not None else None,
         "care_style": _care_style_from_panel,
         "activity": _activity_from_panel,
         "schedule": _schedule_from_panel,
@@ -349,3 +361,39 @@ def build_lifecycle_supervisor(
         on_final_cleanup=_cleanup_debug,
         dump_sink=dump_sink,
     ))
+
+
+def build_avatar_window(
+    *, avatar_cls, bus, cfg, ui_commands, schedule_hud, debug_enabled,
+    camera, system_controls, on_restart,
+):
+    """Construct AvatarWindow bound to non-blocking UiCommandQueue callbacks."""
+    return avatar_cls(
+        bus=bus, title="Trợ lý AI", emotion_hold_ms=0 if cfg.PERSONA_ENABLED else None,
+        on_open_place=lambda idx: ui_commands.submit(UiCommand("open_place", idx, "places")),
+        on_draft_decision=lambda dec: ui_commands.submit(UiCommand("decide_draft", dec, "draft")),
+        on_open_mail=lambda idx: ui_commands.submit(UiCommand("open_mail", idx, "mail")),
+        on_care_style_action=lambda act: ui_commands.submit(UiCommand("care_style", act, "care_style")),
+        on_activity_action=lambda req: ui_commands.submit(UiCommand("activity", req, "activity")),
+        on_schedule_action=lambda req, dialog_callbacks=None: ui_commands.submit(
+            UiCommand("schedule", (req, dialog_callbacks), "schedule")),
+        on_schedule_visibility=schedule_hud.set_visible,
+        on_proposal_decision=lambda dec: ui_commands.submit(UiCommand("decide_proposal", dec, "proposal")),
+        on_hub_action=lambda act: ui_commands.submit(UiCommand("hub_action", act, "hub")),
+        debug_panel=debug_enabled, camera_service=camera,
+        system_controls=system_controls, on_restart=on_restart,
+    )
+
+
+def start_camera_and_controls(cfg, camera, system_controls) -> None:
+    """Apply startup camera toggles and launch SystemControls."""
+    camera.set_face_enabled(cfg.CAMERA_FACE_ENABLED)
+    camera.set_gesture_enabled(cfg.CAMERA_GESTURE_ENABLED)
+    if cfg.CAMERA_EMOTION_ENABLED:
+        camera.set_emotion_control_visible(True)
+        camera.set_emotion_enabled(True)
+    if cfg.CAMERA_ENABLED:
+        camera.start()
+    else:
+        camera.pause()
+    system_controls.start()

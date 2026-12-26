@@ -40,7 +40,7 @@ def test_group_passage_deduplicates_group_name_and_avoids_dangling_parens():
 def test_real_and_scale_catalog_hint_parity():
     rg, _ = cs.load_real_catalog()
     sg, st = cs.load_scale_200_catalog()
-    assert len(rg) == 13 and len(sg) == 25 and len(st) == 200
+    assert len(rg) == 15 and len(sg) == 27 and len(st) == 200
     for g in sg:
         assert g["router_hint"].startswith(f"- {g['name']}: ")
         assert not g["passage"].startswith(f"nhóm {g['name']}: {g['name']}:")

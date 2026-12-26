@@ -15,6 +15,7 @@ import threading
 
 from agent.results import RemoteError
 from utils.logger import get_logger
+from utils.reasoning_config import effective_tool_timeout
 
 logger = get_logger(__name__)
 
@@ -162,7 +163,7 @@ class MCPClient:
         try:
             fut = asyncio.run_coroutine_threadsafe(
                 self._call(name, arguments or {}), self.loop)
-            return fut.result(self.timeout)
+            return fut.result(effective_tool_timeout(self.timeout))
         except MCPError:
             raise                       # đã có nghĩa rồi, đừng bọc thêm một lớp nữa
         except Exception as e:

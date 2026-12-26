@@ -41,6 +41,7 @@ class BackgroundJobDeps:
     bus: Any = None
     situation: Any = None
     schedule_hud: Any = None
+    watch_service: Any = None
     consent_settings: Any = None
     now_fn: Callable[[], float] = time.monotonic
     utc_now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
@@ -198,6 +199,16 @@ def run_goal_proposal_job(deps: BackgroundJobDeps, state: BackgroundJobState) ->
         return {"status": "rejected_by_box"}
     state.proposed_goal_keys.add((target.id, day_key))
     deps.bus.emit_proposal(preview)
+    if deps.watch_service is not None and getattr(deps.watch_service, "store", None) is not None:
+        from services.watch_service import emit_hub_snapshot
+        deps.watch_service.store.upsert_hub_item(
+            item_id=f"proposal:{proposal.proposal_id}", kind="proposal", source_trust="local_verified",
+            title=proposal.title, display_blocks=[["body", proposal.summary]],
+            ref_id=proposal.proposal_id, ack_state="UNREAD",
+            created_at_utc=now_utc.isoformat(timespec="seconds"),
+            expires_at_utc=(now_utc + timedelta(seconds=300)).isoformat(timespec="seconds"),
+        )
+        emit_hub_snapshot(deps.watch_service)
     return {"status": "proposed", "proposal_id": proposal.proposal_id, "goal_id": target.id}
 
 

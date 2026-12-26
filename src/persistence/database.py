@@ -15,10 +15,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from persistence import memory_v6
+from persistence import memory_v6, watch_store
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -293,11 +293,11 @@ class LocalDatabase:
 
     def _migrate(self):
         if str(self.path) != ":memory:" and self.path.is_file() and self.path.stat().st_size > 0:
-            bak = Path(f"{self.path}.pre-v6.bak")
-            if not bak.exists():
-                with self._connection() as probe:
-                    pre_ver = int(probe.execute("PRAGMA user_version").fetchone()[0])
-                if 1 <= pre_ver < 6:
+            with self._connection() as probe:
+                pre_ver = int(probe.execute("PRAGMA user_version").fetchone()[0])
+            for target_ver in (6, 7):
+                bak = Path(f"{self.path}.pre-v{target_ver}.bak")
+                if 1 <= pre_ver < target_ver and not bak.exists():
                     self.backup(bak)
         with self._migration_lock, self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
@@ -308,48 +308,22 @@ class LocalDatabase:
                 if current > SCHEMA_VERSION:
                     raise RuntimeError(
                         f"Database schema {current} mới hơn code {SCHEMA_VERSION}")
-                if current < 1:
-                    for statement in _MIGRATION_1.split(";"):
-                        if statement.strip():
-                            connection.execute(statement)
-                    connection.execute(
-                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
-                        "VALUES(1, ?)", (_now(),))
-                    connection.execute("PRAGMA user_version = 1")
-                if current < 2:
-                    for statement in _MIGRATION_2.split(";"):
-                        if statement.strip():
-                            connection.execute(statement)
-                    connection.execute(
-                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
-                        "VALUES(2, ?)", (_now(),))
-                    connection.execute("PRAGMA user_version = 2")
-                if current < 3:
-                    for statement in _MIGRATION_3.split(";"):
-                        if statement.strip():
-                            connection.execute(statement)
-                    connection.execute(
-                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
-                        "VALUES(3, ?)", (_now(),))
-                    connection.execute("PRAGMA user_version = 3")
-                if current < 4:
-                    for statement in _MIGRATION_4.split(";"):
-                        if statement.strip():
-                            connection.execute(statement)
-                    connection.execute(
-                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
-                        "VALUES(4, ?)", (_now(),))
-                    connection.execute("PRAGMA user_version = 4")
-                if current < 5:
-                    for statement in _MIGRATION_5.split(";"):
-                        if statement.strip():
-                            connection.execute(statement)
-                    connection.execute(
-                        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
-                        "VALUES(5, ?)", (_now(),))
-                    connection.execute("PRAGMA user_version = 5")
+                for ver, script in enumerate(
+                    (_MIGRATION_1, _MIGRATION_2, _MIGRATION_3, _MIGRATION_4, _MIGRATION_5), 1
+                ):
+                    if current < ver:
+                        for statement in script.split(";"):
+                            if statement.strip():
+                                connection.execute(statement)
+                        connection.execute(
+                            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)",
+                            (ver, _now()),
+                        )
+                        connection.execute(f"PRAGMA user_version = {ver}")
                 if current < 6:
                     memory_v6.apply_migration_v6(connection, _now)
+                if current < 7:
+                    watch_store.apply_migration_v7(connection, _now)
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
@@ -1295,3 +1269,11 @@ class LocalDatabase:
         with self._connection() as connection:
             row = connection.execute("SELECT * FROM memory_facts WHERE fact_id = ?", (str(fact_id),)).fetchone()
         return dict(row) if row is not None else None
+
+    def watch_read(self, fn, *args, **kwargs):
+        with self._connection() as connection:
+            return fn(connection, *args, **kwargs)
+
+    def watch_write(self, fn, *args, **kwargs):
+        with self._write() as connection:
+            return fn(connection, *args, **kwargs)

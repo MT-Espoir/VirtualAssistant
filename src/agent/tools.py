@@ -28,6 +28,7 @@ from utils.config import config
 from utils.logger import get_logger
 from utils.telemetry import measured
 from utils.outbound import duoc_nguoi_dung_cung_cap, mo_ta_ra_ngoai
+from utils.reasoning_config import WATCH_ALLOWED_TOOLS
 from utils.text_norm import strip_accents
 from voice.recovery import voice_unsure
 
@@ -345,35 +346,23 @@ class ToolRegistry:
                 same_turn_nhiem: bool = False, ctx: ExecutionContext = None) -> str:
         """Lý do lời gọi này KHÔNG được phép chạy, hoặc None nếu được phép.
 
-        Tách hẳn khỏi `gate()` vì đây là câu hỏi khác: `gate()` hỏi *có phải hỏi người
-        dùng không*, hàm này hỏi *có được làm không*. Nhập hai câu đó vào một giá trị trả
-        về thì nơi gọi phải phân biệt bằng hình dạng dict — đúng thứ về sau đọc nhầm.
-
-        Ba luật, cùng một lý do nền: có những lúc cổng xác nhận KHÔNG dùng được, và lúc
-        đó câu trả lời phải là "không", không phải "hỏi kỹ hơn".
-
-        1. Tool `admin` gặp lượt đã chạm nội dung ngoài -> từ chối, KHÔNG hỏi thêm
-           (`docs/system_admin_spec.md` §7 lớp 1). Xác nhận bằng giọng là lớp phòng thủ
-           chính của hệ này, mà nó dựa vào việc người dùng tỉnh táo đúng lúc; không nên
-           để nó là thứ duy nhất đứng trước một lệnh tắt máy do trang web mớm vào.
-        2. Đường TỰ ĐỘNG chỉ chạy tool có cờ `tu_dong` (§5.3). Ở đây cổng duyệt không
-           thủng — nó đơn giản là KHÔNG TỒN TẠI, vì cả `gate()` lẫn vết nhiễm đều dựng
-           quanh hình dạng *người dùng hỏi → xác nhận → chạy* mà đường tự động thiếu hẳn
-           vế đầu. Nên chặn bằng danh sách trắng, không bằng cách hỏi.
-        3. `tool.cam(**args)` trả lý do -> cấm cứng, không cửa nào mở (§7 lớp 3). Khác hai
-           luật trên ở chỗ nó xét THAM SỐ chứ không xét ngữ cảnh: cùng một tool, tắt máy
-           lúc bình thường thì được, tắt máy giữa lúc Windows đang cài cập nhật thì không.
+        Tách hẳn khỏi `gate()` vì các luật này không thể mở bằng xác nhận:
+        (1) tool `admin` trên lượt nhiễm, (2) nguồn tự động/lạ/standing_watch fail-closed,
+        (3) `tool.cam(**args)` cấm cứng theo tham số.
         """
+        origin = ctx.origin if ctx is not None else None
         if ctx is not None:
             nhiem = bool(nhiem or ctx.tainted)
             same_turn_nhiem = bool(same_turn_nhiem or ctx.same_turn_tainted)
             user_text = ctx.user_text if user_text is None else user_text
-            tu_dong = bool(tu_dong or ctx.origin == "background")
+            tu_dong = bool(tu_dong or origin not in ("interactive", "scheduled_do"))
         tool = self._tools.get(name)
         if tool is None:
             return None
         if not self.is_enabled(name):
             return "Tính năng này đang tắt trong bảng điều khiển."
+        if origin is not None and origin not in ("interactive", "scheduled_do", "background", "standing_watch"):
+            return f"nguồn thực thi '{origin}' không được phép"
         if nhiem and tool.admin:
             if (not same_turn_nhiem and not tu_dong
                     and not _co(tool.destructive, arguments or {})
@@ -385,7 +374,14 @@ class ToolRegistry:
             else:
                 return ("phần hội thoại gần đây có đọc nội dung từ bên ngoài nên tôi tạm "
                         "khóa thao tác quản trị máy để an toàn")
-        if tu_dong and not tool.tu_dong:
+        if origin == "standing_watch":
+            if (name not in WATCH_ALLOWED_TOOLS
+                    or _co(tool.destructive, arguments or {})
+                    or _co(tool.persistent, arguments or {})
+                    or tool.admin
+                    or tool.cam is not None):
+                return f"tôi không được tự ý chạy '{name}' trong chế độ theo dõi nền"
+        elif tu_dong and not tool.tu_dong:
             return f"tôi không được tự ý làm việc '{name}' khi bạn chưa bảo"
         if tool.cam is not None:
             try:
@@ -488,22 +484,14 @@ class ToolRegistry:
             ctx: ExecutionContext = None) -> str:
         """Thực thi tool. Ném KeyError nếu không có tool tên đó.
 
-        Chưa `confirmed` mà `gate()` bảo cần duyệt -> ném `NeedsConfirmation`, handler
-        KHÔNG chạy. Cổng đặt ở ĐÂY chứ không chỉ ở vòng lặp agent vì đây là chỗ MỌI đường
-        gọi đi qua: fast-path và nút trên panel gọi thẳng registry, còn các bề mặt tool
-        sau này (meta-tool, code) không có `tool_calls` để agent soi. Xem
-        `docs/tool_surface_spec.md` §5.
-
-        `tu_dong=True` = lời gọi đến từ vòng nền chủ động, KHÔNG từ người dùng. Cờ này chỉ
-        SIẾT chứ không bao giờ nới: nó thêm một luật từ chối, và cố ý KHÔNG hàm ý
-        `confirmed` — tool tự động nào lỡ thành `destructive` thì nó dừng lại ở đây chứ
-        không âm thầm chạy, vì đường này không có ai để hỏi.
+        Cổng đặt tại đây vì mọi đường gọi đều đi qua `run()`. `tu_choi()` chạy TRƯỚC
+        `confirmed`; nếu chưa `confirmed` mà `gate()` yêu cầu duyệt thì ném `NeedsConfirmation`.
         """
         if ctx is not None:
             nhiem = bool(nhiem or ctx.tainted)
             same_turn_nhiem = bool(same_turn_nhiem or ctx.same_turn_tainted)
             user_text = ctx.user_text if user_text is None else user_text
-            tu_dong = bool(tu_dong or ctx.origin == "background")
+            tu_dong = bool(tu_dong or ctx.origin not in ("interactive", "scheduled_do"))
         started = time.perf_counter()
         meta = {"name": name, "arguments": arguments or {}, "confirmed": confirmed,
                 "automatic": tu_dong, "tainted_context": nhiem}
@@ -516,15 +504,13 @@ class ToolRegistry:
             norm_args = dict(arguments or {})
             if tool.normalize_args is not None:
                 norm_args = dict(tool.normalize_args(norm_args, user_text) or norm_args)
-            # Từ chối xét TRƯỚC `confirmed`: đây là thứ một câu "có" không mở được, nên nó
-            # phải đứng trên cả đường đã-được-duyệt.
             ly_do = self.tu_choi(name, norm_args, nhiem=nhiem, tu_dong=tu_dong,
-                                 user_text=user_text, same_turn_nhiem=same_turn_nhiem)
+                                 user_text=user_text, same_turn_nhiem=same_turn_nhiem, ctx=ctx)
             if ly_do is not None:
                 raise ActionRefused(name, norm_args, ly_do)
             if not confirmed:
                 can_duyet = self.gate(name, norm_args, nhiem=nhiem,
-                                      user_text=user_text)
+                                      user_text=user_text, ctx=ctx)
                 if can_duyet is not None:
                     raise NeedsConfirmation(**can_duyet)
             logger.debug("Chạy tool %s(%s)", name, norm_args)

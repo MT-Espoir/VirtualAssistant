@@ -46,6 +46,7 @@ ATTENTION_POLICY = {
     "salm_late_night": AttentionPolicy("voice", 2, "break_care"),
     "salm_break_care": AttentionPolicy("voice", 2, "break_care"),
     "salm_gentle_checkin": AttentionPolicy("voice", 2, "break_care"),
+    "watch_finding": AttentionPolicy("voice", 2, "break_care"),
 }
 DEFAULT_ATTENTION_POLICY = AttentionPolicy("voice", 2, "break_care")
 

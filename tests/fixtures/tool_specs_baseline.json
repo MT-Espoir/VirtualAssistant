@@ -1182,5 +1182,114 @@
       "type": "object",
       "properties": {}
     }
+  },
+  {
+    "name": "list_local_files",
+    "description": "Quét tệp mới nhất trong thư mục cục bộ theo mtime.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "directory"
+      ]
+    }
+  },
+  {
+    "name": "read_pdf_file",
+    "description": "Đọc nội dung tệp .pdf (section: all|tail).",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "section": {
+          "type": "string",
+          "enum": [
+            "all",
+            "tail"
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "read_document_file",
+    "description": "Đọc tệp .docx/.txt/.md (section: all|tail).",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "section": {
+          "type": "string",
+          "enum": [
+            "all",
+            "tail"
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "manage_watch",
+    "description": "Tạo, liệt kê hoặc dừng theo dõi nền định kỳ (chỉ đọc mail/web).",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "list",
+            "stop"
+          ]
+        },
+        "topic": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_args": {
+          "type": "object"
+        },
+        "cadence": {
+          "type": "object"
+        },
+        "keywords": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "semantic_criteria": {
+          "type": "string"
+        },
+        "stop_on_match": {
+          "type": "boolean"
+        },
+        "watch_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
   }
 ]

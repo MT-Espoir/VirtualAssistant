@@ -99,6 +99,7 @@ NGOAI = {
     # theo thứ nó LÀM — và cả hai đều trả về TIÊU ĐỀ do bên ngoài đặt.
     "open_search_result",     # trả tiêu đề trang từ kết quả tìm kiếm
     "browser_close_tab",      # trả tên các tab — do chính trang đó đặt
+    "list_local_files", "read_pdf_file", "read_document_file",  # tên & nội dung tệp tải về
 }
 
 NOI_BO = {
@@ -134,6 +135,7 @@ NOI_BO = {
     "create_routine", "list_routines", "delete_routine",
     "save_contact", "find_contact", "list_contacts", "remove_contact",
     "get_room_environment", "control_room_ac", "configure_climate_automation", "turn_off_webcam",
+    "manage_watch",
 }
 
 

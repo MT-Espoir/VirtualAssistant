@@ -194,6 +194,14 @@ COVERAGE_CASES += [
      "expect": ["configure_climate_automation"], "case": "iot"},
     {"id": "cov-camera-off", "text": "tắt webcam",
      "expect": ["turn_off_webcam"], "case": "camera"},
+    {"id": "cov-files-list", "text": "kiểm tra các tệp mới nhất trong thư mục Documents",
+     "expect": ["list_local_files"], "case": "files"},
+    {"id": "cov-files-pdf", "text": "đọc tệp báo cáo pdf giúp tôi",
+     "expect": ["read_pdf_file"], "case": "files"},
+    {"id": "cov-files-doc", "text": "đọc phần kết luận của tệp báo cáo docx",
+     "expect": ["read_document_file"], "case": "files"},
+    {"id": "cov-watch-manage", "text": "theo dõi ngầm email thông báo tuyển dụng giúp tôi",
+     "expect": ["manage_watch"], "case": "watch"},
 ]
 
 ALL_CASES = CASES + COVERAGE_CASES
