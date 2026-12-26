@@ -2,76 +2,73 @@
 
 Mọi thay đổi đáng chú ý của dự án **Alice — Trợ lý ảo tiếng Việt cho Windows** đều được ghi nhận trong tài liệu này.
 
-Định dạng tài liệu tuân theo chuẩn [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) và quy ước đánh số phiên bản tuân theo [Semantic Versioning (SemVer)](https://semver.org/spec/v2.0.0.html).
+Định dạng tuân theo chuẩn [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) và quy ước đánh số phiên bản tuân theo [Semantic Versioning (SemVer)](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ## [1.0.0] - 2026-12-26
 
-Bản phát hành chính thức **Alice v1.0.0**, hợp nhất toàn bộ nâng cấp kiến trúc **Cognitive Backbone**, cơ chế **tự suy luận thích ứng**, **theo dõi nền & Universal Hub**, **đọc tài liệu cục bộ an toàn**, **Semantic Router v2** và **pipeline giọng nói ESP32 E2EE** kể từ mốc [`Beta`](#beta---2026-12-11).
+Bản phát hành chính thức **Alice v1.0.0**, tổng hợp toàn bộ nâng cấp từ mốc [`Beta`](#beta---2026-12-11) về kiến trúc nền tảng, khả năng tự suy luận, theo dõi nền, bảo mật và pipeline giọng nói phần cứng.
 
 ### Added
 
-- **Lõi tự suy luận thích ứng & tầng Thinking cho LLM**:
-  - Hỗ trợ ngân sách/mức suy nghĩ (`thinking_budget`, `thinking_level`, Claude `adaptive` + `display: summarized` và `output_config.effort`) theo từng dòng model Gemini và Claude; tự động nâng mức suy nghĩ khi xuất hiện tín hiệu lỗi hoặc mâu thuẫn và tự thử lại khi chạm trần token (`src/llm/thinking.py`, `src/utils/reasoning_config.py`).
-  - Đóng băng ngữ cảnh môi trường theo từng lượt thoại (`SituationState.ambient_dict`), giới hạn bước chỉ đọc, phát hiện lặp gọi công cụ và tự động phát hiện/xác minh khoảng trống năng lực (`#gap:`) ghi nhận ra nhật ký có giới hạn (`src/agent/reasoning.py`).
-  - Chuẩn hóa kết quả `ActionResult` với lý do `unsupported_format`, trường `llm_context` và cờ `untrusted_output`; hỗ trợ ghi vết suy luận chi tiết trên Debug Panel mà vẫn giữ ổn định tiền tố prompt (KV cache).
-  - Hỗ trợ thêm nhà cung cấp **OpenRouter** (`src/llm/openrouter.py`) và cấu hình mẫu **SearXNG** chạy cục bộ (`packaging/searxng/`).
-- **Cổng đọc tài liệu cục bộ an toàn (`files`)**:
-  - Thêm nhóm công cụ liệt kê và đọc tài liệu cục bộ (`list_local_files`, `read_pdf_file`, `read_document_file`) hỗ trợ `.pdf`, `.docx` và văn bản thuần (`src/features/files/`).
-- **Hệ thống theo dõi nền (`Standing Watch`) & Bảng điều phối hợp nhất (`Universal Hub Panel`)**:
-  - Thêm dịch vụ theo dõi nền 2 tầng (`src/services/watch_service.py`) và công cụ `manage_watch` (`src/features/watch/`) với giới hạn thời gian tầng 1 (`5.0s`), lưu ý định đóng băng bằng SHA-256 trên kho tách biệt `watch_store` (SQLite phiên bản 7).
-  - Xây dựng **Universal Hub Panel** (`src/ui/hub.py`, `src/utils/hub_sanitize.py`) hiển thị hợp nhất các phát hiện từ theo dõi nền và đồng bộ đề xuất nền để người dùng xác nhận/xử lý trực tiếp.
-- **Cảnh báo lịch sát giờ & tổng hợp lịch đa nguồn**:
-  - Phát hiện sự kiện kề cận (`nearby_events`) và cảnh báo rủi ro mềm trước khi xác nhận đặt lịch (`src/scheduler/conflicts.py`).
-  - Tách bộ tổng hợp lịch đa nguồn (`src/scheduler/calendar_sources.py`), `SchedulerHudController` và `SchedulerTurnGuard`.
-  - Mở rộng `SchedulerStore` lên phiên bản 3 → 5 hỗ trợ mục `ACTION` tự thực thi đơn phát nguyên tử và mục tiêu `GOAL` chạy nền không chặn khe lịch.
-- **Pipeline giọng nói ESP32 WebSocket & bảo vệ đầu vào âm thanh**:
-  - Đầu nhận âm thanh WebSocket raw binary PCM 16 kHz (`src/voice/ws_audio_source.py`) tương thích ESP32 + INMP441, hỗ trợ ring buffer chống tràn, căn chỉnh byte `int16`, xác thực token/đường dẫn và tự khôi phục khi reconnect.
-  - Giải mã đầu-cuối **AES-256-GCM (E2EE)** (`src/voice/audio_e2ee.py`) khớp `mbedtls` phía ESP32 qua biến cấu hình `WS_AUDIO_E2EE_KEY`.
-  - Bộ lọc thông cao `HighPassFilter` 90 Hz (`src/voice/audio_filters.py`), khử ồn streaming **GTCRN 16 kHz ONNX** (`src/voice/denoiser.py`), chuyển bộ VAD mặc định sang **Silero VAD ONNX** (`src/voice/silero_vad.py`, tự fallback về RMS) và xác thực người nói **Sherpa-ONNX** (`src/voice/speaker_verifier.py`) kèm công cụ đăng ký giọng (`scripts/enroll_speaker.py`).
-- **Kiến trúc Cognitive Backbone & nền tảng vận hành**:
-  - Tách trọn vẹn tầng `src/runtime/`: `AudioChannelArbiter` (đồng bộ listening/speaking bằng `Condition`), `AttentionDispatcher` hai tầng ưu tiên nhánh 0-LLM, `UiCommandQueue` không chặn luồng chính, `LifecycleSupervisor` (giới hạn tắt trong 5 giây, không gọi LLM khi thoát), `SituationState` phẳng theo mốc epoch và bộ đánh giá chế độ theo dõi 50 phiên (`src/evals/shadow_mode.py`).
-  - Tạo cổng `LLMGateway` (`src/llm/gateway.py`) tách 3 làn `interactive`, `micro`, `background` có hủy streaming và kiểm soát ngân sách nền hằng ngày.
-  - Xây dựng cơ chế đồng thuận tự nguyện đóng an toàn (`src/utils/consent.py`), 4 công tắc đồng thuận trực tiếp trên Control Panel, hàng đợi đề xuất nền `ProposalBox` (`src/services/proposals.py`) và dịch vụ tác vụ nền khi rảnh (`src/services/background_jobs.py`).
-  - Tích hợp bề mặt `SemanticIndexedTools` (`TOOL_SURFACE=semantic_indexed`), bộ mã hóa ONNX (`src/agent/semantic_encoder.py`), pipeline huấn luyện/đánh giá `ml/semantic_router/` v2 (tập train khóa, audit CLI chống rò rỉ, mô phỏng nhiễu STT) và mở rộng eval harness hỗ trợ `expect_any`.
-  - Bổ sung bộ kiểm tra kiến trúc tự động (`tests/test_architecture_guardrails.py`) khóa nguyên tắc **YAGNI → KISS → DRY** (giới hạn LOC, chiều import một chiều 6 tầng, một cổng LLM/tool, ngân sách thread/queue và bảng đóng các loại Attention).
+- **Cơ chế tự suy luận thích ứng cho LLM**:
+  - Hỗ trợ điều chỉnh mức độ suy nghĩ theo từng dòng model Gemini và Claude; tự động tăng độ sâu suy luận khi gặp lỗi công cụ hoặc thông tin mâu thuẫn và tự thử lại khi chạm giới hạn token.
+  - Cố định ngữ cảnh môi trường trong từng lượt thoại, giới hạn số bước tra cứu chỉ đọc, phát hiện lặp thao tác và tự ghi nhận các khoảng trống năng lực chưa có công cụ hỗ trợ.
+  - Bổ sung kết nối nhà cung cấp OpenRouter và hỗ trợ cấu hình máy tìm kiếm cục bộ SearXNG.
+- **Đọc tài liệu cục bộ có kiểm soát**:
+  - Cho phép liệt kê và đọc nội dung tệp văn bản, PDF và DOCX trên máy tính của người dùng.
+- **Theo dõi nền & Bảng điều phối hợp nhất**:
+  - Bổ sung cơ chế theo dõi sự kiện nền hai tầng có giới hạn thời gian kiểm tra tầng đầu, lưu trạng thái bền vững trên SQLite.
+  - Ra mắt bảng thông báo hợp nhất (Universal Hub) gom tập trung các phát hiện từ theo dõi nền và đề xuất tự động để người dùng xem và xác nhận trực tiếp.
+- **Lập lịch thông minh hơn**:
+  - Cảnh báo sớm rủi ro mềm khi khung giờ đặt lịch nằm quá sát các sự kiện kề cận.
+  - Tổng hợp lịch trình từ nhiều nguồn và hỗ trợ thêm mục tiêu dài hạn chạy nền cùng hành động hẹn giờ tự thực thi một lần.
+- **Pipeline giọng nói ESP32 & xử lý âm thanh đầu vào**:
+  - Hỗ trợ nhận âm thanh trực tiếp qua WebSocket từ thiết bị ESP32 kèm bộ đệm chống tràn và tự phục hồi kết nối.
+  - Tích hợp giải mã đầu-cuối AES-256-GCM cho luồng âm thanh truyền từ ESP32.
+  - Bổ sung bộ lọc thông cao, khử ồn thời gian thực GTCRN, chuyển bộ phát hiện tiếng nói mặc định sang Silero VAD và thêm xác thực người nói bằng giọng mẫu để lọc tạp âm truyền hình/video.
+- **Kiến trúc nền tảng & vận hành tin cậy**:
+  - Tách riêng tầng điều phối chạy nền gồm điều phối kênh âm thanh, phân phối thông báo chủ động ưu tiên không tốn LLM, hàng đợi lệnh giao diện không chặn luồng chính, giám sát tắt ứng dụng trong thời hạn cố định và theo dõi trạng thái ngữ cảnh theo mốc.
+  - Đưa toàn bộ lời gọi mô hình về một cổng tập trung tách riêng luồng tương tác, tác vụ nhỏ và tác vụ nền có giới hạn ngân sách hằng ngày.
+  - Bổ sung cơ chế đồng thuận tự nguyện đóng mặc định kèm công tắc bật/tắt trực tiếp trên bảng điều khiển và quy trình duyệt đề xuất nền qua giao diện.
+  - Bổ sung lớp chọn công cụ theo ngữ nghĩa (Semantic Router) chạy cục bộ bằng ONNX cùng bộ đánh giá chất lượng và bộ kiểm tra tự động khóa nguyên tắc kiến trúc (YAGNI → KISS → DRY).
 
 ### Changed
 
-- Hợp nhất toàn bộ lịch nhắc và danh sách việc cần làm sang SQLite (`SchedulerStore`), thay thế hoàn toàn luồng lưu trữ JSON rời rạc trước đây.
-- Nâng cấp `LocalDatabase` từ schema phiên bản 5 lên phiên bản 6 và 7 (tự sao lưu trước di trú, cột tin cậy nguồn gốc, kiểm soát CAS, bảo vệ sự thật người dùng nêu trực tiếp, tách củng cố trí nhớ khi rảnh ra ngoài giao dịch DB và tích hợp kho `watch_store`).
-- Tái cấu trúc và tách module cho các tệp trung tâm (`agent.py`, `app.py`, `avatar.py`, `recorder.py`, `alice_bridge.py`) sang `turn_helpers.py`, `app_wiring.py`, `app_proactive.py`, `schedule_dialogs.py`, `audio_filters.py` và `hub_sanitize.py` để giữ mã nguồn gọn và đạt chuẩn guardrails.
-- Bổ sung phụ thuộc tùy chọn vào `src/requirements.txt` cho pipeline giọng nói mới và đọc tài liệu (`onnxruntime`, `silero-vad`, `sherpa-onnx`, `cryptography`, `PyMuPDF`, `python-docx`).
-- Mở rộng bộ kiểm thử tự động từ **1.900+** (bản `Beta`) lên **2.360 test**, bao phủ contract test cho `CameraService`, bảo mật file cục bộ, lõi suy luận, Standing Watch/Hub, E2EE/VAD/xác thực người nói và guardrails kiến trúc.
+- Hợp nhất toàn bộ lịch nhắc và danh sách việc cần làm về một kho SQLite duy nhất thay cho các tệp JSON rời rạc.
+- Nâng cấp cấu trúc cơ sở dữ liệu nội bộ qua nhiều phiên bản có tự động sao lưu trước khi di trú, hỗ trợ kiểm soát ghi đồng thời và tách việc tổng hợp trí nhớ sang lúc hệ thống nhàn rỗi để không làm chậm hội thoại.
+- Tái cấu trúc và chia nhỏ các thành phần trung tâm (lõi tác nhân, khởi tạo ứng dụng, giao diện, bộ thu âm và cầu nối lịch) nhằm giữ mã nguồn gọn và dễ bảo trì lâu dài.
+- Bổ sung các gói phụ thuộc tùy chọn cho pipeline giọng nói mới và đọc tài liệu PDF/DOCX.
+- Mở rộng bộ kiểm thử tự động từ hơn 1.900 lên 2.360 bài kiểm thử, bao phủ kiểm thử hợp đồng camera, bảo mật tệp cục bộ, lõi suy luận, theo dõi nền, mã hóa giọng nói và quy tắc kiến trúc.
 
 ### Removed
 
-- Xóa bỏ bộ lập lịch và kho việc cần làm dựa trên JSON cũ (`src/services/scheduler.py`, `src/services/tasks.py`) sau khi hoàn tất hợp nhất sang SQLite.
-- Gỡ bỏ cơ chế đếm lùi nhiễm ngữ cảnh cũ trong `Agent` để chuyển hoàn toàn sang theo dõi nguồn gốc `source_trust` / `tainted` đóng an toàn.
+- Gỡ bỏ bộ lập lịch và kho việc cần làm lưu bằng tệp JSON cũ sau khi hoàn tất hợp nhất sang SQLite.
+- Loại bỏ cơ chế đếm lùi đánh dấu ngữ cảnh nhiễu cũ trong lõi tác nhân để chuyển hẳn sang cơ chế theo dõi độ tin cậy nguồn dữ liệu.
 
 ### Fixed
 
-- `ReminderEngine` khi bật chế độ không làm phiền (DND): bổ sung `next_attempt_utc` và `missed_reason`, tự động phát bù sau DND với backoff 60 giây, tách lý do nhỡ (`dnd`/`offline`) và kiểm soát CAS chống bắn trùng.
-- Cải thiện độ tin cậy thiết bị và dịch vụ: bộ hẹn giờ tắt điều hòa IoT chờ ACK và thử lại tối đa 3 lần trước khi cảnh báo trạng thái không xác định; tách đóng góp SALM hằng ngày theo `session_id`; tăng cường kiểm tra dữ liệu gửi email; gộp routine và tối ưu hiệu năng camera.
-- Vá các lỗi rò rỉ dữ liệu đánh giá, chuẩn hóa dấu câu/tiểu từ và bảo toàn trường eval v1 trong bộ kiểm định `semantic-router` v2.
-- Khắc phục `SchedulerTurnGuard` để giữ nguyên cảnh báo rủi ro mềm về mốc giờ lịch kề cận; xử lý đúng `tool.destructive` dạng callable và áp dụng đúng giới hạn vòng lặp suy luận trên lượt thoại giọng nói.
+- Bộ nhắc lịch khi bật chế độ không làm phiền (DND) tự động ghi nhận lý do nhỡ, chờ hết DND và phát bù có giãn cách an toàn, tránh bắn trùng.
+- Cải thiện độ ổn định của bộ hẹn giờ điều hòa IoT (chờ phản hồi xác nhận và thử lại tối đa 3 lần), tách thống kê chăm sóc hằng ngày theo phiên, tăng cường kiểm tra dữ liệu trước khi gửi email và tối ưu hiệu năng xử lý camera.
+- Khắc phục các lỗi rò rỉ dữ liệu đánh giá và chuẩn hóa văn bản tiếng Việt trong quy trình huấn luyện bộ định tuyến ngữ nghĩa.
+- Khắc phục cơ chế kiểm tra đầu ra lịch trình để bảo toàn cảnh báo lịch sát giờ, đồng thời áp dụng đúng giới hạn số vòng suy luận trên lượt thoại giọng nói.
 
 ### Security
 
-- **Chống lỗ hổng confused-deputy & nhiễm ngữ cảnh**: theo dõi vết nguồn dữ liệu (`source_trust`, `tainted`) trên `ShortTermMemory` và `Message`; cô lập phiên `scheduled_do` trên STM rỗng và đóng băng ý định hẹn giờ đã xác nhận bằng chữ ký **SHA-256** (`frozen_intent`) chạy không qua LLM.
-- **Bảo vệ ranh giới dữ liệu đám mây**: bổ sung bộ phát hiện mâu thuẫn và lọc chiếu trí nhớ (`src/memory/projection.py`) ngăn sự thật đã bị phủ định hoặc dữ liệu nội bộ/nhạy cảm rời khỏi máy.
-- **Cứng hóa cổng đọc file cục bộ**: chặn từ trước khi phân giải đối với đường dẫn UNC, device path, NTFS ADS, ký tự null, symlink thoát vùng và danh sách file nhạy cảm (`.env`, khóa bí mật, cơ sở dữ liệu); bắt buộc nằm trong thư mục được người dùng duyệt kèm xác thực hiện diện camera chống TOCTOU và gắn nhãn dữ liệu không tin cậy.
-- **Bảo vệ Standing Watch & Universal Hub**: từ chối mặc định nguồn không xác định trong `ToolRegistry`, khóa danh sách công cụ chỉ đọc cho `standing_watch`, chặn tạo watch từ ngữ cảnh bị taint, làm sạch ký tự bidi/điều khiển chống giả mạo nút hành động trên Hub và chỉ cho phép duyệt đề xuất nền từ giao diện (từ chối duyệt bằng giọng nói).
-- **Bảo mật luồng giọng nói ESP32**: mã hóa đầu-cuối AES-256-GCM (từ chối khóa toàn `0x00`, tự đóng kết nối mã `1008` khi lỗi giải mã liên tiếp) kết hợp xác thực người nói Sherpa-ONNX trước STT để chặn tiếng TV/video kích hoạt lệnh giả.
+- **Chống dẫn dụ lệnh & lạm quyền khi hẹn giờ**: theo dõi nguồn gốc và độ tin cậy của dữ liệu trong toàn bộ hội thoại; cô lập tác vụ hẹn giờ tự thực thi trên bộ nhớ tạm rỗng và đóng băng ý định đã xác nhận bằng chữ ký SHA-256 chạy không qua LLM.
+- **Bảo vệ ranh giới dữ liệu đám mây**: phát hiện mâu thuẫn thông tin và lọc bỏ dữ liệu nhạy cảm hoặc sự thật đã bị phủ định trước khi gửi ngữ cảnh trí nhớ ra ngoài máy.
+- **Bảo vệ quyền đọc tệp cục bộ**: chặn đường dẫn mạng, đường dẫn thiết bị, luồng dữ liệu ẩn của hệ thống tệp, liên kết tượng trưng vượt phạm vi và danh sách tệp nhạy cảm; yêu cầu nằm trong thư mục được cấp phép kèm xác thực người dùng đang ngồi trước camera.
+- **Kiểm soát tác vụ nền & giao diện hợp nhất**: giới hạn danh sách công cụ chỉ đọc cho theo dõi nền, chặn khởi tạo từ ngữ cảnh kém tin cậy, làm sạch ký tự điều khiển chống giả mạo hành động hiển thị và chỉ cho phép duyệt đề xuất nền trực tiếp trên giao diện.
+- **Bảo mật kênh âm thanh ESP32**: áp dụng mã hóa đầu-cuối AES-256-GCM (tự từ chối khóa không hợp lệ và ngắt kết nối khi lỗi giải mã liên tiếp) kết hợp xác thực giọng nói chủ máy trước khi nhận dạng lệnh.
 
 ## [Beta] - 2026-12-11
 
 Mốc nền **Alice Beta** trên nhánh `main` (tag `Beta`) trước đợt nâng cấp kiến trúc v1.0.0:
 
-- Trợ lý ảo tiếng Việt cho Windows chạy theo kiến trúc LLM tool-calling (Gemini / Claude / Ollama) kèm lệnh nhanh không tốn LLM và avatar biểu cảm theo tâm trạng.
-- Hỗ trợ điều khiển hệ thống Windows, tìm kiếm web & YouTube, nghiên cứu địa điểm đa nguồn, cầu nối Chrome extension, Gmail & Lịch Google qua MCP cục bộ, Context-Aware Scheduling Core, IoT Gateway (MQTT), Camera AI cục bộ (hiện diện, cử chỉ tay, khuôn mặt DPAPI), trí nhớ hai tầng, nhân cách tùy chỉnh và giọng clone VieNeu-TTS.
-- Cổng xác nhận hành động rủi ro bằng code, đánh dấu nội dung ngoài không tin cậy và hơn 1.900 bài kiểm thử tự động chạy trên Windows CI.
+- Trợ lý ảo tiếng Việt cho Windows hoạt động theo mô hình LLM tự gọi công cụ (Gemini, Claude, Ollama) kết hợp lệnh nhanh không tốn lượt gọi mô hình và avatar đổi biểu cảm theo tâm trạng.
+- Hỗ trợ điều khiển hệ thống Windows, tìm kiếm web và YouTube, nghiên cứu địa điểm đa nguồn, điều khiển trình duyệt Chrome, quản lý Gmail và Lịch Google cục bộ, lập lịch nhận thức ngữ cảnh, kết nối thiết bị IoT (MQTT), cảm biến Camera AI chạy cục bộ, trí nhớ hai tầng, nhân cách tùy chỉnh và đọc bằng giọng clone.
+- Trang bị cổng xác nhận bằng mã nguồn cho hành động rủi ro, đánh dấu nội dung bên ngoài không tin cậy và hơn 1.900 bài kiểm thử tự động trên Windows CI.
 
 [Unreleased]: https://github.com/MT-Espoir/VirtualAssistant/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/MT-Espoir/VirtualAssistant/compare/Beta...v1.0.0
