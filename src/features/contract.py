@@ -68,6 +68,7 @@ class FeatureContext:
     scheduler_core: object = None  # SchedulerService
     schedule_hud: object = None    # ScheduleHudController
     screen: object = None        # ScreenController
+    watch_service: object = None   # WatchServiceDeps — Standing Watch & Hub
 
 
 _CONTEXT_FIELDS = frozenset(f.name for f in fields(FeatureContext))

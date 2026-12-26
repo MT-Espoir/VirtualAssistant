@@ -1,7 +1,6 @@
 """LLMGateway: single LLM transport with Ollama session exclusion and Gemini 429 isolation."""
 
 from dataclasses import dataclass
-import inspect
 import time
 from typing import Any, Callable, Optional
 
@@ -14,12 +13,14 @@ from llm.client import (
     build_camera_welcome_client,
     build_default_llm_client,
 )
+from llm.thinking import GenerateOptions, supports_kw as _supports_kw
 
 __all__ = [
     "AssistantTurn",
     "BackgroundLaneBlocked",
     "GEMINI_BG_RPD_RATIO",
     "GatewayDeps",
+    "GenerateOptions",
     "LANE1_COOLDOWN_S",
     "LLMClient",
     "LLMGateway",
@@ -55,16 +56,6 @@ class GatewayDeps:
     bg_budget_consume: Optional[Callable[[], bool]] = None
     allow_cold_load: bool = False
     now_fn: Callable[[], float] = time.monotonic
-
-
-def _supports_kw(fn: Any, kw: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return kw in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
 
 
 def _extract_presence(raw: Any) -> tuple:
@@ -143,23 +134,27 @@ class LLMGateway:
             return "bg_budget_error"
 
     def _invoke(self, target: Any, *, system: str, messages: list, tools: list,
-                lane: str, streaming: bool) -> AssistantTurn:
+                lane: str, options: Any = None) -> AssistantTurn:
+        streaming = (lane != "interactive") and self._is_ollama
         kw = {"system": system, "messages": messages, "tools": tools}
-        if streaming and _supports_kw(target.generate, "stream"):
+        if streaming and _supports_kw(target, "stream"):
             kw["stream"] = True
-        if streaming and _supports_kw(target.generate, "on_response"):
+        if streaming and _supports_kw(target, "on_response"):
             kw["on_response"] = self._set_bg_resp
-        if lane != "interactive" and _supports_kw(target.generate, "lane"):
+        if lane != "interactive" and _supports_kw(target, "lane"):
             kw["lane"] = lane
+        if options is not None and _supports_kw(target, "options"):
+            kw["options"] = options
         return target.generate(**kw)
 
-    def _complete_interactive(self, target: Any, system: str, messages: list, tools: list) -> AssistantTurn:
+    def _complete_interactive(self, target: Any, system: str, messages: list,
+                              tools: list, options: Any = None) -> AssistantTurn:
         with self._lock:
             self._lane1_active += 1
         self.abort_background()
         try:
             return self._invoke(target, system=system, messages=messages, tools=tools,
-                                lane="interactive", streaming=False)
+                                lane="interactive", options=options)
         finally:
             now = self.deps.now_fn()
             with self._lock:
@@ -178,12 +173,12 @@ class LLMGateway:
         return self._consume_bg_budget()
 
     def _complete_non_interactive(self, target: Any, lane: str, system: str,
-                                    messages: list, tools: list) -> AssistantTurn:
+                                    messages: list, tools: list, options: Any = None) -> AssistantTurn:
         if reason := self._check_admission(lane, self.deps.now_fn()):
             raise BackgroundLaneBlocked(reason)
         try:
             turn = self._invoke(target, system=system, messages=messages, tools=tools,
-                                lane=lane, streaming=self._is_ollama)
+                                lane=lane, options=options)
             if self._is_ollama:
                 with self._lock:
                     self._last_ollama_call = self.deps.now_fn()
@@ -191,19 +186,20 @@ class LLMGateway:
         finally:
             self._set_bg_resp(None)
 
-    def complete(self, *, lane: str = "interactive", system: str = "",
-                 messages=(), tools=(), client_override: Any = None) -> AssistantTurn:
+    def complete(self, *, lane: str = "interactive", system: str = "", messages=(),
+                 tools=(), client_override: Any = None, options: Any = None) -> AssistantTurn:
         """Run an LLM call under lane admission and isolation rules."""
         target = client_override if client_override is not None else self.deps.client
         msg_list, tool_list = list(messages or ()), list(tools or ())
         if lane == "interactive":
-            return self._complete_interactive(target, system, msg_list, tool_list)
+            return self._complete_interactive(target, system, msg_list, tool_list, options)
         if lane in ("micro", "background"):
-            return self._complete_non_interactive(target, lane, system, msg_list, tool_list)
+            return self._complete_non_interactive(target, lane, system, msg_list, tool_list, options)
         raise ValueError(f"Unknown gateway lane: {lane}")
 
-    def generate(self, *, system: str, messages, tools) -> AssistantTurn:
-        return self.complete(lane="interactive", system=system, messages=messages, tools=tools)
+    def generate(self, *, system: str, messages, tools, options: Any = None) -> AssistantTurn:
+        return self.complete(lane="interactive", system=system, messages=messages,
+                             tools=tools, options=options)
 
 
 def call_llm(llm: Any, *, lane: str = "interactive", **kw) -> AssistantTurn:
@@ -214,7 +210,11 @@ def call_llm(llm: Any, *, lane: str = "interactive", **kw) -> AssistantTurn:
         or callable(getattr(type(llm), "complete", None))
     )
     if has_complete:
+        if "options" in kw and not _supports_kw(llm.complete, "options"):
+            kw = {k: v for k, v in kw.items() if k != "options"}
         return llm.complete(lane=lane, **kw)
+    if "options" in kw and not _supports_kw(llm, "options"):
+        kw = {k: v for k, v in kw.items() if k != "options"}
     return llm.generate(**kw)
 
 

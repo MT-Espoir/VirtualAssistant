@@ -22,7 +22,7 @@ def _secret_key(key):
     return any(marker in normalized for marker in _SECRET_MARKERS)
 
 
-def safe_debug_value(value, key=None, depth=0):
+def safe_debug_value(value, key=None, depth=0, max_text=_MAX_TEXT):
     """Sao chép payload cho UI, che secret và đặt trần để panel không bị nghẽn."""
     if key is not None and _secret_key(key):
         return "<đã che>"
@@ -31,21 +31,21 @@ def safe_debug_value(value, key=None, depth=0):
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        return value if len(value) <= _MAX_TEXT else value[:_MAX_TEXT] + "…"
+        return value if len(value) <= max_text else value[:max_text] + "…"
     if isinstance(value, dict):
         items = list(value.items())
-        result = {str(k): safe_debug_value(v, key=k, depth=depth + 1)
+        result = {str(k): safe_debug_value(v, key=k, depth=depth + 1, max_text=max_text)
                   for k, v in items[:_MAX_ITEMS]}
         if len(items) > _MAX_ITEMS:
             result["…"] = f"còn {len(items) - _MAX_ITEMS} trường"
         return result
     if isinstance(value, (list, tuple, set, frozenset)):
         items = list(value)
-        result = [safe_debug_value(v, depth=depth + 1) for v in items[:_MAX_ITEMS]]
+        result = [safe_debug_value(v, depth=depth + 1, max_text=max_text) for v in items[:_MAX_ITEMS]]
         if len(items) > _MAX_ITEMS:
             result.append(f"… còn {len(items) - _MAX_ITEMS} mục")
         return result
-    return safe_debug_value(str(value), depth=depth + 1)
+    return safe_debug_value(str(value), depth=depth + 1, max_text=max_text)
 
 
 class DebugBusLogHandler(logging.Handler):

@@ -348,6 +348,8 @@ def trace_headers():
 def traced_llm(client):
     """Preserve the provider interface; record calls without prompts/responses."""
     class TracedClient:
+        _inner = client
+
         def __getattr__(self, name):
             return getattr(client, name)
 

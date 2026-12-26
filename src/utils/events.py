@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from utils.debug import safe_debug_value
+from utils.debug import _MAX_TEXT, safe_debug_value
+from utils.reasoning_config import reasoning_config
 
 
 @dataclass
@@ -34,6 +35,7 @@ class AssistantEvent:
     control: Optional[dict] = None   # main HUD system controls, separate from debug
     schedule_hud: Optional[dict] = None  # Lịch trình / Timeline / Tasklist HUD
     proposal: Optional[dict] = None  # R4 background proposal preview card ({} = đóng)
+    hub: Optional[dict] = None       # Universal Hub full snapshot ({items: []} = đóng)
 
 
 class AssistantBus:
@@ -135,6 +137,13 @@ class AssistantBus:
             self.set_ui_target("hud")
         self._put(AssistantEvent(proposal=data))
 
+    def emit_hub(self, snapshot):
+        """Gửi full snapshot Universal Hub sang main thread Tk; items rỗng = đóng."""
+        data = deepcopy(dict(snapshot)) if snapshot else {"items": []}
+        if data.get("items"):
+            self.set_ui_target("hud")
+        self._put(AssistantEvent(hub=data))
+
     def set_debug_enabled(self, enabled):
         """Stop formatting and retaining diagnostics outside a debug session."""
         if enabled:
@@ -157,12 +166,14 @@ class AssistantBus:
         # tool, đối số, kết quả, lời model/Alice). Chỉ che khóa secret và đặt trần độ
         # dài. Dữ liệu ở đây chỉ chảy MỘT CHIỀU tới panel: không code, AI hay database
         # nào được đọc lại `_debug_q` (khóa bằng test). Log file vẫn chỉ ghi metadata.
+        is_reasoning = isinstance(data, dict) and data.get("event_code") == "reasoning"
+        text_limit = reasoning_config.debug_reasoning_max_text if is_reasoning else _MAX_TEXT
         event = {
             "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "category": str(category or "system").strip().lower(),
             "level": str(level or "INFO").strip().upper(),
-            "message": safe_debug_value(str(message or "")),
-            "data": safe_debug_value(data or {}),
+            "message": safe_debug_value(str(message or ""), max_text=text_limit),
+            "data": safe_debug_value(data or {}, max_text=text_limit),
             "thread": "worker" if threading.current_thread() is not threading.main_thread() else "main",
         }
         with self._debug_lock:

@@ -2,10 +2,13 @@
 
 import json
 import re
+import time
 
 from agent.results import ActionResult
+from agent.tools import _co
 from llm.gateway import ToolResult
 from utils.logger import get_logger
+from voice.fast_commands import match_confirmation
 
 logger = get_logger(__name__)
 
@@ -147,22 +150,25 @@ def debug_llm_turn(registry, turn, iteration, duration_ms):
     )
 
 
-def speakable_shortcut(registry, skip_respond_for_speakable, iteration, tool_calls, results):
-    """Return speakable tool output verbatim to skip synthesis turn when safe, else None."""
+def speakable_shortcut(registry, skip_respond_for_speakable, iteration, tool_calls, actions):
+    """Return speakable action render verbatim to skip synthesis turn when safe, else None."""
     if not skip_respond_for_speakable or iteration != 0:
         return None
-    if len(tool_calls) != 1 or len(results) != 1:
+    if len(tool_calls) != 1 or len(actions) != 1:
         return None
-    result = results[0]
-    if getattr(result, "is_error", False):
+    action = actions[0]
+    if getattr(action, "is_error", False):
+        return None
+    if getattr(action, "llm_context", ()):
         return None
     name = tool_calls[0].name
     if not registry.has(name):
         return None
     tool = registry.get(name)
-    if not getattr(tool, "speakable", False) or getattr(tool, "destructive", False):
+    if not getattr(tool, "speakable", False) or _co(getattr(tool, "destructive", False), tool_calls[0].arguments or {}):
         return None
-    text = (result.content or "").strip()
+    raw = action.render if hasattr(action, "render") else getattr(action, "content", "")
+    text = (raw or "").strip()
     if not text:
         return None
     logger.info("⚡ đọc thẳng kết quả %s (bỏ lượt soạn lời)", name)
@@ -193,3 +199,74 @@ def slow_fallback(registry, task, last_actions):
     if any(not action.is_error for action in actions):
         return SLOW_AFTER_ACTION_TEXT, False
     return SLOW_AFTER_ERROR_TEXT, False
+
+
+def defer_pending(agent, deferred) -> str:
+    """Store a pending destructive confirmation slot and format the spoken prompt."""
+    debug_tool = getattr(agent.registry, "debug_event", None)
+    if debug_tool is not None:
+        debug_tool(
+            f"Model yêu cầu {deferred['name']} — đang chờ người dùng duyệt",
+            {"name": deferred["name"], "arguments": deferred.get("arguments") or {}, "phrase": deferred.get("phrase")},
+            level="WARNING",
+        )
+    agent._ghi_nhan_tool(deferred["name"])
+    now = time.monotonic()
+    deferred["_camera_gesture_ready_at"] = now
+    deferred["_asked_at"] = now
+    agent.pending = deferred
+    shown = agent._show_pending(deferred.get("preview"))
+    look = " Xin vui lòng kiểm tra bản nháp trên màn hình giúp tôi ạ." if shown else ""
+    why = {"unsure": "Tôi chưa chắc đã nghe đúng. ", "late": "Tôi xử lý hơi lâu nên xin phép hỏi lại cho chắc chắn. "}.get(
+        deferred.get("voice"), ""
+    )
+    return (
+        f"{why}Cậu chủ có chắc chắn muốn {deferred['phrase']} không?{look} "
+        "Xin nói 'có' để tôi tiến hành, hoặc 'không' để bỏ qua ạ."
+    )
+
+
+def expire_pending(agent) -> bool:
+    """Clear and cancel pending confirmation if older than CONFIRMATION_TTL_S."""
+    asked = (agent.pending or {}).get("_asked_at")
+    if asked is None or time.monotonic() - asked <= CONFIRMATION_TTL_S:
+        return False
+    agent.pending = None
+    agent._show_pending(None)
+    if agent._task is not None:
+        agent._task.cancel("confirmation_expired")
+    agent._chot_luot("bo_giua_chung", "loi_hoi_het_han")
+    return True
+
+
+def resolve_pending(agent, user_text, reply_cls):
+    """Resolve active voice confirmation slot; returns AgentReply or None if superseded."""
+    decision = match_confirmation(user_text)
+    if agent._expire_pending():
+        if decision is None:
+            return None
+        agent._remember(user_text, EXPIRED_TEXT)
+        return reply_cls(text=EXPIRED_TEXT, emotion="neutral")
+    if decision is None:
+        agent.pending = None
+        agent._show_pending(None)
+        if agent._task is not None:
+            agent._task.cancel("superseded_by_new_request")
+        agent._chot_luot("bo_giua_chung", "nguoi_dung_noi_sang_chuyen_khac")
+        return None
+
+    act = agent.pending
+    agent.pending = None
+    agent._show_pending(None)
+    task = agent._task
+    if decision == "no":
+        text = agent._decline(act["name"], "Được, tôi không làm nữa.")
+        agent._remember(user_text, text)
+        return reply_cls(text=text, emotion="neutral", task=task)
+
+    result = agent._run_tool_direct(
+        act["name"], act["arguments"],
+        tainted=act.get("tainted", agent.is_context_tainted()),
+    )
+    agent._remember(user_text, result)
+    return reply_cls(text=result, emotion="happy", task=task)

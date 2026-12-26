@@ -10,8 +10,9 @@ Kiểu trung lập:
 
 import json
 from dataclasses import dataclass, field
-from typing import List, Protocol, runtime_checkable
+from typing import Any, List, Protocol, runtime_checkable
 
+from llm.thinking import GenerateOptions, attempt_timeout, claude_thinking_params
 from utils.config import config
 from utils.logger import get_logger
 
@@ -44,12 +45,15 @@ class Message:
     tool_results: List[ToolResult] = field(default_factory=list)  # user (kết quả tool)
     tainted: bool = False
     source_trust: str = "user"
+    provider_state: Any = None                   # ephemeral opaque blocks (never persisted)
 
 
 @dataclass
 class AssistantTurn:
     text: str = ""
     tool_calls: List[ToolCall] = field(default_factory=list)
+    thinking: str = ""                           # isolated for Debug Panel only, never TTS
+    provider_state: Any = None                   # ephemeral opaque blocks for in-turn echo
 
     @property
     def wants_tools(self) -> bool:
@@ -81,6 +85,7 @@ class ClaudeClient:
         self.client = anthropic.Anthropic(**options)
         self.model = model
         self.max_tokens = max_tokens
+        self.timeout = timeout
 
     # --- dịch Message trung lập -> định dạng Anthropic ---
     @staticmethod
@@ -89,6 +94,8 @@ class ClaudeClient:
         for m in messages:
             if m.role == "assistant":
                 content = []
+                if isinstance(m.provider_state, list):
+                    content.extend(m.provider_state)
                 if m.text:
                     content.append({"type": "text", "text": m.text})
                 for tc in m.tool_calls:
@@ -111,22 +118,55 @@ class ClaudeClient:
         return out
 
     def generate(self, *, system: str, messages: List[Message],
-                 tools: List[dict]) -> AssistantTurn:
-        resp = self.client.messages.create(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=system,
-            tools=tools,
-            messages=self._to_anthropic_messages(messages),
-        )
-        text_parts, tool_calls = [], []
+                 tools: List[dict], options: GenerateOptions = None) -> AssistantTurn:
+        max_tokens = options.max_tokens if (options and options.max_tokens) else self.max_tokens
+        req = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "system": system,
+            "tools": tools,
+            "messages": self._to_anthropic_messages(messages),
+        }
+        if options is not None:
+            think_kw, safe_max = claude_thinking_params(self.model, options.reasoning_effort, max_tokens)
+            req["max_tokens"] = safe_max
+            if think_kw:
+                budget = (think_kw.get("thinking") or {}).get("budget_tokens")
+                assert budget is None or req["max_tokens"] > budget
+                assert req.get("temperature", 1) == 1 and "tool_choice" not in req
+                req.update(think_kw)
+            per_req_timeout = attempt_timeout(self.timeout or 30.0, options)
+            if per_req_timeout is None:
+                raise TimeoutError("Claude deadline exhausted")
+            req["timeout"] = per_req_timeout
+        else:
+            req["timeout"] = self.timeout if self.timeout is not None else 30.0
+        resp = self.client.messages.create(**req)
+        text_parts, thinking_parts, opaque_blocks, tool_calls = [], [], [], []
         for block in resp.content:
-            if block.type == "text":
+            btype = getattr(block, "type", "")
+            if btype == "thinking":
+                text_val = getattr(block, "thinking", "") or ""
+                if text_val:
+                    thinking_parts.append(text_val)
+                item = {"type": "thinking", "thinking": text_val}
+                sig = getattr(block, "signature", None)
+                if sig is not None:
+                    item["signature"] = sig
+                opaque_blocks.append(item)
+            elif btype == "redacted_thinking":
+                opaque_blocks.append({"type": "redacted_thinking", "data": getattr(block, "data", "")})
+            elif btype == "text":
                 text_parts.append(block.text)
-            elif block.type == "tool_use":
+            elif btype == "tool_use":
                 tool_calls.append(ToolCall(id=block.id, name=block.name,
                                            arguments=dict(block.input)))
-        return AssistantTurn(text="".join(text_parts), tool_calls=tool_calls)
+        return AssistantTurn(
+            text="".join(text_parts),
+            tool_calls=tool_calls,
+            thinking="\n".join(thinking_parts),
+            provider_state=opaque_blocks or None,
+        )
 
 
 class OllamaLLMClient:

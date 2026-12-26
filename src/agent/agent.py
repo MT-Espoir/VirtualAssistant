@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from agent import untrusted
+from agent import reasoning as rsn
 from agent.persona import (
     PERSONA_TUNE_SYSTEM,
     parse_trait_nudges,
@@ -36,10 +36,13 @@ from agent.turn_helpers import (
     SLOW_TEXT as _SLOW_TEXT,
     clean_text as _clean_text,
     debug_llm_turn,
+    defer_pending,
+    expire_pending,
     find_missing_required,
     missing_calls_results,
     normalize_tool_calls,
     refused_result as _refused,
+    resolve_pending,
     slow_fallback,
     speakable_shortcut,
     split_emotion as _split_emotion,
@@ -51,8 +54,8 @@ from memory.short_term import ShortTermMemory
 from memory.timefmt import format_now
 from utils.config import config
 from utils.logger import get_logger
+from utils.reasoning_config import reasoning_config
 from utils.telemetry import measured
-from voice.fast_commands import match_confirmation
 from voice.recovery import VoiceUtterance
 
 logger = get_logger(__name__)
@@ -71,17 +74,24 @@ class AgentReply:
 
 class Agent:
     def __init__(self, llm: LLMClient, registry: ToolRegistry,
-                 system: str = DEFAULT_SYSTEM, max_iterations: int = 6,
+                 system: str = DEFAULT_SYSTEM, max_iterations: int = None,
                  max_history_turns: int = 10, memory_path: str = None, surface=None,
                  profile=None, auto_extract: bool = False, consolidate_every: int = 6,
                  extractor=None, persona=None, mood=None, habits=None,
                  auto_tune: bool = False, persona_tuner=None,
                  skip_respond_for_speakable: bool = False, on_pending=None,
-                 outcomes=None, task_sink=None, pending_turn_sink=None):
+                 outcomes=None, task_sink=None, pending_turn_sink=None,
+                 ambient_context_provider=None, reasoning_cfg=None):
         self.llm = llm
         self.registry = registry
         self.system = system
-        self.max_iterations = max_iterations
+        self._reasoning_cfg = reasoning_cfg or reasoning_config
+        self._explicit_max_iterations = max_iterations is not None
+        self.max_iterations = (
+            int(max_iterations) if max_iterations is not None
+            else self._reasoning_cfg.max_iterations_text
+        )
+        self.ambient_context_provider = ambient_context_provider
         self.surface = surface if surface is not None else AllTools(system)
         self.profile = profile
         self.persona = persona
@@ -228,26 +238,41 @@ class Agent:
                 "một yêu cầu độc lập (gọi công cụ nếu cần).]"
             )
 
-        messages = list(self.stm.messages()) + [Message(role="user", text=user_text)]
-        turn_guard = getattr(self.registry, "turn_guard", None)
-        final_text = ""
-        spoke_tool_output = False
-        last_actions = []
-        turn_started = time.monotonic()
         is_voice = isinstance(user_text, VoiceUtterance)
+        r_state = rsn.begin_turn_reasoning(
+            is_voice=is_voice, isolated=isolated,
+            ambient_provider=self.ambient_context_provider, cfg=self._reasoning_cfg,
+        )
+        messages = list(self.stm.messages()) + [
+            Message(role="user", text=rsn.build_initial_user_text(user_text, r_state.ambient_frozen))
+        ]
+        turn_guard = getattr(self.registry, "turn_guard", None)
+        final_text, spoke_tool_output, last_actions = "", False, []
+        turn_started = r_state.turn_started
 
+        max_iters = (
+            self.max_iterations if (self._explicit_max_iterations or not is_voice)
+            else self._reasoning_cfg.max_iterations_voice
+        )
         with (turn_guard.scope() if turn_guard is not None else nullcontext()):
-            for iteration in range(self.max_iterations):
+            for iteration in range(max_iters):
                 llm_started = time.perf_counter()
-                turn = self._generate(system=system, messages=messages, tools=tools)
+                gen_opts, turn_cap_s = rsn.options_for_state(
+                    r_state, cfg=self._reasoning_cfg, base_turn_cap_s=config.LLM_TURN_CAP_SECONDS,
+                )
+                turn = self._generate(system=system, messages=messages, tools=tools,
+                                      options=gen_opts, turn_cap_s=turn_cap_s)
                 if turn is None:
                     final_text, spoke_tool_output = self._slow_fallback(last_actions)
                     break
                 voice_late = is_voice and time.monotonic() - turn_started > config.VOICE_DEADLINE_SECONDS
-                debug_llm_turn(self.registry, turn, iteration + 1, (time.perf_counter() - llm_started) * 1000)
+                elapsed_ms = (time.perf_counter() - llm_started) * 1000
+                debug_llm_turn(self.registry, turn, iteration + 1, elapsed_ms)
+                rsn.emit_reasoning_trace(self.registry, r_state, turn, iteration + 1, elapsed_ms)
                 if self._luot is not None:
                     self._luot["so_vong"] = iteration + 1
-                messages.append(Message(role="assistant", text=turn.text, tool_calls=turn.tool_calls))
+                messages.append(Message(role="assistant", text=turn.text, tool_calls=turn.tool_calls,
+                                        provider_state=getattr(turn, "provider_state", None)))
 
                 if not turn.wants_tools:
                     final_text = turn.text
@@ -277,6 +302,13 @@ class Agent:
                     messages.append(Message(role="user", tool_results=missing_calls_results(turn.tool_calls, missing_calls)))
                     continue
 
+                repeat_results = rsn.check_repeat_calls(r_state, turn.tool_calls)
+                if repeat_results is not None:
+                    rsn.maybe_escalate(r_state, (), repeat_blocked=True,
+                                       voice_deadline_s=config.VOICE_DEADLINE_SECONDS, cfg=self._reasoning_cfg)
+                    messages.append(Message(role="user", tool_results=repeat_results))
+                    continue
+
                 try:
                     deferred = self._find_destructive(turn.tool_calls, user_text, voice_late)
                 except ActionRefused as exc:
@@ -303,12 +335,16 @@ class Agent:
                     for call in turn.tool_calls:
                         moi = them(call.name, call.arguments or {}, self.registry)
                         if moi:
-                            tools = tools + moi
+                            tools = tools + [s for s in moi if not self.registry.has(s["name"]) or self.registry.is_enabled(s["name"])]
 
-                shortcut = self._speakable_shortcut(iteration, turn.tool_calls, results)
+                shortcut = self._speakable_shortcut(iteration, turn.tool_calls, last_actions)
                 if shortcut is not None:
                     final_text, spoke_tool_output = shortcut, True
                     break
+                results = rsn.after_tool_batch(
+                    r_state, turn.tool_calls, last_actions, results, registry=self.registry,
+                    voice_deadline_s=config.VOICE_DEADLINE_SECONDS, cfg=self._reasoning_cfg,
+                )
                 messages.append(Message(role="user", tool_results=results))
             else:
                 logger.warning("Agent đạt giới hạn %d vòng công cụ", self.max_iterations)
@@ -316,6 +352,13 @@ class Agent:
                 self._danh_dau_ket("het_vong")
 
             text, emotion = _split_emotion(final_text)
+            text, gap_desc = rsn.split_gap_marker(text)
+            if gap_desc and not isolated:
+                rsn.record_capability_gap_if_verified(
+                    gap_desc, user_text=user_text, surface=self.surface,
+                    active_names={s["name"] for s in tools}, registry=self.registry,
+                    state=r_state, cfg=self._reasoning_cfg,
+                )
             text = _clean_text(text)
             if self.profile is not None:
                 try:
@@ -338,27 +381,7 @@ class Agent:
         return AgentReply(text=text, emotion=emotion, task=task)
 
     def _defer_pending(self, deferred) -> str:
-        debug_tool = getattr(self.registry, "debug_event", None)
-        if debug_tool is not None:
-            debug_tool(
-                f"Model yêu cầu {deferred['name']} — đang chờ người dùng duyệt",
-                {"name": deferred["name"], "arguments": deferred.get("arguments") or {}, "phrase": deferred.get("phrase")},
-                level="WARNING",
-            )
-        self._ghi_nhan_tool(deferred["name"])
-        now = time.monotonic()
-        deferred["_camera_gesture_ready_at"] = now
-        deferred["_asked_at"] = now
-        self.pending = deferred
-        shown = self._show_pending(deferred.get("preview"))
-        look = " Xin vui lòng kiểm tra bản nháp trên màn hình giúp tôi ạ." if shown else ""
-        why = {"unsure": "Tôi chưa chắc đã nghe đúng. ", "late": "Tôi xử lý hơi lâu nên xin phép hỏi lại cho chắc chắn. "}.get(
-            deferred.get("voice"), ""
-        )
-        return (
-            f"{why}Cậu chủ có chắc chắn muốn {deferred['phrase']} không?{look} "
-            "Xin nói 'có' để tôi tiến hành, hoặc 'không' để bỏ qua ạ."
-        )
+        return defer_pending(self, deferred)
 
     def _update_affect_and_remember(self, user_text, text, emotion, spoke_tool_output):
         if self.mood is not None:
@@ -550,25 +573,18 @@ class Agent:
         return text
 
     def _expire_pending(self):
-        asked = (self.pending or {}).get("_asked_at")
-        if asked is None or time.monotonic() - asked <= CONFIRMATION_TTL_S:
-            return False
-        self.pending = None
-        self._show_pending(None)
-        if self._task is not None:
-            self._task.cancel("confirmation_expired")
-        self._chot_luot("bo_giua_chung", "loi_hoi_het_han")
-        return True
+        return expire_pending(self)
 
     def abandoned_count(self) -> int:
         self._abandoned_llm = [t for t in self._abandoned_llm if t.is_alive()]
         return len(self._abandoned_llm)
 
-    def _generate(self, **request):
+    def _generate(self, *, turn_cap_s=None, **request):
         self._abandoned_llm = [t for t in self._abandoned_llm if t.is_alive()]
         if len(self._abandoned_llm) >= _MAX_ABANDONED_LLM:
             logger.warning("Model còn %d lượt chậm chưa xong; không mở request mới", len(self._abandoned_llm))
             return None
+        cap_s = float(turn_cap_s) if turn_cap_s is not None else float(config.LLM_TURN_CAP_SECONDS)
         box = {}
         context = contextvars.copy_context()
 
@@ -580,43 +596,17 @@ class Agent:
 
         worker = threading.Thread(target=call, daemon=True, name="llm-turn")
         worker.start()
-        worker.join(config.LLM_TURN_CAP_SECONDS)
+        worker.join(cap_s)
         if worker.is_alive():
             self._abandoned_llm.append(worker)
-            logger.warning("Model quá %.0f s; bỏ chờ lượt này", config.LLM_TURN_CAP_SECONDS)
+            logger.warning("Model quá %.0f s; bỏ chờ lượt này", cap_s)
             return None
         if "error" in box:
             raise box["error"]
         return box["turn"]
 
     def _resolve_pending(self, user_text):
-        decision = match_confirmation(user_text)
-        if self._expire_pending():
-            if decision is None:
-                return None
-            self._remember(user_text, _EXPIRED_TEXT)
-            return AgentReply(text=_EXPIRED_TEXT, emotion="neutral")
-        if decision is None:
-            self.pending = None
-            self._show_pending(None)
-            if self._task is not None:
-                self._task.cancel("superseded_by_new_request")
-            self._chot_luot("bo_giua_chung", "nguoi_dung_noi_sang_chuyen_khac")
-            return None
-
-        act = self.pending
-        self.pending = None
-        self._show_pending(None)
-        task = self._task
-        if decision == "no":
-            text = self._decline(act["name"], "Được, tôi không làm nữa.")
-            self._remember(user_text, text)
-            return AgentReply(text=text, emotion="neutral", task=task)
-
-        result = self._run_tool_direct(act["name"], act["arguments"],
-                                       tainted=act.get("tainted", self.is_context_tainted()))
-        self._remember(user_text, result)
-        return AgentReply(text=result, emotion="happy", task=task)
+        return resolve_pending(self, user_text, AgentReply)
 
     def _run_tool_direct(self, name, arguments, *, tainted=None):
         effective_taint = self.is_context_tainted() if tainted is None else bool(tainted)
@@ -677,17 +667,15 @@ class Agent:
         self._them_ket_qua(result)
         if result.status == "refused":
             logger.error("Bỏ sót cổng từ chối cho %s — registry đã chặn.", call.name)
-        if result.is_error:
-            self._ghi_nhan_tool(call.name, f"{call.name}: {result.reason}")
-            return ToolResult(tool_call_id=call.id, name=call.name, content=result.for_llm(), is_error=True)
-        self._note_habit(call.name, call.arguments)
-        content = result.render
-        ngoai = self.registry.get(call.name).untrusted_output
-        if ngoai:
-            content = untrusted.boc(content)
-        self._ghi_nhan_tool(call.name)
-        if ngoai:
+        ngoai = bool(getattr(self.registry.get(call.name), "untrusted_output", False))
+        rendered, should_taint = rsn.wrap_tool_output(result, untrusted_output=ngoai, cfg=self._reasoning_cfg)
+        if should_taint:
             self._turn_tainted = True
             if self._luot is not None:
                 self._luot["nguon_ngoai"] = True
-        return ToolResult(tool_call_id=call.id, name=call.name, content=result.for_llm(content))
+        if result.is_error:
+            self._ghi_nhan_tool(call.name, f"{call.name}: {result.reason}")
+            return ToolResult(tool_call_id=call.id, name=call.name, content=rendered, is_error=True)
+        self._note_habit(call.name, call.arguments)
+        self._ghi_nhan_tool(call.name)
+        return ToolResult(tool_call_id=call.id, name=call.name, content=rendered)

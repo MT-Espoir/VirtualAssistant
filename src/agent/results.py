@@ -25,7 +25,7 @@ REASONS = frozenset({
     "process_exit_nonzero", "storage_error", "policy_refused", "user_declined",
     "superseded_by_new_request", "suppressed_by_dnd", "invalid_arguments",
     "handler_exception", "unexpected_response", "legacy_unclassified",
-    "confirmation_expired",
+    "confirmation_expired", "unsupported_format",
 })
 
 LAYERS = frozenset({"local", "bridge", "extension", "page", "gateway", "mqtt", "node",
@@ -58,7 +58,7 @@ class ActionResult(str):
 
     def __new__(cls, render, *, name, status, reason, layer,
                 side_effect_possible=False, request_id=None, legacy=False, action_id=None,
-                evidence=()):
+                evidence=(), llm_context=(), has_untrusted_context=False):
         if status not in STATUSES or reason not in REASONS or layer not in LAYERS:
             raise ValueError(f"ActionResult sai hợp đồng: {status}/{reason}/{layer}")
         result = super().__new__(cls, render)
@@ -72,6 +72,8 @@ class ActionResult(str):
         result.request_id = request_id
         result.legacy = legacy
         result.evidence = tuple(evidence)
+        result.llm_context = tuple(dict(blk) for blk in (llm_context or ()) if isinstance(blk, dict))
+        result.has_untrusted_context = bool(has_untrusted_context)
         result.evidence_policy = None
         result.started_at = result.ended_at = 0.0
         return result

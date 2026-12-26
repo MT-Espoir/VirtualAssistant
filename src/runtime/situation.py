@@ -52,6 +52,16 @@ class SituationState:
         with self._lock:
             return self._snap
 
+    def ambient_dict(self) -> dict:
+        """Primitive ambient snapshot for Agent without exposing SituationSnapshot type."""
+        snap = self.snapshot()
+        return {
+            "presence": snap.presence, "work_mode": snap.work_mode,
+            "meeting_open": snap.meeting_open, "user_care_dnd": snap.user_care_dnd,
+            "foreground_fullscreen": snap.foreground_fullscreen,
+            "session_locked": snap.session_locked,
+        }
+
     def epoch(self) -> int:
         with self._lock:
             return self._snap.epoch

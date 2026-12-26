@@ -216,3 +216,46 @@ def test_mo_nhom_khong_tra_tool_da_co_trong_bo_loi():
         ix.select("x", reg)                            # reset trạng thái lượt
         moi = ix.expand("mo_nhom", {"nhom": nhom}, reg) or []
         assert not ({s["name"] for s in moi} & co_san), nhom
+
+
+def test_ambient_context_frozen_on_initial_user_msg_preserves_in_turn_prefix():
+    """Ambient context must stay frozen on initial user message and never mutate system prompt."""
+    from agent.agent import Agent
+    from agent.tools import Tool, ToolRegistry
+    from llm.gateway import AssistantTurn, ToolCall
+
+    reg = ToolRegistry()
+    reg.register(Tool(
+        name="ping", description="ping",
+        input_schema={"type": "object", "properties": {}},
+        handler=lambda: "pong",
+    ))
+    ticks = {"n": 0}
+
+    def changing_ambient():
+        ticks["n"] += 1
+        return {"presence": f"state_{ticks['n']}", "work_mode": False}
+
+    captured = []
+
+    class MultiRoundLLM:
+        def generate(self, *, system, messages, tools, options=None):
+            captured.append((system, list(messages), list(tools)))
+            if len(captured) == 1:
+                return AssistantTurn(text="", tool_calls=[ToolCall(id="c1", name="ping", arguments={})])
+            return AssistantTurn(text="Xong rồi #emotion: happy")
+
+    ag = Agent(MultiRoundLLM(), reg, ambient_context_provider=changing_ambient)
+    reply = ag.run("kiểm tra giúp tôi")
+    assert reply.text == "Xong rồi"
+    assert ticks["n"] == 1
+    assert len(captured) == 2
+    sys0, msgs0, _ = captured[0]
+    sys1, msgs1, _ = captured[1]
+    assert sys0 == sys1
+    assert "[Ngữ cảnh tức thời:" not in sys0
+    assert msgs0[0].text == msgs1[0].text
+    assert "[Ngữ cảnh tức thời: presence=state_1" in msgs0[0].text
+    assert msgs1[-1].tool_results and not msgs1[-1].text
+    # STM stores raw user text without transient ambient wrapper.
+    assert ag.stm.messages()[0].text == "kiểm tra giúp tôi"
