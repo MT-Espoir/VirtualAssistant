@@ -1,465 +1,245 @@
-# Trợ lý ảo tiếng Việt cho Windows
+# Lumi AI (Tiền thân là Alice) — Trợ lý Desktop Cá nhân Hiểu Ngữ Cảnh
 
-[![tests](https://github.com/MT-Espoir/VirtualAssistant/actions/workflows/tests.yml/badge.svg)](https://github.com/MT-Espoir/VirtualAssistant/actions/workflows/tests.yml)
-[![version](https://img.shields.io/badge/version-v1.0.0-blue)](CHANGELOG.md)
-[![changelog](https://img.shields.io/badge/changelog-Beta%20%E2%86%92%20v1.0.0-brightgreen)](CHANGELOG.md)
+[![Tests](https://github.com/MT-Espoir/VirtualAssistant/actions/workflows/tests.yml/badge.svg)](https://github.com/MT-Espoir/VirtualAssistant/actions/workflows/tests.yml)
+[![Version](https://img.shields.io/badge/version-v1.0.0-blue)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-Beta%20%E2%86%92%20v1.0.0-brightgreen)](CHANGELOG.md)
 
-> 📋 **Nhật ký phát hành (`Beta` → `v1.0.0`):** Xem [CHANGELOG.md](CHANGELOG.md) để theo dõi chi tiết các thay đổi giữa bản `Beta` và bản chính thức `v1.0.0` (theo chuẩn *Keep a Changelog* & *SemVer*).
-
-**In English:** a Vietnamese voice assistant for Windows. You say one sentence; an LLM picks and
-calls the right tools (apps, volume, Chrome, Gmail/Calendar, reminders, multi-source web
-research) and answers by voice, with an avatar whose expression follows its mood.
-
-- **LLM tool-calling, not keyword matching.** "Open Chrome then set volume to 60" runs both
-  steps; frequent commands skip the LLM entirely for instant response.
-- **Safety enforced in code, not in the prompt.** Hard-to-undo actions (delete, close app, send
-  mail) pass a confirmation gate the model cannot bypass. An attack-simulation suite assumes the
-  model *was* fooled and checks what the code still blocks.
-- **Two-tier, time-aware memory.** Separates lasting facts (name, preferences) from dated events,
-  so a finished appointment is not reminded again; habits are learned from repeated behavior.
-- **Swappable backends.** Gemini, Claude, or fully local via Ollama.
-- **2,360 tests** that need no microphone, API key or real apps, run on every push (Windows CI).
-
----
-
-> Nói một câu, máy tính làm việc đó. Trợ lý chạy ngay trên máy bạn, nghe tiếng Việt, tự chọn
-> công cụ để thực thi, rồi trả lời bằng giọng nói — kèm một avatar nhân vật đổi biểu cảm
-> theo tâm trạng.
+**Lumi AI** là trợ lý cá nhân chạy trên **Windows**, hiểu ngữ cảnh và giao tiếp tiếng Việt tự nhiên bằng cả **giọng nói** lẫn **văn bản**. Không chỉ thực thi lệnh đơn lẻ, Lumi ghi nhớ thông tin cá nhân có thời hạn, thích nghi phong cách trò chuyện và nhịp nghỉ ngơi cục bộ, chủ động theo dõi điều kiện nền và điều phối **hơn 60 công cụ tích hợp sẵn** — từ quản trị máy tính, đọc tài liệu, dịch màn hình đến lịch hẹn, web, Gmail/Calendar, Camera AI và nhà thông minh.
 
 ![Tổng quan hệ thống và ranh giới kết nối](assets/overview.svg)
 
-Khác với trợ lý dò từ khoá, hệ thống này dùng **LLM tự gọi công cụ** (tool-calling): bạn nói
-kiểu gì cũng được, model tự hiểu và chọn đúng việc cần làm với đúng tham số. Nói *"mở Chrome
-rồi tăng âm lượng lên 60"* thì nó làm **cả hai việc**, không dừng ở việc đầu.
+## Mục lục
 
----
+- [Bối cảnh & Điểm nổi bật](#bối-cảnh--điểm-nổi-bật)
+- [Demo](#demo)
+- [Tính năng chính](#tính-năng-chính)
+- [Cài đặt](#cài-đặt)
+- [Sử dụng & Phím tắt](#sử-dụng--phím-tắt)
+- [Bảo mật & Quyền riêng tư](#bảo-mật--quyền-riêng-tư)
+- [Hạn chế](#hạn-chế)
+- [Tài liệu & Tech Stack](#tài-liệu--tech-stack)
 
-## Demo
+## Bối cảnh & Điểm nổi bật
 
-### Teaser
+Đa số trợ lý trên máy tính chỉ ánh xạ một câu nói sang một lệnh rời rạc. Lumi AI được xây dựng như một cộng sự cá nhân dài hạn ngay trên desktop — vừa hỗ trợ công việc và điều khiển máy tính, vừa hiểu thói quen, giữ sự tập trung và luôn đặt quyền kiểm soát an toàn trong tay bạn.
 
-[![ALICE Teaser 30s](assets/alice_teaser.gif)](assets/alice_intro_30s.mp4)
+- **Hiểu ngữ cảnh & đồng hành tự nhiên:** Ghi nhớ thông tin và sự kiện có thời hạn ngay trên máy, nhận diện thói quen, điều chỉnh phong cách giao tiếp cùng biểu cảm nhân vật, và nhắc nghỉ ngơi đúng lúc khi bạn không đang họp hay bật toàn màn hình.
+- **Chủ động nhưng không làm phiền:** Phân biệt nhắc nhở thông thường với lịch hẹn tự thực thi cô lập, phát hiện trùng giờ hoặc lịch sát nhau, theo dõi nền chỉ đọc theo điều kiện bạn đặt và gom thông báo cần duyệt vào một trung tâm duy nhất.
+- **Tương tác desktop mượt mà:** Dùng giọng nói tự nhiên có nối lời liên tiếp và ngắt lời giữa chừng, hoặc gõ nhanh tiếng Việt qua thanh lệnh (`Alt+Space`) ở chế độ im lặng; câu trả lời được đọc ngay từ câu đầu khi AI đang viết tiếp.
+- **Linh hoạt nhà cung cấp AI & an toàn mặc định:** Chạy được với **Gemini, Ollama (ngoại tuyến trên máy), Claude và OpenRouter**; các thao tác nhạy cảm hoặc rủi ro luôn cần bạn xác nhận trước khi thực hiện.
 
-▶ **[Xem / tải bản MP4 1080p có âm thanh (`alice_intro_30s.mp4`)](assets/alice_intro_30s.mp4)**
-
-### Full Demo (YouTube)
-
-[![Xem Full Demo ALICE trên YouTube](https://img.youtube.com/vi/DfFXMrA3ktk/maxresdefault.jpg)](https://youtu.be/DfFXMrA3ktk)
-
-▶ **[Xem bản demo đầy đủ trên YouTube](https://youtu.be/DfFXMrA3ktk)** — gồm 5 phần quay trực tiếp trên Windows: điều khiển hệ thống & HUD tiến trình, lịch hẹn + Gmail/Calendar (MCP) & xác nhận bằng Camera AI, nghiên cứu địa điểm đa nguồn, IoT Gateway (MQTT), và chạy toàn bộ bộ kiểm thử tự động.
-
----
-
-<details>
-<summary><b>Trợ lý làm được gì</b></summary>
-
-**🖥️ Điều khiển máy tính** *(Đang phát triển)*
-Mở/đóng ứng dụng, liệt kê và chuyển cửa sổ, chỉnh âm lượng và độ sáng, xem RAM/CPU/ổ đĩa/pin.
-
-**🌐 Web & YouTube**
-Tìm kiếm rồi **đọc danh sách kết quả** cho bạn chọn số, mở trang, phát nhạc/video, tra Wikipedia.
-
-**📍 Tìm chỗ theo nhu cầu**
-Không chỉ tra tên: *"tìm quán cà phê yên tĩnh, nhiều cây, gần đây"* — trợ lý đọc nhiều nguồn
-web, đối chiếu rồi trưng kết quả kèm trích dẫn lên panel để bạn tự kiểm bằng mắt.
-
-**🎬 Điều khiển Chrome**
-Tạm dừng / phát tiếp / chuyển bài, chỉnh âm lượng video, quản lý tab — qua một tiện ích Chrome
-riêng nói chuyện với trợ lý.
-
-**📧 Email & Lịch Google**
-Đọc mail chưa đọc, xem lịch hôm nay, và **tự soạn nội dung mail** từ ý định của bạn (*"viết mail
-xin nghỉ phép gửi sếp"*) — lưu nháp hoặc gửi sau khi bạn xác nhận. Nhớ email theo tên, nên lần sau chỉ cần nói *"gửi cho sếp"* thay vì đọc cả địa chỉ.
-
-**⏰ Nhắc việc & tự động**
-Phân biệt rõ *"nhắc tôi uống nước lúc 3h"* (chỉ nhắc) với *"22h30 mở YouTube"* (tự làm thật).
-Có danh sách việc cần làm, quy trình nhiều bước (routine), bản tin sáng và cảnh báo pin yếu.
-
-**🧠 Trí nhớ**
-Nhớ tên, cách xưng hô, sở thích qua mọi phiên. Quan trọng hơn: **phân biệt việc đã xong với
-việc sắp tới** — buổi phỏng vấn lúc trưa thì tối nó biết là chuyện đã qua, không nhắc như sắp
-diễn ra nữa. Ngoài những gì bạn **nói ra**, nó còn tự đếm **hành vi lặp lại**: mở Chrome bảy
-lần, nghe một bài bốn lần thì đó là thói quen, dù bạn chưa từng nói mình thích.
-
-**🎭 Nhân cách & biểu cảm**
-Tính cách chỉnh được bằng lời (*"vui tính hơn"*, *"nghiêm túc hơn"*), tâm trạng thay đổi dần
-theo cuộc trò chuyện và **dẫn biểu cảm avatar**: vui, buồn, đang nghĩ, đang nói — và ngượng
-khi bị khen hay trêu. Càng dùng càng xưng hô thân hơn.
-
-**🗣️ Giọng riêng** *(tuỳ chọn)*
-Ngoài giọng máy sẵn có, trợ lý nói được bằng **giọng bạn tự clone từ ~3 giây thu âm**
-(VieNeu-TTS), không cần huấn luyện gì.
-
-**🖼️ Đọc màn hình** *(tắt mặc định - trong quá trình phát triển)*
-Chụp màn hình, tìm chữ bằng OCR, cuộn trang. Chỉ chạy khi bạn bật **và** đang dùng LLM trên máy.
-
-</details>
-
-<details>
-<summary><b>Alice — nhân vật trợ lý</b></summary>
+### Biểu cảm nhân vật
 
 | Rảnh | Đang nói | Đang nghĩ | Ngượng | Buồn |
 |:---:|:---:|:---:|:---:|:---:|
-| <img src="src/ui/image/default_emotion.png" width="150" alt="Alice lúc rảnh"> | <img src="src/ui/image/talk_emotion.png" width="150" alt="Alice đang nói"> | <img src="src/ui/image/thinking_emotion.png" width="150" alt="Alice đang nghĩ"> | <img src="src/ui/image/shy_emotion.png" width="150" alt="Alice ngượng"> | <img src="src/ui/image/sad_emotion.png" width="150" alt="Alice buồn"> |
+| <img src="src/ui/image/default_emotion.png" width="130" alt="Lumi lúc rảnh"> | <img src="src/ui/image/talk_emotion.png" width="130" alt="Lumi đang nói"> | <img src="src/ui/image/thinking_emotion.png" width="130" alt="Lumi đang nghĩ"> | <img src="src/ui/image/shy_emotion.png" width="130" alt="Lumi ngượng"> | <img src="src/ui/image/sad_emotion.png" width="130" alt="Lumi buồn"> |
 
-Mặc định đánh thức bằng *"trợ lý"*; muốn gọi thẳng tên thì thêm `alice` vào `WAKE_WORDS`
-trong `src/.env`.
+## Demo
 
-</details>
+> **Ghi chú:** Video demo được quay tại mốc **`v1.0.0`** (tên cũ: **Alice**). Bản hiện tại đã đổi nhận diện sang **Lumi AI** và bổ sung thêm Thanh lệnh nhanh, Khung hội thoại, Dịch màn hình phủ trực tiếp, đọc Word/Excel/PowerPoint, Sắp xếp cửa sổ nhanh và Phát giọng nói theo luồng.
 
-<details>
-<summary><b>Kiến trúc</b></summary>
+### Teaser (30 giây) — Lumi AI (Tiền thân là Alice)
 
-![Kiến trúc phân tầng và đóng gói tính năng](assets/architecture.svg)
+[![Lumi AI (Tiền thân là Alice) Teaser 30s](assets/alice_teaser.gif)](assets/alice_intro_30s.mp4)
 
-Mỗi lượt đi qua năm chặng. Ba điểm đáng chú ý trong thiết kế:
+[Xem / tải bản MP4 1080p có âm thanh](assets/alice_intro_30s.mp4)
 
-**Lệnh quen thuộc không tốn LLM.** Chỉnh âm lượng, tạm dừng nhạc, cuộn màn hình… được nhận
-dạng thẳng và chạy ngay — vừa tức thì, vừa chắc chắn chạy kể cả khi model lười gọi công cụ.
+### Full Demo (YouTube)
 
-**Việc khó hoàn tác luôn phải hỏi.** Xoá, đóng ứng dụng, gửi mail đều bị chặn lại ở một cổng
-xác nhận **nằm trong code**, nên nghe nhầm hay model hiểu sai cũng không lỡ tay.
+[![Xem Full Demo Lumi AI trên YouTube](https://img.youtube.com/vi/DfFXMrA3ktk/maxresdefault.jpg)](https://youtu.be/DfFXMrA3ktk)
 
-**Bộ nhớ hai tầng, có mốc thời gian.** Trợ lý luôn biết bây giờ là mấy giờ, và tách sự thật
-bền vững (tên, sở thích) khỏi sự kiện có hạn (cuộc hẹn) — nhờ vậy nó không nhắc mãi một việc
-đã xong.
+Gồm 5 phần quay trực tiếp trên Windows: điều khiển hệ thống & bảng tiến trình, lịch hẹn + Gmail/Lịch Google & xác nhận bằng Camera AI, nghiên cứu địa điểm đa nguồn, điều khiển điều hòa IoT, và chạy bộ kiểm thử tự động.
 
-<details>
-<summary><b>Vòng lặp an toàn &amp; Hợp đồng bằng chứng</b></summary>
+## Tính năng chính
 
-Mọi hành động rủi ro, dữ liệu sắp rời máy và nội dung từ bên ngoài đều được kiểm soát ở tầng code, thay vì chỉ trông chờ vào lời nhắc trong prompt:
+| Nhóm | Giá trị nổi bật |
+|---|---|
+| **Tương tác & Giọng nói** | Giọng nói tiếng Việt nối lời 10 giây, Thanh lệnh nhanh (`Alt+Space`) hỗ trợ chế độ Im lặng, Khung hội thoại có nút Copy, nhân bản giọng từ ~3 giây thu âm, avatar động |
+| **Hệ thống & Tệp cục bộ** | Mở/đóng app, sắp xếp cửa sổ nhanh, chỉnh âm lượng/độ sáng/thiết bị loa, phím media, theo dõi sức khỏe máy; tìm và đọc PDF, Word, Excel, PowerPoint, văn bản trong thư mục cấp phép |
+| **Dịch màn hình tại chỗ** | Kéo chọn vùng (`Alt+Shift+T`) hoặc dịch cửa sổ sang 5 ngôn ngữ, phủ bản dịch đúng vị trí gốc, không quét nền, tự tránh trình quản lý mật khẩu |
+| **Lịch, Theo dõi & Nhịp sống** | Nhắc hẹn lặp định kỳ, tự thực thi cô lập, Routine nhiều bước, bảng Lịch hợp nhất Google (`F9`), theo dõi nền, Trung tâm thông tin (`Ctrl+Shift+H`), nhắc nghỉ ngơi & thống kê hoạt động cục bộ |
+| **Trí nhớ & Cá nhân hóa** | Quan sát hành vi người dùng, ghi nhớ thông tin có thời hạn, tự động chỉnh tính cách theo bối cảnh, đồng bộ biểu cảm avatar, hỗ trợ nhiều nhà cung cấp AI và phản hồi tức thì với lệnh quen |
+| **Web, Chrome & Google** | Tra cứu thông tin đa nền tảng, phát YouTube, tóm tắt link, nghiên cứu địa điểm đa nguồn; điều khiển tab/video Chrome đúng profile; Gmail, Lịch & Danh bạ Google an toàn |
+| **Cảm biến & IoT *(tùy chọn)*** | Camera AI cục bộ (hiện diện, cử chỉ, gợi ý khuôn mặt — không lưu ảnh) và điều khiển/tự động hóa điều hòa + cảm biến môi trường qua mạng nội bộ |
 
-![Vòng lặp xử lý, chốt an toàn trong code và hợp đồng bằng chứng](assets/safety_core.svg)
+### Tương tác Desktop, Giọng nói & Cá nhân hóa
 
-</details>
+- **Giọng nói tiếng Việt tự nhiên:** Đánh thức bằng từ khóa **`lumi`**, **cửa sổ nối lời 10 giây** không cần gọi lại tên, **Chế độ làm việc** tạm bỏ gọi tên, và **ngắt lời giữa chừng** khi trợ lý đang nói.
+- **Thanh lệnh nhanh (`Alt+Space`):** Gõ tiếng Việt chuẩn (có hỗ trợ tiếng anh), nút **Dán**, chế độ **Im lặng** (chỉ hiện chữ, không phát loa), nút **Hủy** lệnh đang xử lý và bật/tắt micro tức thời.
+- **Khung hội thoại:** Xem phản hồi mới nhất cùng lịch sử trong phiên (tạm lưu trong bộ nhớ, không ghi xuống đĩa), nút **Copy / Copy hết**, tùy chọn tự mở hoặc ẩn.
+- **Avatar động & Bảng điều khiển (`F10` / `Ctrl+Shift+P`):** Kéo thả tự do, chớp mắt và đổi biểu cảm theo tâm trạng, phóng to/thu nhỏ/đổi độ mờ bằng giọng nói, ghim luôn nổi, **menu chuột phải** mở nhanh mọi công cụ và thoát an toàn. Bảng điều khiển giúp bật/tắt nhóm tính năng, webcam, IoT, chọn profile Chrome, quản lý thư mục cấp phép và quyền tác vụ nền trực quan.
+- **Nghe & nói linh hoạt:** Phát giọng nói **theo luồng** (đọc ngay câu đầu khi AI đang viết tiếp); hỗ trợ giọng trực tuyến, giọng hệ thống ngoại tuyến, **nhân bản giọng nói chỉ từ ~3 giây thu âm** (không cần huấn luyện), chỉnh tốc độ/hiệu ứng robot; nhận dạng giọng nói trực tuyến hoặc **Whisper ngoại tuyến** (tự sửa lỗi phiên âm từ tiếng Anh xen tiếng Việt). Hỗ trợ tùy chọn **micro không dây ESP32** truyền âm thanh mã hóa trong mạng nội bộ, lọc nhiễu thời gian thực và nhận diện giọng chủ máy để bỏ qua tiếng TV/video.
+- **Trí nhớ cá nhân & Nhân cách thích nghi:** Ghi nhớ tên, cách xưng hô, địa điểm mặc định, ghi chú và **sự kiện có thời hạn** (tự biết việc đã qua/sắp tới và tự hết hạn); hỗ trợ **quên mục cụ thể**, **xuất toàn bộ** hoặc **xóa sạch**. Có thể đổi phong cách giao tiếp trực tiếp bằng lời (*"vui tính hơn"*, *"nghiêm túc hơn"*, *"ấm áp hơn"*, *"về mặc định"*), đồng bộ tự nhiên với biểu cảm avatar.
+- **Đa nhà cung cấp AI & Phản hồi tức thì:** Hỗ trợ **Google Gemini** (khuyến nghị, tự xoay vòng mô hình theo hạn mức), **Ollama** (chạy cục bộ không cần Internet), **Anthropic Claude** và **OpenRouter**. Các lệnh quen thuộc (âm lượng, media, cuộn/chụp/dịch màn hình, sắp xếp cửa sổ, mở bảng điều khiển/lịch, hẹn tắt điều hòa, chỉnh avatar/tính cách) chạy **tức thì không tốn lượt gọi AI**.
 
-<details>
-<summary><b>Luồng xử lý giọng nói (Half-Duplex)</b></summary>
+### Điều khiển Windows, Tệp cục bộ & Dịch màn hình
 
-Giữ micro mở liên tục nhưng tách biệt pha nghe và pha nói để tránh tự nghe nhầm giọng chính mình, đồng thời chặn câu nhận dạng mờ trước khi thực thi:
+- **Quản lý ứng dụng & cửa sổ:** Mở/đóng ứng dụng (tự tìm ứng dụng đã cài trên Start Menu/Desktop; hỏi xác nhận trước khi đóng), mở tệp/thư mục trong phạm vi cấp phép; liệt kê, chuyển và **sắp xếp bố cục cửa sổ tức thì** (chia nửa trái/phải, căn giữa, phóng to, thu nhỏ, khôi phục).
+- **Âm thanh, màn hình & sức khỏe máy:** Chỉnh **âm lượng hệ thống** (có kiểm chứng lại mức thực tế), **độ sáng màn hình**, **chuyển thiết bị âm thanh** (loa/tai nghe), điều khiển **phím media toàn hệ thống** (Spotify, VLC, Edge...); xem CPU, RAM, đa ổ đĩa, pin, mạng nội bộ; tìm ứng dụng ngốn tài nguyên và **tắt tiến trình treo** (có xác nhận); **giữ máy không tự ngủ** kèm hẹn tự tắt; điều khiển nguồn (khóa màn hình, ngủ, khởi động lại, tắt máy, hẹn giờ/hủy hẹn — có xác nhận).
+- **Tìm kiếm & đọc tệp cục bộ:** Quét tệp đệ quy theo từ khóa (tài liệu và ứng dụng `.exe`/`.lnk`), ưu tiên khớp tên chính xác và tệp mới nhất. Đọc nội dung **PDF, Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`)** và văn bản (**`.txt`, `.md`, `.csv`, `.json`**) — hỗ trợ đọc toàn bộ hoặc phần cuối để tóm tắt/hỏi đáp. Chỉ truy cập trong thư mục bạn cấp phép qua Bảng điều khiển (`F10`).
+- **Dịch & đọc màn hình tại chỗ *(tắt mặc định, bật chủ động)*:** Nhấn **`Alt+Shift+T`** kéo chọn vùng bất kỳ hoặc nói *"dịch cửa sổ này"* / *"dịch màn hình sang tiếng Việt/Anh/Nhật/Hàn/Trung"*. Tự chọn dịch trực tiếp bằng **thị giác AI đa ngôn ngữ** (khi dùng AI đám mây — không cần cài thêm OCR) hoặc **OCR cục bộ** (khi dùng AI nội bộ). Bản dịch phủ đúng tọa độ gốc, tự thích ứng nền sáng/tối, hiện dần từng đoạn và tự đóng khi chuyển cửa sổ hoặc nhấn `Esc`. Hỗ trợ thêm **chụp màn hình** (lưu cục bộ), **tìm/đọc chữ trên màn hình** và **cuộn trang bằng giọng nói**.
 
-![Luồng xử lý giọng nói bán song công, từ đánh thức và chống vọng](assets/voice_pipeline.svg)
+### Lịch hẹn, Theo dõi nền & Chăm sóc nhịp sống
 
-</details>
+- **Lịch thông minh & Tự động hóa:** Phân biệt **Nhắc nhở** (đến giờ báo) với **Hẹn tự thực thi** (đến giờ tự chạy lệnh cô lập an toàn). Đặt sự kiện/việc cần làm, dời/hủy, **tìm khung giờ trống**, **lịch lặp định kỳ**, ghi đè lịch theo ngày, hoãn nhắc, **hoàn tác**, dự trù thời gian di chuyển, **cảnh báo xung đột / lịch sát giờ**, và tự **nhắc bù** các lời nhắc bị lỡ trong lúc Không làm phiền (DND).
+- **Bảng Lịch & Quy trình nhiều bước:** Nhấn **`F9`** để xem trực quan lịch **Hôm nay**, **7 ngày tới** (gộp cả lịch cục bộ và Google Calendar) và **Danh sách việc cần làm** có thêm/sửa/hoàn tác. Hỗ trợ lưu **Quy trình nhiều bước (Routine)** để gọi chạy cả chuỗi lệnh quen dùng chỉ bằng một tên.
+- **Theo dõi nền, Bản tin & Trung tâm thông tin:** Đặt **theo dõi nền chỉ đọc** trên email hoặc trang web theo từ khóa/điều kiện ngữ nghĩa — tự báo khi có kết quả mới và dừng khi khớp. **Trung tâm thông tin (`Ctrl+Shift+H`)** gom toàn bộ thông báo, kết quả theo dõi và đề xuất cần bạn bấm **Duyệt / Từ chối** (gắn cảnh báo rõ với nội dung từ bên ngoài). Kèm **Bản tin sáng tự động** (lời chào + thời tiết + lịch hôm nay + việc cần làm) và **cảnh báo pin yếu** tự hạ độ sáng tiết kiệm pin.
+- **Chăm sóc nhịp sống & Thống kê hoạt động *(100% cục bộ)*:** Tự nhận biết lúc đang họp, toàn màn hình, phát media hay bật DND để **giữ im lặng đúng lúc**. Nhắc nghỉ ngơi nhẹ nhàng (nháy dịu trên avatar hoặc hỏi thăm bằng giọng nếu bật), nhắc làm việc khuya (chỉ chạy khi bạn đặt mốc giờ ngủ), lời chào khi mở máy hoặc quay lại bàn. Xem **thống kê hoạt động** (hôm nay / 7 ngày / 30 ngày: tổng quan, ứng dụng, phiên tập trung, xu hướng), tự phân loại/loại trừ ứng dụng và xóa sạch lịch sử — không lưu URL hay tiêu đề cửa sổ.
 
-<details>
-<summary><b>Tìm địa điểm &amp; Nghiên cứu web đa nguồn</b></summary>
+### Web, Địa điểm, Chrome & Google cá nhân
 
-Tách biệt tìm bản đồ thông thường với truy vấn mô tả mơ hồ; chỉ tổng hợp khi có sự đồng thuận từ nhiều nguồn độc lập thay vì để mô hình tự suy diễn:
+- **Thời tiết, Web & YouTube:** Xem **thời tiết tức thì** (nhiệt độ, khả năng mưa, chỉ số tia UV và gợi ý trang phục/đi lại — miễn phí, không cần khóa API). Mở web, tìm Google/Bing/YouTube hoặc tìm trong một trang cụ thể, tra **Wikipedia**, phát **YouTube** theo tên bài/video, tải & **tóm tắt link**, và tìm web rồi **đọc nội dung thật để trả lời** (hỗ trợ tùy chọn SearXNG cục bộ).
+- **Nghiên cứu địa điểm đa nguồn:** Tìm theo loại quanh đây hoặc theo tên cụ thể; nghiên cứu theo tiêu chí cảm tính (*"quán cà phê nhiều cây xanh, yên tĩnh"*) từ nhiều nguồn độc lập kèm ảnh và trích dẫn (không tự bịa). Hỗ trợ **lọc tiếp ngay trong phiên** (*"gần hơn"*, *"mở muộn hơn"*, *"rẻ hơn"*, *"điểm cao hơn"*) và mở bản đồ bằng giọng nói hoặc bấm thẻ.
+- **Điều khiển Chrome *(tùy chọn qua Extension)*:** Xem tab đang mở, mở hoặc **tái sử dụng tab cùng trang** (tránh mở trùng), **đóng tab theo từ khóa** (luôn khóa danh sách và hỏi xác nhận). Điều khiển trình phát video/nhạc (phát, tạm dừng, bài kế/trước, tua tới/lùi theo giây, chỉnh âm lượng riêng của video — có kiểm chứng trạng thái). Cho phép **chọn và đặt tên cố định đúng profile Chrome** ngay trên Bảng điều khiển (`F10`).
+- **Gmail, Lịch Google & Danh bạ *(tùy chọn qua cầu nối cục bộ)*:** **Danh bạ cục bộ** lưu tên → email để gọi theo tên mà không lộ địa chỉ email của người khác lên AI đám mây. **Gmail** (hỗ trợ **nhiều tài khoản độc lập**): xem thư chưa đọc, tìm kiếm, đọc thư trên bảng, **lưu bản nháp**, **gửi email** (luôn hiện bảng xem trước để duyệt trước khi gửi; không có quyền xóa thư). **Google Calendar** *(chỉ đọc)* đồng bộ vào Bảng Lịch `F9` & Bản tin sáng; **Google Contacts** *(chỉ đọc)* hỗ trợ tra email liên hệ.
 
-![Tìm địa điểm và nghiên cứu web đa nguồn có kiểm chứng](assets/places_research.svg)
+### Camera AI cục bộ & Nhà thông minh IoT
 
-</details>
+- **Camera AI cục bộ *(tùy chọn, xử lý 100% trên máy)*:** Nhận diện hiện diện trước máy / quay lại bàn làm việc; **cử chỉ tay** (👍 / 👌) và tùy chọn **gật/lắc đầu** để xác nhận rảnh tay; **gợi ý khuôn mặt chủ máy** (mã hóa ngay trên máy, đăng ký/xóa trực tiếp trong Bảng điều khiển); hỗ trợ **lệnh giọng nói tắt webcam ngay lập tức**. Không bao giờ lưu ảnh webcam ra đĩa hay gửi ra ngoài.
+- **IoT Nhà thông minh *(tùy chọn, mạng nội bộ)*:** Đọc **nhiệt độ, độ ẩm, độ sáng** hiện tại và lịch sử đến **14 ngày** theo từng phòng; bật/tắt và hẹn giờ tắt điều hòa bằng giọng nói (chọn nhiệt độ, chế độ làm mát/tiết kiệm); **tự bật điều hòa theo nhiệt độ & hiện diện** kèm **cảnh báo nhiệt độ bằng giọng nói**.
 
-<details>
-<summary><b>Cây thư mục</b></summary>
+## Cài đặt
 
-Các phần chính (lược bớt vài thư mục cũ chưa dùng tới):
+**Yêu cầu:** Windows 10/11 · Python 3.9+ · Micro *(tùy chọn — không có micro vẫn dùng đầy đủ bằng phím tắt `Alt+Space`)*.
 
-```
-src/
-├── app.py            Điểm vào: ghép agent + avatar + giọng nói + dịch vụ nền
-├── agent/            Vòng lặp tool-calling, bề mặt tool, nhân cách & tâm trạng
-├── features/         Đăng ký công cụ theo nhóm việc: hệ thống, web, Chrome,
-│                     mail/lịch, việc cần làm, địa điểm, thời tiết, màn hình
-├── actions/          Hành động thật đứng sau: điều khiển máy, web, thời tiết
-├── memory/           Nhớ ngắn/dài hạn, thói quen, nhật ký kết quả, cảnh báo tấn công
-├── research/         Lõi đọc nhiều nguồn web rồi đối chiếu (dùng cho tìm địa điểm)
-├── llm/              Kết nối Gemini / Claude / Ollama + nội dung prompt
-├── voice/            Thu tiếng, nhận dạng, đọc thành tiếng (kể cả giọng clone), lệnh nhanh
-├── services/         Lịch nhắc, việc cần làm, danh bạ, cầu nối Chrome & Google
-├── ui/               Cửa sổ avatar (ảnh nhân vật) + panel HUD dùng chung
-├── utils/            Cấu hình, log, chuẩn hoá văn bản, mô tả thứ sắp rời máy
-└── evals/            Đo độ tin cậy chọn công cụ + chi phí mỗi lượt
-mcp_servers/          Máy chủ Gmail + Lịch Google (chạy local)
-packaging/            Launcher 1-icon + script cắt ảnh avatar và icon
-chrome_extension/     Tiện ích Chrome (nằm ngoài repo)
-tests/                2.360 test, không cần micro hay API key
-```
+### 1. Cài đặt thư viện
 
-`features/` khai báo *model được thấy công cụ nào*, `actions/` là phần thật sự chạm vào máy —
-tách ra để thêm/bớt công cụ không phải đụng vào code hành động.
-
-</details>
-
-</details>
-
-<details>
-<summary><b>Cài đặt</b></summary>
-
-**Cần có:** Python 3.9+ · Windows · micro (tuỳ chọn — không có thì gõ phím)
-
-```bash
+```powershell
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r src/requirements.txt
 ```
 
-Rồi chọn **một** nguồn LLM và tạo file `src/.env`:
+### 2. Tạo file cấu hình tối thiểu `src/.env`
 
-<details>
-<summary><b>Gemini</b> — nhanh, miễn phí, khuyến nghị</summary>
+Tạo mới file `src/.env` (repo không kèm file mẫu) và cấu hình **một** nhà cung cấp AI (khuyến nghị **Google Gemini**):
 
 ```env
 LLM_PROVIDER=gemini
-GEMINI_API_KEY=<khoá của bạn>
-GEMINI_MODELS=gemini-3.1-flash-lite:15:500,gemini-flash-lite-latest:0:0
+GEMINI_API_KEY=<khoá_API_của_bạn>
 ```
 
-Cú pháp `tên:RPM:RPD` — hết lượt model này thì tự chuyển model kế. Đặt `0:0` nếu không rõ hạn mức.
-</details>
-
 <details>
-<summary><b>Ollama</b> — chạy hẳn trên máy, không cần mạng</summary>
+<summary><b>Cấu hình cho Ollama (chạy cục bộ), Claude hoặc OpenRouter</b></summary>
 
 ```env
+# Ollama — chạy AI hoàn toàn trên máy (cài ollama.com rồi: ollama pull qwen2.5:7b-instruct)
 LLM_PROVIDER=ollama
 OLLAMA_MODEL=qwen2.5:7b-instruct
-```
 
-Cài [Ollama](https://ollama.com) rồi `ollama pull qwen2.5:7b-instruct`. Model **phải hỗ trợ
-tool-calling**. Model càng nhỏ chọn công cụ càng kém — dưới 7B thường không dùng được.
-</details>
-
-<details>
-<summary><b>Claude</b></summary>
-
-```env
+# Anthropic Claude
 LLM_PROVIDER=claude
-ANTHROPIC_API_KEY=<khoá của bạn>
-```
-</details>
+ANTHROPIC_API_KEY=<khoá_API_của_bạn>
 
-</details>
-
-<details>
-<summary><b>Chạy</b></summary>
-
-```bash
-cd src && python app.py
-```
-
-Double-click `launch_assistant.vbs` để chạy ẩn terminal. Panel debug mặc định tắt;
-nhấn `F10`, mở nhóm **Dịch vụ** trong bảng điều khiển và bật **Bảng chẩn đoán** khi cần.
-Công tắc này chỉ áp dụng cho phiên hiện tại. Khi panel đang bật, `F12` ẩn/hiện cửa sổ.
-Có thể khởi động trực tiếp với `python app.py --debug-panel` hoặc đặt
-`DEBUG_PANEL_ENABLED=true` nếu muốn mở debug ngay từ đầu phiên.
-
-Mặc định phải gọi tên trước: **"trợ lý, mở Chrome"**. Nói *"trợ lý, chế độ làm việc"* để tạm
-tắt phần gọi tên, *"chế độ bình thường"* để bật lại. Không có micro thì trợ lý tự chuyển sang
-gõ phím.
-
-Thử vài câu:
-
-```
-trợ lý, mở Chrome rồi tăng âm lượng lên 60
-trợ lý, thời tiết Đà Lạt hôm nay thế nào
-trợ lý, nhắc tôi uống nước sau 10 phút
-trợ lý, tìm thông tin về trạm vũ trụ ISS
-trợ lý, hôm nay tôi có lịch gì
-trợ lý, vui tính hơn chút đi
+# OpenRouter
+LLM_PROVIDER=openrouter
+OPENROUTER_API_KEY=<khoá_API_của_bạn>
+OPENROUTER_MODEL=google/gemini-3.5-flash-lite
 ```
 
 </details>
 
 <details>
-<summary><b>Cấu hình</b></summary>
+<summary><b>Tích hợp tùy chọn (Gmail & Lịch Google, Giọng clone ~3 giây, Chrome, Camera AI)</b></summary>
 
-Toàn bộ tham số nằm trong `src/utils/config.py`, ghi đè được bằng `src/.env`. Những mục hay dùng:
+- **Gmail, Lịch & Danh bạ Google (cầu nối cục bộ):** *(cần đặt file OAuth client `credentials.json` từ Google Cloud vào `mcp_servers/` trước khi chạy `--setup`)*
+  ```powershell
+  pip install -r mcp_servers/requirements.txt
+  python mcp_servers/google_personal.py --setup
+  ```
+  Thêm vào `src/.env`:
+  ```env
+  MCP_ENABLED=true
+  MCP_COMMAND=<đường dẫn python môi trường ảo>
+  MCP_ARGS=<đường dẫn tuyệt đối tới mcp_servers/google_personal.py>
+  MCP_TOOL_PREFIX=gws_
+  ```
+- **Giọng clone VieNeu-TTS (~3 giây thu âm, không cần huấn luyện):**
+  ```env
+  TTS_ENGINE=vieneu
+  VIENEU_REF_AUDIO=<đường dẫn tuyệt đối tới file .wav mẫu>
+  ```
+- **Điều khiển Chrome:** mở `chrome://extensions` → bật **Developer mode** → chọn *Load unpacked* → trỏ tới thư mục `chrome_extension/`, sau đó chọn và đặt tên profile trong Bảng điều khiển (`F10`).
+- **Camera AI cục bộ (tự tải và kiểm tra toàn vẹn các mô hình cần thiết):**
+  ```powershell
+  python packaging/install_camera_models.py
+  python -m pip install --no-deps -r src/requirements-gesture.txt
+  python packaging/install_camera_models.py --gesture
+  ```
 
-| Biến | Mặc định | Ý nghĩa |
-|---|---|---|
-| `LLM_PROVIDER` | `ollama` | `gemini` \| `claude` \| `ollama` |
-| `ROUTER_MODE` | `auto` | `auto` tự tắt bước phân loại với model mạnh để bớt một lượt gọi |
-| `SILENCE_DURATION` | `1.5` | Im lặng bao nhiêu giây thì coi là bạn đã nói xong |
-| `WAKE_WORDS` | `trợ lý,Alice,…` | Từ đánh thức, cách nhau bởi dấu phẩy |
-| `REQUIRE_WAKE_WORD` | `true` | Tắt nếu muốn ra lệnh trực tiếp |
-| `INPUT_MODE` | `auto` | `auto` \| `voice` \| `text` |
-| `TTS_SPEED` | `1.0` | Tốc độ đọc; `TTS_ROBOT=true` cho giọng robot |
-| `PERSONA_ENABLED` | `true` | Nhân cách + tâm trạng dẫn biểu cảm avatar |
-| `LTM_AUTO_EXTRACT` | `true` | Tự đúc kết trí nhớ dài hạn; đặt `false` để bớt lượt gọi LLM |
-| `SCREEN_CONTROL_ENABLED` | `false` | Đọc màn hình — chỉ chạy với LLM trên máy |
-| `MCP_ENABLED` | `false` | Bật Gmail & Lịch Google |
-| `BROWSER_BRIDGE_ENABLED` | `true` | Cầu nối Chrome; tắt nếu chưa cài tiện ích |
-| `CAMERA_ENABLED` | `true` | Dùng webcam cho hiện diện và cử chỉ; xem mục **Camera (tuỳ chọn)** bên dưới |
-| `HABITS_ENABLED` | `true` | Đếm hành vi lặp lại để nhận ra thói quen |
-| `FAST_COMMANDS` | `true` | Lệnh quen chạy thẳng, không tốn lượt gọi LLM |
-| `BARGE_IN` | `true` | Cho phép nói chen ngang lúc trợ lý đang đọc |
-| `AVATAR_SCALE` | `0.7` | Cỡ cửa sổ avatar (0.4–1.5); `AVATAR_OPACITY` chỉnh độ mờ |
-| `DEBUG_PANEL_ENABLED` | `false` | Mở panel debug ngay đầu phiên khi bật tường minh; launcher mặc định tắt |
-| `WEATHER_DEFAULT_LOCATION` | `Hà Nội` | Nơi mặc định khi hỏi thời tiết |
+</details>
 
-Danh sách đầy đủ (hơn 90 biến) nằm ngay trong `src/utils/config.py`, mỗi biến một dòng chú
-thích.
+### 3. Khởi chạy
 
-### Bật Gmail & Lịch Google
-
-Máy chủ chạy **local**, dùng OAuth của chính bạn, token nằm trên máy bạn.
-
-```bash
-cd mcp_servers
-pip install -r requirements.txt
-python google_personal.py --setup      # mở trình duyệt để bạn cấp quyền
+```powershell
+cd src
+python app.py
 ```
 
-Tạo OAuth client (Desktop) trong Google Cloud Console, tải `credentials.json` về đặt cạnh file
-trên, rồi thêm vào `src/.env`:
+> **Mẹo:** Muốn chạy ẩn cửa sổ terminal, bạn có thể sửa đường dẫn Python trong [`launch_assistant.vbs`](launch_assistant.vbs) cho khớp máy mình rồi mở trực tiếp *(mặc định file đang trỏ đường dẫn mẫu)*.
 
-```env
-MCP_ENABLED=true
-MCP_COMMAND=<đường dẫn python của môi trường ảo>
-MCP_ARGS=<đường dẫn tuyệt đối tới mcp_servers/google_personal.py>
-MCP_TOOL_PREFIX=gws_
+## Sử dụng & Phím tắt
+
+Gọi bằng từ khóa **`lumi`** (hỗ trợ thêm `trợ lý`, `tro ly`, `jarvis`, `ying`, `assistant`) hoặc nhấn **`Alt+Space`** để gõ lệnh trực tiếp:
+
+```text
+Lumi, mở Chrome rồi tăng âm lượng lên 60
+Lumi, chia đôi cửa sổ Chrome sang bên trái
+Lumi, tìm file báo cáo mới nhất trong thư mục tài liệu
+Lumi, dịch cửa sổ này sang tiếng Việt
+Lumi, nhắc tôi uống nước sau 10 phút
+Lumi, hôm nay thời tiết thế nào và tôi có lịch gì
 ```
 
-### Bật giọng riêng (clone từ ~3 giây thu âm)
+*(Với lệnh dịch màn hình, hãy bật tính năng Dịch/OCR màn hình trước trong Bảng điều khiển `F10`. Mọi công tắc bật/tắt trên Bảng điều khiển đều được tự động lưu giữa các lần mở.)*
 
-Mặc định trợ lý đọc bằng gTTS (cần mạng). Muốn nó nói bằng giọng bạn thì thu một đoạn ngắn,
-rõ tiếng, không tạp âm — rồi trỏ vào:
+### Phím tắt chính
 
-```env
-TTS_ENGINE=vieneu
-VIENEU_REF_AUDIO=<đường dẫn tuyệt đối tới file .wav mẫu>
-```
+| Phím tắt | Chức năng |
+|---|---|
+| `Alt+Space` | Bật / ẩn Thanh lệnh nhanh |
+| `Ctrl+Shift+M` | Tắt / bật micro tức thời |
+| `Ctrl+Shift+H` | Mở Trung tâm thông tin |
+| `F10` / `Ctrl+Shift+P` | Mở / ẩn Bảng điều khiển |
+| `Alt+Shift+T` | Kéo chọn vùng dịch màn hình phủ trực tiếp |
+| `F9` | Mở / ẩn bảng Lịch & Việc cần làm |
+| `Esc` *(trên Avatar)* | Ẩn nhanh các khung/lớp phủ đang mở thay vì thoát ứng dụng |
 
-Clone thẳng từ đoạn mẫu, **không huấn luyện gì**. Nạp model mất 13–15 giây ở lần đọc đầu,
-sau đó tiếng đầu ra trong khoảng 1,4–1,5 giây. Đoạn thu mẫu là dữ liệu cá nhân — để trên máy,
-đừng đưa lên repo.
+## Bảo mật & Quyền riêng tư
 
-### Bật điều khiển Chrome
+- **Xác nhận bắt buộc trước thao tác rủi ro:** Đóng ứng dụng, tắt tiến trình, điều khiển nguồn, đóng tab Chrome, gửi email (luôn hiện bảng xem trước), xóa dữ liệu/trí nhớ và truy cập ngoài thư mục cấp phép đều yêu cầu bạn xác nhận rõ ràng — tự hết hạn sau 60 giây nếu bỏ qua.
+- **Chống dẫn dụ lệnh & cô lập tác vụ nền:** Nội dung lấy từ bên ngoài (trang web, email, chữ trên màn hình) luôn được tách biệt khỏi câu lệnh của bạn; các tác vụ hẹn giờ tự thực thi chạy trong phạm vi cô lập an toàn.
+- **Kiểm soát chặt tệp & màn hình:** Chỉ đọc tệp trong các thư mục bạn cấp phép qua Bảng điều khiển (`F10`); tự chặn tệp nhạy cảm (`.env`, khóa bí mật, token, cơ sở dữ liệu) và đường dẫn hệ thống/mạng. Dịch màn hình chỉ chụp khi bạn yêu cầu, không quét nền, tự ẩn khóa bí mật và tự từ chối cửa sổ trình quản lý mật khẩu (KeePass, Bitwarden, 1Password, Windows Security...).
+- **Dữ liệu cá nhân ở lại trên máy:** Trí nhớ, lịch hẹn, thống kê hoạt động (không lưu URL hay tiêu đề cửa sổ), token đăng nhập Google, giọng mẫu và mẫu khuôn mặt mã hóa đều lưu cục bộ; nhật ký hệ thống không ghi lại lời thoại; Camera AI không bao giờ lưu hay tải ảnh lên mạng.
+- **Quyền nhạy cảm tắt mặc định & kết nối an toàn:** Dịch màn hình, Gmail/Lịch Google và các quyền học nền đều tắt sẵn cho đến khi bạn chủ động bật. Kết nối tới Chrome chỉ mở nội bộ trên máy tính; âm thanh từ micro ESP32 tùy chọn được mã hóa đầu-cuối trong mạng LAN.
 
-Vào `chrome://extensions` → bật Developer mode → *Load unpacked* → chọn thư mục
-`chrome_extension/`. Sau mỗi lần sửa tiện ích nhớ bấm **Reload**.
+> Chi tiết kỹ thuật, sơ đồ luồng xử lý và thiết kế kiến trúc hệ thống: xem **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
-</details>
+## Hạn chế
 
-<details>
-<summary><b>Kiểm thử</b></summary>
+- **Chỉ hỗ trợ Windows:** Phụ thuộc các giao diện hệ thống của Windows (cửa sổ, âm thanh, phím tắt toàn cục).
+- **Phụ thuộc năng lực mô hình AI:** Các mô hình đám mây (Gemini, Claude...) chọn công cụ và xử lý câu nhiều bước ổn định hơn mô hình cục bộ cỡ nhỏ trên Ollama; chế độ dịch màn hình đa ngôn ngữ bằng thị giác chỉ khả dụng với AI đám mây (dùng Ollama cần cài thêm Tesseract OCR).
+- **Chưa có khử vọng âm phần cứng:** Khi dùng loa ngoài cùng micro máy tính thông thường, khả năng ngắt lời giữa chừng có giới hạn — dùng tai nghe sẽ cho trải nghiệm ổn định nhất.
+- **Tính năng nhạy cảm tắt sẵn:** Dịch/OCR màn hình (`Alt+Shift+T`), Gmail/Lịch Google và các quyền học nền cần được bạn chủ động bật trong Bảng điều khiển (`F10`) hoặc cấu hình thêm trước khi dùng.
+- **Phụ thuộc nguồn ngoài khi chưa cấu hình bổ sung:** Việc đọc kết quả web phụ thuộc cấu trúc trang đích nếu chưa bật SearXNG cục bộ; lệnh điều hòa IoT chỉ xác nhận đã gửi tín hiệu hồng ngoại chứ chưa đọc ngược được trạng thái vật lý của máy lạnh.
 
-```bash
-pip install -r requirements-dev.txt
-pytest
-```
+## Tài liệu & Tech Stack
 
-2.360 test — **không** mở ứng dụng thật, không cần micro hay API key (LLM và các hành động đều
-được thay bằng bản giả). GitHub Actions chạy lại toàn bộ trên Windows mỗi lần push; các test
-cần tiện ích Chrome tự bỏ qua khi bản clone không có thư mục `chrome_extension/`. Trong đó có một bộ **mô phỏng tấn công** chạy như test hồi
-quy: nó *giả định model đã bị lừa*, rồi kiểm xem code còn chặn được tới đâu — vì câu hỏi đáng
-hỏi không phải "model có bị lừa không" mà "lúc bị lừa thì thiệt hại tới đâu".
+### Tài liệu
 
-Ngoài ra có bộ đo riêng để kiểm xem model chọn công cụ đúng đến đâu và mỗi lượt tốn bao nhiêu
-lần gọi LLM:
+| Tài liệu | Nội dung |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Kiến trúc cấp cao, luồng xử lý, nguyên tắc an toàn & đánh đổi thiết kế |
+| [CHANGELOG.md](CHANGELOG.md) | Nhật ký phát hành (`Beta` → `v1.0.0`) theo Keep a Changelog & SemVer |
+| [packaging/iot/README.md](packaging/iot/README.md) | Hướng dẫn cài đặt IoT MQTT Gateway (Mosquitto) |
 
-```bash
-cd src && python -m evals.run_eval --gap=9
-```
+### Tech Stack
 
-</details>
-
-<details>
-<summary><b>IoT (Đang phát triển - Chưa hoàn chỉnh)</b></summary>
-
-Gateway IoT chạy độc lập với cửa sổ Alice, kết nối broker tại `192.168.2.19:1883`.
-Alice nhận nhiệt độ, độ ẩm, danh sách thiết bị và cảnh báo nhiệt độ; webcam laptop
-chỉ báo có người trong phòng, không nhận diện danh tính hoặc lưu khung hình.
-Hướng dẫn cấu hình broker, Windows Service, nhiều phòng và hợp đồng lệnh A/C nằm ở
-[`packaging/iot/README.md`](packaging/iot/README.md). Lệnh thủ công dùng payload
-`on 24 cool` hoặc `off` theo giao thức hiện có; tự động bật vẫn tắt mặc định
-cho tới khi kiểm tra đường cảm biến, camera và IR trên phần cứng thật.
-Broker Mosquitto portable nằm trong dự án; chạy `packaging/iot/start-broker.ps1`
-sau bước `setup-broker.ps1` để thử MQTT tại `192.168.2.19:1883`.
-
-</details>
-
-<details>
-<summary><b>Camera (tuỳ chọn)</b></summary>
-
-Alice có thể dùng webcam của máy làm "giác quan" phụ. Mọi xử lý chạy **trên máy bạn**; trợ lý không lưu ảnh và không gửi hình hay kết quả nhận diện cho LLM.
-
-| Khả năng | Dùng để làm gì | Mặc định |
-|---|---|---|
-| **Hiện diện** | Biết bạn có đang ngồi trước máy; lời chào khi bạn quay lại là tuỳ chọn (`CAMERA_WORKSTATION_RETURN_MODE`) | Bật |
-| **Cử chỉ tay** | Giơ 👍 hoặc dấu OK khoảng 0,7 giây để trả lời "đồng ý" khi Alice hỏi xác nhận; 👍 cũng được hiểu là lời khen | Bật khi camera bật |
-| **Gật / lắc đầu** | Trả lời "đồng ý" / "không" mà không cần nói | Tắt |
-| **Gợi ý khuôn mặt chủ máy** | Gợi ý máy đang có đúng chủ ngồi trước, *không* dùng để xác thực | Tắt |
-| **Biểu cảm** | Thử nghiệm: ước lượng biểu cảm, chỉ hiện ở panel debug | Tắt |
-
-Cử chỉ và gật/lắc đầu chỉ trả lời được một câu hỏi xác nhận **đang chờ sẵn**; khi Alice chưa hỏi gì, chúng không kích hoạt lệnh nào.
-
-**Điều khiển:** Nói *"Alice tắt camera"*: lệnh này chạy thẳng ở máy, không qua LLM.
-
-**Cài đặt:** các model nhận diện không đi kèm repo và không tự tải khi khởi động. Cài một lần, bằng đúng Python đang chạy Alice (script kiểm SHA-256 từng model):
-
-```bash
-python packaging/install_camera_models.py             # hiện diện + khuôn mặt
-python -m pip install --no-deps -r src/requirements-gesture.txt
-python packaging/install_camera_models.py --gesture   # cử chỉ tay
-```
-
-Biến cấu hình chính là `CAMERA_ENABLED` (mặc định `true`). Tốc độ nhận diện thực tế phụ thuộc webcam, ánh sáng và tải máy.
-
-**Riêng tư:**
-
-- Không lưu ảnh. Khung hình xem trước chỉ nằm trong RAM khi panel debug mở.
-- Khuôn mặt chủ máy được lưu dưới dạng vector đã mã hoá bằng Windows DPAPI, chỉ sau khi bạn đồng ý đăng ký, và xoá được bất cứ lúc nào. Gợi ý khớp không đổi hồ sơ và không cấp quyền gì.
-- Tạm dừng camera là đóng hẳn webcam.
-
-Thiết kế và ranh giới dữ liệu: [đặc tả](docs/camera_ai_spec.md), [kiến trúc](docs/camera_ai_architecture.md), [riêng tư/bảo mật](docs/camera_ai_security_privacy.md).
-
-</details>
-
-<details>
-<summary><b>Bảo mật &amp; riêng tư</b></summary>
-
-![Ranh giới bảo mật, cảm biến cục bộ và cầu nối ngoại vi](assets/privacy_bridges.svg)
-
-- Cầu nối Chrome chỉ lắng nghe ở `127.0.0.1` và **chỉ nhận kết nối từ tiện ích**, website
-  không giả mạo được.
-- Hành động khó hoàn tác bị chặn ở cổng xác nhận **trong code**, không phụ thuộc model.
-- Nội dung từ bên ngoài (trang web, thân email) được **đánh dấu là dữ liệu, không phải lệnh**
-  trước khi đưa vào prompt.
-- Thứ **sắp rời máy** (địa chỉ nhận, tên miền sắp mở) được tách ra và trưng lên panel trước khi
-  hỏi — vì tai không phân biệt được `google.com.evil.example` với `google.com`, còn mắt thì có.
-- Đóng ứng dụng chạy qua danh sách tham số, không qua shell — không chèn lệnh được.
-- Mỗi lượt ghi một dòng **nhật ký kết quả**, và `cd src && python -m memory.alerts` soi nhật ký đó tìm
-  dấu hiệu bị tấn công — vì mọi lớp phòng ngừa chỉ nâng chi phí tấn công chứ không triệt tiêu,
-  mà không biết mình đã bị chọc thủng thì mất luôn cơ hội phản ứng.
-- Hồ sơ, nhân cách, danh bạ, token Google, giọng thu để clone đều nằm trên máy bạn và đã được
-  loại khỏi repo.
-- Đọc màn hình **tự tắt** khi dùng LLM trực tuyến, để nội dung màn hình không rời máy.
-
-</details>
-
-<details>
-<summary><b>Hạn chế đã biết</b></summary>
-
-- **Windows only** — điều khiển hệ thống dựa vào thư viện riêng của Windows.
-- **Chất lượng phụ thuộc model.** Model nhỏ chạy máy hay chọn sai hoặc quên gọi công cụ; hệ
-  thống có sẵn nhiều lớp bù nhưng không thay thế được model tốt.
-- **Chưa khử vọng âm.** Ngắt lời giữa chừng hoạt động nhưng không hoàn hảo vì micro vẫn nghe
-  thấy chính giọng trợ lý.
-- **Đọc kết quả tìm kiếm dựa vào cấu trúc trang Google/DuckDuckGo** — hai trang này đổi giao
-  diện thì phải chỉnh lại.
-- **Nội dung web và chữ trên màn hình là dữ liệu không đáng tin.** Trợ lý có thể bị dẫn dụ bởi
-  chỉ dẫn giấu trong đó; cổng xác nhận là lớp phòng vệ chính.
-
-Danh sách đầy đủ các lỗi và điểm nghẽn đã biết, kèm trạng thái đã sửa hay còn mở, nằm trong
-[báo cáo đánh giá kiến trúc](docs/architectural_audit_report.md).
-
-</details>
-
-<details>
-<summary><b>Tech Stack &amp; Acknowledgments</b></summary>
-
-### Core Dependencies
-- **[python-dateutil](https://github.com/dateutil/dateutil)** — RFC 5545 `RRULE` recurrence expansion.
-- **[Pydantic](https://github.com/pydantic/pydantic)** — Strict schema validation for the LLM-to-Core contract.
-
-### Architectural Inspirations
-This scheduling core is written from scratch as a local-first, deterministic module, drawing architectural inspiration from:
-- **[APScheduler](https://github.com/agronholm/apscheduler)** — Single next-wakeup timer pattern, misfire grace periods, and reminder coalescing.
-- **[recurring-ical-events](https://github.com/niccokunzmann/recurring-ical-events)** — Window-based lazy recurrence expansion, `EXDATE`, and `RECURRENCE-ID` single-occurrence overrides.
-- **[Cal.com](https://github.com/calcom/cal.com)** — Separation between recurring availability/routines and date-specific overrides.
-- **[portion](https://github.com/AlexandreDecamps/portion)** — Half-open interval algebra for deterministic conflict detection and free-slot subtraction.
-
-</details>
+| Nhóm vai trò | Công nghệ chính |
+|---|---|
+| **Nền tảng & Lưu trữ** | Python 3.9+ (Windows) · SQLite (WAL) · JSON nguyên tử / `.env` · `cryptography` (AES-256-GCM) · Windows DPAPI |
+| **AI & Định tuyến** | Google Gemini API (xoay model) · Ollama (local) · Anthropic Claude · OpenRouter · ONNX Runtime (định tuyến ngữ nghĩa INT8) |
+| **Giọng nói & Âm thanh** | PyAudio · Silero VAD · GTCRN (lọc nhiễu) · SpeechRecognition / Whisper (`faster-whisper`) · gTTS / pyttsx3 / Piper / VieNeu-TTS · `sherpa-onnx` *(tùy chọn)* |
+| **Giao diện & Hệ thống** | Tkinter + Pillow · Win32 API (`ctypes` / `pywin32`) · `psutil` · `pycaw` · `screen-brightness-control` · Tesseract OCR *(tùy chọn)* |
+| **Tài liệu & Lập lịch** | PyMuPDF (`.pdf`) · `python-docx` (`.docx`) · Office XML chuẩn Python (`.xlsx`, `.pptx`) · Pydantic · `python-dateutil` |
+| **Tích hợp & Cảm biến** | Chrome MV3 Extension (WebSocket) · MCP / FastMCP (stdio — Google Calendar, Gmail, Contacts) · `paho-mqtt` + Mosquitto (IoT LAN) · OpenCV Zoo (YuNet / SFace) & MediaPipe *(Camera AI tùy chọn)* |

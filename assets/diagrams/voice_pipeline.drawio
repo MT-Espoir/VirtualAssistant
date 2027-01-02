@@ -1,235 +1,270 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<mxfile host="drawio" version="32.8.0">
-  <diagram name="Luong giong noi Half-Duplex" id="d4-voice-pipeline">
-    <mxGraphModel dx="1520" dy="840" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1520" pageHeight="840" math="0" shadow="0" background="#ffffff">
+<mxfile host="drawio" version="26.0.0">
+  <diagram name="Voice Pipeline" id="voice-pipeline">
+    <mxGraphModel dx="1680" dy="880" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1680" pageHeight="880" background="#ffffff">
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
 
         <!-- Title -->
-        <mxCell id="title" value="Luồng xử lý giọng nói · Bán song công (Half-Duplex), Từ đánh thức &amp; Chống vọng" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Segoe UI,Arial,sans-serif;fontSize=22;fontStyle=1;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="1">
-          <mxGeometry x="60" y="20" width="1380" height="30" as="geometry" />
-        </mxCell>
-        <mxCell id="subtitle" value="Giữ micro mở liên tục, chặn câu nhận dạng mờ trước khi chạy lệnh, và xả đuôi vọng âm để trợ lý không tự nghe nhầm mình" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontColor=#475569;convertToSvg=1;" vertex="1" parent="1">
-          <mxGeometry x="60" y="52" width="1380" height="24" as="geometry" />
+        <mxCell id="title" value="Lumi AI — Pipeline Nhận diện &amp; Xử lý Giọng nói (Voice Pipeline)" style="text;html=1;align=center;verticalAlign=middle;fontFamily=Arial;fontSize=16;fontStyle=1;fontColor=#1a237e;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="30" y="10" width="1600" height="30" as="geometry" />
         </mxCell>
 
-        <!-- Band 1: Capture & Recognition -->
-        <mxCell id="grp_hear" value="Giai đoạn 1 · Thu âm, Nhận dạng &amp; Kiểm tra độ rõ" style="swimlane;startSize=32;rounded=1;arcSize=6;html=1;whiteSpace=wrap;fillColor=#f8fafc;strokeColor=#64748b;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontStyle=1;fontColor=#1e293b;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
-          <mxGeometry x="60" y="100" width="1380" height="210" as="geometry" />
+        <!-- Lane 1: Voice Intake & Recognition -->
+        <mxCell id="lane_in" value="1. Thu âm, Lọc nhiễu, Xác thực &amp; Nhận dạng (Voice Intake &amp; Recognition · 16 kHz PCM Mono)" style="swimlane;startSize=30;whiteSpace=wrap;html=1;fillColor=#f5f8fc;strokeColor=#1565c0;fontFamily=Arial;fontSize=12;fontStyle=1;fontColor=#0d47a1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="30" y="55" width="1600" height="425" as="geometry" />
         </mxCell>
 
-        <mxCell id="v_rec" value="&lt;b&gt;1. Thu âm liên tục&lt;/b&gt;&#xa;Giữ luồng micro mở sẵn,&#xa;tự ngắt khi người nói im 1,5 giây" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hear">
-          <mxGeometry x="30" y="60" width="220" height="86" as="geometry" />
+        <!-- Column 1: Audio Sources -->
+        <mxCell id="esp_mic" value="Micro không dây ESP32&#xa;(I2S · WebSocket LAN)" style="rounded=0;dashed=1;whiteSpace=wrap;html=1;fillColor=#eceff1;strokeColor=#455a64;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="25" y="55" width="200" height="65" as="geometry" />
         </mxCell>
-        <mxCell id="v_stt" value="&lt;b&gt;2. Nhận dạng &amp; Sửa lỗi&lt;/b&gt;&#xa;Chuyển giọng nói thành chữ&#xa;(Google / Whisper) &amp; sửa từ bị Việt hoá" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hear">
-          <mxGeometry x="300" y="60" width="250" height="86" as="geometry" />
+        <mxCell id="audio_e2ee" value="Giải mã Đầu-cuối&#xa;(Audio E2EE · AES-256-GCM)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f3e5f5;strokeColor=#6a1b9a;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="25" y="145" width="200" height="65" as="geometry" />
         </mxCell>
-        <mxCell id="d_clear" value="&lt;b&gt;3. Câu rõ ràng?&lt;/b&gt;&#xa;(đủ câu, tin cậy ≥ 45%)" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hear">
-          <mxGeometry x="610" y="48" width="230" height="110" as="geometry" />
+        <mxCell id="ws_src" value="Nguồn WebSocket&#xa;(WsAudioSource)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="25" y="235" width="200" height="60" as="geometry" />
         </mxCell>
-        <mxCell id="v_retry" value="&lt;b&gt;Mời người dùng nói lại&lt;/b&gt;&#xa;Không tự đoán lệnh mờ / cụt" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hear">
-          <mxGeometry x="930" y="42" width="200" height="58" as="geometry" />
-        </mxCell>
-        <mxCell id="v_wake" value="&lt;b&gt;4. Kiểm tra từ đánh thức&lt;/b&gt;&#xa;Bỏ qua từ khoá nếu trong 10s nối lời&#xa;hoặc đang bật Chế độ làm việc" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hear">
-          <mxGeometry x="930" y="114" width="240" height="78" as="geometry" />
-        </mxCell>
-        <mxCell id="d_wake" value="&lt;b&gt;Khớp từ&#xa;đánh thức?&lt;/b&gt;" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_hear">
-          <mxGeometry x="1220" y="102" width="140" height="96" as="geometry" />
+        <mxCell id="pc_mic" value="Micro Máy tính&#xa;(PyAudio Local)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="25" y="325" width="200" height="65" as="geometry" />
         </mxCell>
 
-        <!-- Band 2: Routing, Safety Check & Execution -->
-        <mxCell id="grp_proc" value="Giai đoạn 2 · Phân luồng lệnh &amp; Kiểm tra rủi ro giọng nói" style="swimlane;startSize=32;rounded=1;arcSize=6;html=1;whiteSpace=wrap;fillColor=#f0f7ff;strokeColor=#2563eb;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontStyle=1;fontColor=#1e3a8a;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
-          <mxGeometry x="60" y="366" width="1380" height="170" as="geometry" />
+        <!-- Column 2: Pre-Processing & VAD -->
+        <mxCell id="hpf" value="Lọc Thông cao&#xa;(High-Pass Filter)&#xa;80–100 Hz · Cắt bass / ù điện" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="285" y="135" width="210" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="gtcrn" value="Khử ồn Thời gian thực&#xa;(GTCRN Denoiser)&#xa;16 kHz FP32 · Không cần GPU" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="285" y="235" width="210" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="silero" value="Phát hiện Tiếng nói&#xa;(Silero VAD · ONNX)&#xa;Đệm đầu câu · Chốt lặng" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#fff9c4;strokeColor=#f57c00;strokeWidth=1.5;fontFamily=Arial;fontSize=11;fontStyle=1;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="285" y="330" width="210" height="70" as="geometry" />
         </mxCell>
 
-        <mxCell id="v_ignore" value="&lt;b&gt;Bỏ qua tiếng tạp&lt;/b&gt;&#xa;Quay lại bước 1 (Nghe)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_proc">
-          <mxGeometry x="1180" y="56" width="170" height="76" as="geometry" />
+        <!-- Column 3: Verification -->
+        <mxCell id="spk_ver" value="Xác thực Giọng Chủ máy&#xa;(Speaker Verification · Tùy chọn)&#xa;Lọc giọng TV / Karaoke / Người lạ" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f3e5f5;strokeColor=#6a1b9a;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="555" y="325" width="225" height="75" as="geometry" />
         </mxCell>
-        <mxCell id="v_ack" value="&lt;b&gt;Phản hồi ngắn&lt;/b&gt;&#xa;&quot;Dạ, bạn cần gì?&quot;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_proc">
-          <mxGeometry x="930" y="56" width="180" height="76" as="geometry" />
+        <mxCell id="dec_spk" value="Đúng giọng&#xa;chủ máy?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fff9c4;strokeColor=#f57c00;fontFamily=Arial;fontSize=11;fontStyle=1;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="830" y="313" width="150" height="100" as="geometry" />
         </mxCell>
-        <mxCell id="v_mode" value="&lt;b&gt;5a. Lệnh nhanh tại chỗ&lt;/b&gt;&#xa;Đổi chế độ, chỉnh tính cách,&#xa;hoặc thao tác quen (không qua AI)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_proc">
-          <mxGeometry x="580" y="52" width="260" height="84" as="geometry" />
-        </mxCell>
-        <mxCell id="v_agent" value="&lt;b&gt;5b. Gửi vào lõi xử lý AI&lt;/b&gt;&#xa;Lệnh phức tạp; nếu rủi ro cao mà độ tin cậy&#xa;&lt; 70% thì buộc hỏi xác nhận lại" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_proc">
-          <mxGeometry x="210" y="52" width="290" height="84" as="geometry" />
-        </mxCell>
-        <mxCell id="v_reply" value="&lt;b&gt;Nội dung trả lời&lt;/b&gt;&#xa;Kèm cảm xúc" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_proc">
-          <mxGeometry x="30" y="56" width="130" height="76" as="geometry" />
+        <mxCell id="drop_noise" value="Bỏ qua Tạp âm&#xa;(Drop · Không gọi STT)&#xa;Chặn kích hoạt nhầm" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffebee;strokeColor=#c62828;fontFamily=Arial;fontSize=11;fontStyle=1;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="805" y="155" width="200" height="75" as="geometry" />
         </mxCell>
 
-        <!-- Band 3: TTS Playback, Barge-in & Echo Guard -->
-        <mxCell id="grp_speak" value="Giai đoạn 3 · Phát tiếng nói (TTS) &amp; Bảo vệ chống vọng âm" style="swimlane;startSize=32;rounded=1;arcSize=6;html=1;whiteSpace=wrap;fillColor=#f0fdf4;strokeColor=#16a34a;fontFamily=Segoe UI,Arial,sans-serif;fontSize=13;fontStyle=1;fontColor=#14532d;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
-          <mxGeometry x="60" y="594" width="1380" height="150" as="geometry" />
+        <!-- Column 4: STT & Quality Gate -->
+        <mxCell id="stt" value="Nhận dạng Giọng nói&#xa;(STT · Google / Whisper)&#xa;Tùy chọn ngoại tuyến" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;strokeWidth=1.5;fontFamily=Arial;fontSize=11;fontStyle=1;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="1055" y="325" width="220" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="stt_corr" value="Sửa lỗi Phiên âm&#xa;(STT Correction)&#xa;Từ tiếng Anh xen tiếng Việt" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="1055" y="205" width="220" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="recovery" value="Kiểm độ tin &amp; Hồi phục&#xa;(Voice Recovery Gate)&#xa;Hỏi lại khi mờ / độ tin thấp" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#f3e5f5;strokeColor=#6a1b9a;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="1055" y="80" width="220" height="75" as="geometry" />
         </mxCell>
 
-        <mxCell id="v_tts_std" value="&lt;b&gt;6a. Phát bán song công (Mặc định)&lt;/b&gt;&#xa;Tạm ngưng nhận lệnh mới cho tới khi đọc xong hoàn toàn" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_speak">
-          <mxGeometry x="790" y="46" width="330" height="74" as="geometry" />
+        <!-- Column 5: Wake & Handoff -->
+        <mxCell id="wake" value="Từ khóa &amp; Nối lời&#xa;(Wake Word · 10s)&#xa;Chế độ làm việc rảnh tay" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#fff9c4;strokeColor=#f57c00;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="1340" y="80" width="230" height="75" as="geometry" />
         </mxCell>
-        <mxCell id="v_tts_barge" value="&lt;b&gt;6b. Phát kèm ngắt lời (Barge-in)&lt;/b&gt;&#xa;Vừa đọc vừa canh từ đánh thức (lọc tiếng của chính trợ lý)&#xa;để ngắt ngang và chuyển ngay sang lệnh mới" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_speak">
-          <mxGeometry x="350" y="46" width="360" height="74" as="geometry" />
-        </mxCell>
-        <mxCell id="v_drain" value="&lt;b&gt;7. Xả đệm âm thanh (0,4s)&lt;/b&gt;&#xa;Loại bỏ đuôi vọng âm trước khi&#xa;mở lại cửa sổ nối lời 10 giây" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontColor=#0f172a;convertToSvg=1;" vertex="1" parent="grp_speak">
-          <mxGeometry x="30" y="46" width="240" height="74" as="geometry" />
+        <mxCell id="turn_ctrl" value="Điều phối Phiên đơn&#xa;(TurnController)&#xa;Chuyển sang Xử lý / AI" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#fff3e0;strokeColor=#e65100;strokeWidth=2;fontFamily=Arial;fontSize=11;fontStyle=1;convertToSvg=1;" vertex="1" parent="lane_in">
+          <mxGeometry x="1340" y="220" width="230" height="75" as="geometry" />
         </mxCell>
 
-        <!-- Edges: Band 1 -->
-        <mxCell id="e_12" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;strokeWidth=1.6;endArrow=block;endSize=8;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="grp_hear" source="v_rec" target="v_stt">
+        <!-- Lane 1 edges -->
+        <mxCell id="v1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;dashed=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="esp_mic" target="audio_e2ee">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="e_2d" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;strokeWidth=1.6;endArrow=block;endSize=8;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="grp_hear" source="v_stt" target="d_clear">
+        <mxCell id="v2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;dashed=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="audio_e2ee" target="ws_src">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="e_d_bad" value="Mờ / bị cắt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#dc2626;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#991b1b;labelBackgroundColor=#f8fafc;endArrow=block;endSize=8;exitX=0.75;exitY=0.25;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="grp_hear" source="d_clear" target="v_retry">
-          <mxGeometry x="-0.1" y="-12" relative="1" as="geometry">
-            <mxPoint as="offset" />
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="e_d_ok" value="Rõ" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#15803d;strokeWidth=1.6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#166534;labelBackgroundColor=#f8fafc;endArrow=block;endSize=8;exitX=0.75;exitY=0.75;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="grp_hear" source="d_clear" target="v_wake">
-          <mxGeometry x="-0.1" y="14" relative="1" as="geometry">
-            <mxPoint as="offset" />
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="e_wk_d" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;strokeWidth=1.6;endArrow=block;endSize=8;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="grp_hear" source="v_wake" target="d_wake">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-
-        <!-- Edges: Band 1 -> Band 2 -->
-        <mxCell id="e_w_no" value="Không" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#666666;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#475569;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.6765;entryY=0;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="d_wake" target="v_ignore">
-          <mxGeometry x="0" y="24" relative="1" as="geometry">
-            <mxPoint as="offset" />
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="e_w_only" value="Chỉ gọi tên" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#2563eb;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#1e40af;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=0.25;exitY=0.75;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="d_wake" target="v_ack">
-          <mxGeometry x="0.2" y="10" relative="1" as="geometry">
+        <mxCell id="v3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;dashed=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="ws_src" target="hpf">
+          <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="1315" y="346" />
-              <mxPoint x="1080" y="346" />
+              <mxPoint x="250" y="265" />
+              <mxPoint x="250" y="158" />
             </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="v4" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.7;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="pc_mic" target="hpf">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="262" y="358" />
+              <mxPoint x="262" y="188" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="v5" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="hpf" target="gtcrn">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="v6" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="gtcrn" target="silero">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="v7" value="Lượt nói" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#f5f8fc;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="silero" target="spk_ver">
+          <mxGeometry y="-12" relative="1" as="geometry">
             <mxPoint as="offset" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="e_w_cmd" value="Có câu lệnh" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#15803d;strokeWidth=1.6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#166534;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=0.25;exitY=0.75;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="d_wake" target="v_mode">
-          <mxGeometry x="0.1" y="12" relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="1315" y="330" />
-              <mxPoint x="770" y="330" />
-            </Array>
+        <mxCell id="v8" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="spk_ver" target="dec_spk">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="v9" value="Không" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;strokeColor=#c62828;fontColor=#c62828;fontFamily=Arial;fontSize=10;labelBackgroundColor=#f5f8fc;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="dec_spk" target="drop_noise">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="v10" value="Có" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#f5f8fc;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="dec_spk" target="stt">
+          <mxGeometry y="-12" relative="1" as="geometry">
             <mxPoint as="offset" />
           </mxGeometry>
+        </mxCell>
+        <mxCell id="v11" value="Văn bản" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#f5f8fc;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="stt" target="stt_corr">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="v12" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="stt_corr" target="recovery">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="v13" value="Đạt ngưỡng" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#f5f8fc;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="recovery" target="wake">
+          <mxGeometry y="-12" relative="1" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="v14" value="Khớp / Nối lời" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#f5f8fc;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="lane_in" source="wake" target="turn_ctrl">
+          <mxGeometry relative="1" as="geometry" />
         </mxCell>
 
-        <!-- Edges: Band 2 internal -->
-        <mxCell id="e_mode_ag" value="Cần AI" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;strokeWidth=1.5;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#334155;labelBackgroundColor=#f0f7ff;endArrow=block;endSize=8;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="grp_proc" source="v_mode" target="v_agent">
+        <!-- Lane 2: Half-Duplex Output & Streaming TTS -->
+        <mxCell id="lane_out" value="2. Điều phối Bán song công &amp; Phát Giọng nói (Half-Duplex Output &amp; Streaming TTS)" style="swimlane;startSize=30;whiteSpace=wrap;html=1;fillColor=#fffde7;strokeColor=#f57c00;fontFamily=Arial;fontSize=12;fontStyle=1;fontColor=#e65100;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="30" y="515" width="1600" height="240" as="geometry" />
+        </mxCell>
+
+        <mxCell id="audio_arb" value="Trọng tài Âm thanh&#xa;(AudioChannelArbiter)&#xa;Bán song công · Ngắt lời Barge-in&#xa;Xả đệm micro sau khi nói" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#fff9c4;strokeColor=#f57c00;strokeWidth=2;fontFamily=Arial;fontSize=11;fontStyle=1;convertToSvg=1;" vertex="1" parent="lane_out">
+          <mxGeometry x="35" y="80" width="250" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="speaker_out" value="Hiệu ứng &amp; Loa Máy tính&#xa;(Audio Output)" style="rounded=0;dashed=1;whiteSpace=wrap;html=1;fillColor=#eceff1;strokeColor=#455a64;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_out">
+          <mxGeometry x="355" y="90" width="225" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="tts_gtts" value="Giọng Trực tuyến (gTTS)" style="rounded=0;dashed=1;whiteSpace=wrap;html=1;fillColor=#eceff1;strokeColor=#455a64;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_out">
+          <mxGeometry x="665" y="45" width="270" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="tts_off" value="Giọng Ngoại tuyến (pyttsx3 / Piper)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_out">
+          <mxGeometry x="665" y="105" width="270" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="tts_clone" value="Nhân bản Giọng ~3s (VieNeu-TTS)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_out">
+          <mxGeometry x="665" y="165" width="270" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="synth" value="Bộ Tổng hợp Giọng nói&#xa;(SpeechSynthesizer)&#xa;Tốc độ · Hiệu ứng giọng" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;strokeWidth=1.5;fontFamily=Arial;fontSize=11;fontStyle=1;convertToSvg=1;" vertex="1" parent="lane_out">
+          <mxGeometry x="1025" y="90" width="230" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="stream_tts" value="Phát theo Luồng&#xa;(Streaming TTS)&#xa;Đọc ngay câu đầu tiên" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;fontFamily=Arial;fontSize=11;convertToSvg=1;" vertex="1" parent="lane_out">
+          <mxGeometry x="1340" y="90" width="230" height="75" as="geometry" />
+        </mxCell>
+
+        <!-- Lane 2 edges (right -> left) -->
+        <mxCell id="o1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="stream_tts" target="synth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="o2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;dashed=1;exitX=0;exitY=0.25;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="synth" target="tts_gtts">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="980" y="109" />
+              <mxPoint x="980" y="69" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="o3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="synth" target="tts_off">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="o4" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0;exitY=0.75;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="synth" target="tts_clone">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="980" y="146" />
+              <mxPoint x="980" y="189" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="o5" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;dashed=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.25;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="tts_gtts" target="speaker_out">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="620" y="69" />
+              <mxPoint x="620" y="109" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="o6" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="tts_off" target="speaker_out">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="o7" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.75;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="tts_clone" target="speaker_out">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="620" y="189" />
+              <mxPoint x="620" y="146" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="o8" value="Trạng thái&#xa;đang phát" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;startArrow=classic;endFill=1;startFill=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#fffde7;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="lane_out" source="speaker_out" target="audio_arb">
           <mxGeometry y="-16" relative="1" as="geometry">
             <mxPoint as="offset" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="e_ag_rep" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#15803d;strokeWidth=1.6;endArrow=block;endSize=8;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="grp_proc" source="v_agent" target="v_reply">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-        <mxCell id="e_mode_rep" value="Xong ngay" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#b45309;strokeWidth=1.4;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#92400e;labelBackgroundColor=#f0f7ff;endArrow=block;endSize=8;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="grp_proc" source="v_mode" target="v_reply">
-          <mxGeometry x="0" y="0" relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="710" y="42" />
-              <mxPoint x="95" y="42" />
-            </Array>
-            <mxPoint as="offset" />
-          </mxGeometry>
-        </mxCell>
 
-        <!-- Edges: Band 2 -> Band 3 (strictly non-crossing!) -->
-        <mxCell id="e_ack_tts" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#2563eb;strokeWidth=1.5;endArrow=block;endSize=8;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.697;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="v_ack" target="v_tts_std">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-        <mxCell id="e_rep_tts" value="Đọc câu trả lời" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#15803d;strokeWidth=1.6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#166534;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=0.75;exitY=1;exitDx=0;exitDy=0;entryX=0.25;entryY=0;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="v_reply" target="v_tts_std">
-          <mxGeometry x="0.1" y="-12" relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="187" y="552" />
-              <mxPoint x="932" y="552" />
-            </Array>
+        <!-- Cross-lane edges (closed half-duplex loop!) -->
+        <mxCell id="x_turn_tts" value="Phản hồi văn bản / luồng" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="turn_ctrl" target="stream_tts">
+          <mxGeometry x="0.35" relative="1" as="geometry">
             <mxPoint as="offset" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="e_rep_barge" value="Hoặc nếu bật ngắt lời" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#b45309;strokeWidth=1.4;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#92400e;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=0.35;exitY=1;exitDx=0;exitDy=0;entryX=0.25;entryY=0;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="v_reply" target="v_tts_barge">
-          <mxGeometry x="0.15" y="-12" relative="1" as="geometry">
+        <mxCell id="x_arb_vad" value="Tạm khóa / xả đệm micro" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;endFill=1;dashed=1;fontFamily=Arial;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="audio_arb" target="silero">
+          <mxGeometry x="-0.05" relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="135" y="574" />
-              <mxPoint x="500" y="574" />
-            </Array>
-            <mxPoint as="offset" />
-          </mxGeometry>
-        </mxCell>
-
-        <!-- Edges: Band 3 internal -->
-        <mxCell id="e_std_dr" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#15803d;strokeWidth=1.5;endArrow=block;endSize=8;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="grp_speak" source="v_tts_std" target="v_drain">
-          <mxGeometry relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="955" y="136" />
-              <mxPoint x="150" y="136" />
-            </Array>
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="e_brg_dr" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#b45309;strokeWidth=1.5;endArrow=block;endSize=8;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="grp_speak" source="v_tts_barge" target="v_drain">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-
-        <!-- Outer corridors (zero crossings!) -->
-        <mxCell id="e_dr_rec" value="Vòng nghe mới" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#2563eb;strokeWidth=1.6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#1e40af;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="v_drain" target="v_rec">
-          <mxGeometry x="0" y="-12" relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="28" y="677" />
-              <mxPoint x="28" y="203" />
-            </Array>
-            <mxPoint as="offset" />
-          </mxGeometry>
-        </mxCell>
-        <mxCell id="e_retry_tts" value="Đọc câu nhắc" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#dc2626;strokeWidth=1.4;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11;fontColor=#991b1b;labelBackgroundColor=#ffffff;endArrow=block;endSize=8;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;convertToSvg=1;" edge="1" parent="1" source="v_retry" target="v_tts_std">
-          <mxGeometry x="0.22" y="-44" relative="1" as="geometry">
-            <Array as="points">
-              <mxPoint x="1468" y="171" />
-              <mxPoint x="1468" y="677" />
+              <mxPoint x="190" y="498" />
+              <mxPoint x="420" y="498" />
             </Array>
             <mxPoint as="offset" />
           </mxGeometry>
         </mxCell>
 
         <!-- Legend -->
-        <mxCell id="legend" value="Chú thích" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#cbd5e1;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;fontFamily=Segoe UI,Arial,sans-serif;fontSize=12;fontStyle=1;fontColor=#334155;container=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
-          <mxGeometry x="60" y="766" width="1380" height="56" as="geometry" />
+        <mxCell id="legend" value="Chú giải (Legend)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#455a64;verticalAlign=top;fontFamily=Arial;fontSize=11;fontStyle=1;pointerEvents=0;convertToSvg=1;" vertex="1" parent="1">
+          <mxGeometry x="30" y="775" width="1210" height="65" as="geometry" />
         </mxCell>
-        <mxCell id="leg1" value="" style="rounded=1;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="legend">
-          <mxGeometry x="20" y="28" width="24" height="16" as="geometry" />
+        <mxCell id="lg1" value="" style="rounded=0;html=1;fillColor=#e3f2fd;strokeColor=#1565c0;" vertex="1" parent="legend">
+          <mxGeometry x="20" y="30" width="26" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg1t" value="Bước xử lý âm thanh / phản hồi" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
-          <mxGeometry x="52" y="26" width="210" height="20" as="geometry" />
+        <mxCell id="lg1t" value="Xử lý âm thanh / STT / TTS" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=10;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="52" y="28" width="150" height="20" as="geometry" />
         </mxCell>
-        <mxCell id="leg2" value="" style="rounded=1;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="legend">
-          <mxGeometry x="285" y="28" width="24" height="16" as="geometry" />
+        <mxCell id="lg2" value="" style="rounded=0;html=1;fillColor=#fff9c4;strokeColor=#f57c00;" vertex="1" parent="legend">
+          <mxGeometry x="210" y="30" width="26" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg2t" value="Điểm rẽ nhánh / Lệnh nhanh / Ngắt lời" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
-          <mxGeometry x="317" y="26" width="245" height="20" as="geometry" />
+        <mxCell id="lg2t" value="VAD / Cổng / Trọng tài" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=10;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="242" y="28" width="130" height="20" as="geometry" />
         </mxCell>
-        <mxCell id="leg3" value="" style="rounded=1;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;" vertex="1" parent="legend">
-          <mxGeometry x="585" y="28" width="24" height="16" as="geometry" />
+        <mxCell id="lg3" value="" style="rounded=0;html=1;fillColor=#f3e5f5;strokeColor=#6a1b9a;" vertex="1" parent="legend">
+          <mxGeometry x="380" y="30" width="26" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg3t" value="Gửi lõi AI &amp; kiểm tra độ tin cậy" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
-          <mxGeometry x="617" y="26" width="205" height="20" as="geometry" />
+        <mxCell id="lg3t" value="Mã hóa / Xác thực / Hồi phục" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=10;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="412" y="28" width="155" height="20" as="geometry" />
         </mxCell>
-        <mxCell id="leg4" value="" style="rounded=1;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="legend">
-          <mxGeometry x="845" y="28" width="24" height="16" as="geometry" />
+        <mxCell id="lg4" value="" style="rounded=0;html=1;fillColor=#fff3e0;strokeColor=#e65100;" vertex="1" parent="legend">
+          <mxGeometry x="575" y="30" width="26" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg4t" value="Kết quả &amp; Chống vọng âm" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
-          <mxGeometry x="877" y="26" width="180" height="20" as="geometry" />
+        <mxCell id="lg4t" value="Chuyển tiếp Lõi AI" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=10;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="607" y="28" width="110" height="20" as="geometry" />
         </mxCell>
-        <mxCell id="leg5" value="" style="rounded=1;html=1;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="legend">
-          <mxGeometry x="1080" y="28" width="24" height="16" as="geometry" />
+        <mxCell id="lg5" value="" style="rounded=0;html=1;fillColor=#ffebee;strokeColor=#c62828;" vertex="1" parent="legend">
+          <mxGeometry x="725" y="30" width="26" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg5t" value="Từ chối câu mờ (hỏi lại)" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Segoe UI,Arial,sans-serif;fontSize=11.5;fontColor=#1e293b;convertToSvg=1;" vertex="1" parent="legend">
-          <mxGeometry x="1112" y="26" width="180" height="20" as="geometry" />
+        <mxCell id="lg5t" value="Loại bỏ tạp âm" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=10;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="757" y="28" width="95" height="20" as="geometry" />
         </mxCell>
-
+        <mxCell id="lg6" value="" style="rounded=0;dashed=1;html=1;fillColor=#eceff1;strokeColor=#455a64;" vertex="1" parent="legend">
+          <mxGeometry x="860" y="30" width="26" height="16" as="geometry" />
+        </mxCell>
+        <mxCell id="lg6t" value="Tùy chọn / Trực tuyến" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=10;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="892" y="28" width="125" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="lg7" value="— —  Luồng tùy chọn / đồng bộ" style="text;html=1;align=left;verticalAlign=middle;fontFamily=Arial;fontSize=10;fontColor=#455a64;convertToSvg=1;" vertex="1" parent="legend">
+          <mxGeometry x="1025" y="28" width="175" height="20" as="geometry" />
+        </mxCell>
       </root>
     </mxGraphModel>
   </diagram>

@@ -78,9 +78,10 @@ data/control-settings.json.tmp
 artifacts/control-panel/
 artifacts/latency/
 
-# Tài liệu được công bố: thiết kế camera AI và báo cáo đánh giá kiến trúc; còn lại giữ cục bộ.
+# Tài liệu được công bố: kiến trúc tổng quan, thiết kế camera AI và báo cáo đánh giá; còn lại giữ cục bộ.
 !docs/
 docs/*
+!docs/ARCHITECTURE.md
 !docs/camera_ai_spec.md
 !docs/camera_ai_architecture.md
 !docs/camera_ai_security_privacy.md
